@@ -97,12 +97,17 @@ public final class LiveViewWalInput implements QuietCloseable {
 
     private void openPipeline(SqlExecutionContext context) throws SqlException {
         final MemoryTracker nextTracker = context.getMemoryTracker();
+        final boolean nextRetain = context.getCairoEngine().getConfiguration().getLiveViewRefreshMemoryLimitBytes() == 0
+                && (nextTracker == null || !nextTracker.hasLimit());
         if (tracker != nextTracker) {
             pipeline.releaseOutputBuffers();
             tracker = nextTracker;
         }
-        retainFixedColumns = context.getCairoEngine().getConfiguration().getLiveViewRefreshMemoryLimitBytes() == 0
-                && (tracker == null || !tracker.hasLimit());
+        if (retainFixedColumns && !nextRetain) {
+            CairoException.rethrowCleanupFailure(pipeline.release(null, false));
+            pipeline.releaseOutputBuffers();
+        }
+        retainFixedColumns = nextRetain;
         final BatchOpen open = scan.walOpen(context);
         pipeline.beginOpen(open);
         assert !open.isPending();

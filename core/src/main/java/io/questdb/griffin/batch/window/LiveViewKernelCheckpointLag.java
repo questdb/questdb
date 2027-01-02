@@ -52,10 +52,13 @@ final class LiveViewKernelCheckpointLag implements LiveViewKernelCheckpoint {
 
     @Override
     public void freeze(LiveViewStatePageWriter sink, long state) {
+        final long ring = Unsafe.getLong(state + RING);
+        if (ring == 0) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("uninitialized live view LAG ring");
+        }
         sink.putLong(Unsafe.getLong(state + FIRST_IDX));
         sink.putLong(Unsafe.getLong(state + COUNT));
-        final long ring = Unsafe.getLong(state + RING);
-        assert ring != 0;
         final long lagOffset = kernel.offset;
         for (long i = 0; i < lagOffset; i++) {
             sink.putLong(Unsafe.getLong(ring + (i << 3)));

@@ -46,6 +46,7 @@ import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.window.LiveViewWindowKernels;
+import io.questdb.griffin.batch.window.WindowFrameKernels;
 import io.questdb.griffin.engine.functions.window.AbstractStdDevDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.functions.window.LiveViewWindowFunctionPlan;
@@ -235,7 +236,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
                 final double d = readDoubleArg(record);
                 if (Numbers.isFinite(d)) {
                     final double current = value.getDouble(windowStateComponentSlotBase);
-                    if (Numbers.isNull(current) || Numbers.compare(d, current) < 0) {
+                    if (Numbers.isNull(current) || Double.compare(d, current) < 0) {
                         value.putDouble(windowStateComponentSlotBase, d);
                     }
                 }
@@ -439,7 +440,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             stateOwner.map.reopen();
             stateOwner.map.clear();
         }
-        stateOwner.clearStates();
+        stateOwner.clearStates(false);
     }
 
     @Override
@@ -528,7 +529,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         }
         states.reopen();
         if (map == null && scalarState == 0) {
-            clearStates();
+            clearStates(true);
         }
     }
 
@@ -666,7 +667,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     public void toTop() {
         super.toTop();
         if (stateOwner == this && !isWindowStateOwned()) {
-            clearStates();
+            clearStates(true);
         }
     }
 
@@ -705,22 +706,27 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     }
 
     /**
-     * Frees the records of the partitions, which the map no longer holds, or initializes the record of a call without
-     * PARTITION BY, which takes it at its first open.
+     * Frees the records of the partitions, which the map no longer holds, or clears and reinitializes the arena and
+     * record of a call without PARTITION BY so any prior auxiliary rings are reclaimed.
      */
-    private void clearStates() {
+    private void clearStates(boolean isEagerAlloc) {
         states.reopen();
+        states.clear();
         if (map != null) {
-            states.clear();
             if (compactionStates != null) {
                 compactionStates.clear();
             }
             return;
         }
-        if (scalarState == 0) {
-            scalarState = states.malloc(stateSize);
+        scalarState = 0;
+        final GroupByAllocator prevHeap = WindowFrameKernels.bindInitHeap(isEagerAlloc ? states : null);
+        try {
+            final long state = states.malloc(stateSize);
+            kernels.initialize(call, state);
+            scalarState = state;
+        } finally {
+            WindowFrameKernels.bindInitHeap(prevHeap);
         }
-        kernels.initialize(call, scalarState);
     }
 
     private void emitFusedDouble(int r, double result) {
@@ -856,7 +862,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             map.reopen();
             map.clear();
         }
-        clearStates();
+        clearStates(true);
     }
 
     void setFusedOutput(long address) {
@@ -917,9 +923,14 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
                     foldedRows = i + 1;
                     continue;
                 }
-                // the record first, so that a failure to allocate it leaves the map without the partition
-                state = states.malloc(stateSize);
-                kernels.initialize(call, state);
+                // Allocate record and any auxiliary slab/ring first so an OOM never leaves an uninitialized partition in map.
+                final GroupByAllocator prevHeap = WindowFrameKernels.bindInitHeap(states);
+                try {
+                    state = states.malloc(stateSize);
+                    kernels.initialize(call, state);
+                } finally {
+                    WindowFrameKernels.bindInitHeap(prevHeap);
+                }
                 final MapValue value = key.createValue();
                 value.putLong(STATE_VALUE_INDEX, state);
                 value.putByte(TOMBSTONE_VALUE_INDEX, (byte) 0);

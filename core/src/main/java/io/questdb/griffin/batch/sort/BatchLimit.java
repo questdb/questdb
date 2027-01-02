@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
@@ -522,9 +523,17 @@ final class BatchLimit implements BatchOperator {
         }
         // a chunk of more rows than the limit keeps would hold rows it has dropped
         chunkRowCount = isLagging ? CHUNK_ROW_COUNT : (int) Math.min(CHUNK_ROW_COUNT, keepRowCount);
-        if (keepRowCount == 0 && !isScanLimited && skipRowCount > 0 && input instanceof BatchMerge merge) {
-            merge.setSkipRows(skipRowCount);
-            skipRowCount = 0;
+        if (keepRowCount == 0 && !isScanLimited && skipRowCount > 0) {
+            if (input instanceof BatchMerge merge) {
+                merge.setSkipRows(skipRowCount);
+                skipRowCount = 0;
+            } else if (skipRowCount >= ParallelMergeInput.SKIP_HEAVY_THRESHOLD
+                    && input instanceof DriverSegment segment
+                    && segment.getRows().getInput() instanceof ParallelMergeInput parallelMerge
+                    && parallelMerge.canSkipSingleStream(segment)) {
+                parallelMerge.setSkipRows(skipRowCount, takeRowCount);
+                skipRowCount = 0;
+            }
         }
     }
 

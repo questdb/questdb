@@ -51,7 +51,8 @@ import org.jetbrains.annotations.Nullable;
  * another, reads the rows of a task from the inputs and puts out its pairs.
  */
 final class SpliceDriver implements QuietCloseable {
-    private final AsyncQueryErrorState localFailure = new AsyncQueryErrorState();
+    private final AsyncQueryErrorState localLeftFailure = new AsyncQueryErrorState();
+    private final AsyncQueryErrorState localRightFailure = new AsyncQueryErrorState();
     private final @Nullable BatchPipeline master;
     // see ExecutionScope#getDriverMemory
     private final @Nullable ExecutionMemory memory;
@@ -169,7 +170,8 @@ final class SpliceDriver implements QuietCloseable {
         this.isRightStore = isRightStore;
         this.leftRowFailure = leftRowFailure;
         this.rightRowFailure = rightRowFailure;
-        localFailure.clear();
+        localLeftFailure.clear();
+        localRightFailure.clear();
         batch = batchCount = 0;
         if (!isLeftStore && master != null) {
             master.resetStages();
@@ -227,6 +229,19 @@ final class SpliceDriver implements QuietCloseable {
      */
     long getAddress() {
         return driver;
+    }
+
+    long getSweepAddress() {
+        return sweep.getAddress();
+    }
+
+    void setBatchByteLimit(long bytes) {
+        if (ownsMaster && master != null) {
+            master.setBatchByteLimit(bytes);
+        }
+        if (ownsSlave && slave != null) {
+            slave.setBatchByteLimit(bytes);
+        }
     }
 
     SymbolTable getSymbolTable(int columnIndex) {
@@ -287,6 +302,8 @@ final class SpliceDriver implements QuietCloseable {
         if (ownsSlave && slave != null) {
             failure = slave.release(failure);
         }
+        localLeftFailure.clear();
+        localRightFailure.clear();
         return output.release(failure);
     }
 
@@ -301,16 +318,16 @@ final class SpliceDriver implements QuietCloseable {
         final BatchPipeline source = isRight ? slave : master;
         assert source != null;
         BatchView input = null;
-        boolean isFailed = failure != null && failure.isBefore(range);
+        boolean isFailed = failure != null && failure.isBefore(isRight, range);
         if (!isFailed) {
             try {
                 input = source.next();
             } catch (RuntimeException e) {
                 BatchOperator.checkRowError(e);
                 if (failure != null) {
-                    failure.set(range, e);
+                    failure.set(isRight, range, e);
                 } else {
-                    localFailure.setError(e);
+                    (isRight ? localRightFailure : localLeftFailure).setError(e);
                 }
                 isFailed = true;
             }
@@ -333,16 +350,38 @@ final class SpliceDriver implements QuietCloseable {
         }
         if (NativeExpressions.isServerError(error)) {
             final int failedSide = NativeSweepJoins.spliceFailedSide(driver);
-            if (failedSide == 0 && leftRowFailure != null && leftRowFailure.hasError()) {
+            if (failedSide == 0 || failedSide == 1) {
+                final boolean isRight = failedSide == 1;
+                final AsyncQueryErrorState storeErr = isRight ? rightRowFailure : leftRowFailure;
+                if (storeErr != null && storeErr.hasError()) {
+                    storeErr.throwError();
+                }
+                if (failure != null && failure.hasError(isRight)) {
+                    failure.throwError(isRight);
+                }
+                final AsyncQueryErrorState local = isRight ? localRightFailure : localLeftFailure;
+                if (local.hasError()) {
+                    local.throwError();
+                }
+            }
+            if (leftRowFailure != null && leftRowFailure.hasError()) {
                 leftRowFailure.throwError();
             }
-            if (failedSide == 1 && rightRowFailure != null && rightRowFailure.hasError()) {
+            if (rightRowFailure != null && rightRowFailure.hasError()) {
                 rightRowFailure.throwError();
             }
             if (failure != null) {
-                failure.throwError();
+                if (failure.hasError(false)) {
+                    failure.throwError(false);
+                }
+                if (failure.hasError(true)) {
+                    failure.throwError(true);
+                }
             }
-            localFailure.throwError();
+            if (localLeftFailure.hasError()) {
+                localLeftFailure.throwError();
+            }
+            localRightFailure.throwError();
         }
         throw NativeExpressions.cellError(error);
     }

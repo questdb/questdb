@@ -104,7 +104,6 @@ public final class GroupSpec {
     private final boolean isStream;
     private final boolean isSymbolDistinctCount;
     private final boolean isTimestampEndpoints;
-    private final boolean isTimestampInputBackward;
     private final int timestampEndpointColumn;
     private final GenericRecordMetadata metadata = new GenericRecordMetadata();
     // the columns of the groups whose values a read computes from all values of the group
@@ -131,7 +130,7 @@ public final class GroupSpec {
 
     private GroupSpec(GroupingPlan plan, RecordMetadata input, @Nullable BuildRowNumbers numbers, boolean isStream, boolean isMorselOrdered,
                       boolean isRowCount, boolean isCountOnly, boolean isSymbolDistinctCount, boolean isTimestampEndpoints,
-                      boolean isTimestampInputBackward, int timestampEndpointColumn, boolean isParquetMetadataAgg) {
+                      int timestampEndpointColumn, boolean isParquetMetadataAgg) {
         this.plan = plan;
         this.numberColumn = numbers != null ? numbers.columnBelow(plan) : -1;
         this.numbers = numberColumn > -1 ? numbers : null;
@@ -147,7 +146,6 @@ public final class GroupSpec {
         this.isCountOnly = isCountOnly;
         this.isSymbolDistinctCount = isSymbolDistinctCount;
         this.isTimestampEndpoints = isTimestampEndpoints;
-        this.isTimestampInputBackward = isTimestampInputBackward;
         this.timestampEndpointColumn = timestampEndpointColumn;
         this.isParquetMetadataAgg = isParquetMetadataAgg;
     }
@@ -214,10 +212,8 @@ public final class GroupSpec {
         final boolean isParquetMetadataAgg = !isRowCount && !isSymbolDistinctCount && !isTimestampEndpoints
                 && numbers == null && BatchAggregateCompiler.isParquetMetadataAggEligible(plan);
         final int tsIdx = isTimestampEndpoints ? plan.getChild().getOutput().getTimestampIndex() : -1;
-        final boolean isTsBwd = isTimestampEndpoints
-                && PhysicalProperties.orderOf(plan.getChild(), tsIdx) == PhysicalProperties.ScanDirection.BACKWARD;
         final GroupSpec spec = new GroupSpec(plan, input, numbers, false, isMorselOrdered(plan), isRowCount, false,
-                isSymbolDistinctCount, isTimestampEndpoints, isTsBwd, tsIdx, isParquetMetadataAgg);
+                isSymbolDistinctCount, isTimestampEndpoints, tsIdx, isParquetMetadataAgg);
         spec.group(plan, -1);
         if (spec.numbers != null) {
             spec.numbers.take();
@@ -230,7 +226,7 @@ public final class GroupSpec {
      */
     public static GroupSpec ofCountOnly(AggregatePlan plan, RecordMetadata input) throws SqlException {
         assert !plan.isSingleGroup() && !plan.hasGroupingSets() && plan.getAggregates().size() == 0;
-        final GroupSpec spec = new GroupSpec(plan, input, null, false, false, false, true, false, false, false, -1, false);
+        final GroupSpec spec = new GroupSpec(plan, input, null, false, false, false, true, false, false, -1, false);
         spec.group(plan, -1);
         return spec;
     }
@@ -242,7 +238,7 @@ public final class GroupSpec {
      */
     static GroupSpec ofStream(AggregatePlan plan, RecordMetadata input, ExpressionPlanData planData, ExecutionScope scope) throws SqlException {
         assert plan.getStreamKeyIndex() >= 0 : "a stream GROUP BY without its key";
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1, false);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, -1, false);
         final BoundExpression key = plan.getGroupingExpressions().getQuick(plan.getStreamKeyIndex());
         final int column = spec.streamKeyInput(key, planData, scope);
         if (column >= 0) {
@@ -268,7 +264,7 @@ public final class GroupSpec {
      * the buckets, by which they arrive in order, of the timestamps in column {@code timestampColumn}.
      */
     public static GroupSpec ofSampleBy(SampleByPlan plan, RecordMetadata input, int timestampColumn, int bucketColumn) throws SqlException {
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1, false);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, -1, false);
         final OutputSchema schema = plan.getChild().getOutput();
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
         final KeySet set = new KeySet();
@@ -519,14 +515,19 @@ public final class GroupSpec {
      */
     boolean hasTokenReads() {
         for (int i = 0, n = calls.size(); i < n; i++) {
-            final AggregateLowering.Family family = calls.getQuick(i).getOverload().getAggregateLowering();
+            final AggregateLowering.Family family = calls.getQuick(i).withoutAggregateFilters().getOverload().getAggregateLowering();
             if (family == null) {
                 return true;
             }
             final boolean isOrderIndependent = switch (family) {
                 case COUNT_STAR, COUNT, SUM, KSUM, NSUM, MIN, MAX, AVG, AVG_RESCALE,
                      BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR,
-                     VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP, COUNT_DISTINCT -> true;
+                     VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP, COUNT_DISTINCT,
+                     CORR, COVAR_POP, COVAR_SAMP, REGR_SLOPE, REGR_INTERCEPT, REGR_R2,
+                     SKEWNESS_POP, SKEWNESS_SAMP, KURTOSIS_POP, KURTOSIS_SAMP,
+                     APPROX_COUNT_DISTINCT, GEOMEAN, VWAP,
+                     WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ, WEIGHTED_STDDEV_REL,
+                     APPROX_PERCENTILE, APPROX_MEDIAN, PERCENTILE_CONT, PERCENTILE_DISC -> true;
                 default -> false;
             };
             if (!isOrderIndependent) {
@@ -741,10 +742,6 @@ public final class GroupSpec {
      */
     boolean isTimestampEndpoints() {
         return isTimestampEndpoints;
-    }
-
-    boolean isTimestampInputBackward() {
-        return isTimestampInputBackward;
     }
 
     int getTimestampEndpointColumn() {

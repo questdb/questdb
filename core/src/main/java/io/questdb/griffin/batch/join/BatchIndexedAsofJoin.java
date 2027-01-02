@@ -98,10 +98,12 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private static final int PHASE_IDLE = 0;
     private static final int PHASE_PROBE = 1;
     private static final int PHASE_THROW_DEFERRED_ERROR = 3;
+    private static final int PRED_ERROR = FrameReader.ROW_EVAL_ERROR;
     private static final int SYM_KEY_UNCACHED = Integer.MIN_VALUE;
 
     private final CoveredValues coveredValues = new CoveredValues();
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+    private final AsyncQueryErrorState slaveFilterError = new AsyncQueryErrorState();
     private final ColumnView frameColView = new ColumnView();
     private final FrameReader frameReader;
     private final FrameTable frameTable;
@@ -202,6 +204,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         this.isTsPoolOpen = false;
         this.reportedTsDecodes = 0;
         this.error.clear();
+        this.slaveFilterError.clear();
         frameReader.open(open);
         assert !hasSlaveFilter || frameReader.hasFilter() : "expected compiled filter on FrameReader";
         slaveColumns.open(frameReader.getSymbols(), frameReader.getRecords(), input);
@@ -344,7 +347,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         continue;
                     }
 
-                    findMatchForRow(
+                    if (!findMatchForRow(
                             r,
                             slaveIndexKey,
                             targetRightTs,
@@ -355,7 +358,16 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             batch,
                             output,
                             masterCount
-                    );
+                    )) {
+                        if (r == 0) {
+                            slaveFilterError.throwError();
+                        }
+                        error.copyFrom(slaveFilterError);
+                        slaveFilterError.clear();
+                        completedRows = r;
+                        hasDeferredError = true;
+                        break;
+                    }
                     resumeRow = r + 1;
                 }
 
@@ -537,6 +549,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         batchPrimeKeyCount = -1;
         primeKeySet.clear();
         error.clear();
+        slaveFilterError.clear();
         input = null;
         tracker = null;
         metrics = null;
@@ -545,6 +558,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         failure = Misc.freeIfCloseableBestEffort(failure, rightKeyOwnedSymbols);
         rightKeyOwnedSymbols = null;
         failure = Misc.freeBestEffort(failure, postingCursor);
+        frameReader.attachExtraPool(null);
         if (tsPool != null) {
             try {
                 tsPool.clear();
@@ -656,11 +670,12 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         if (isLeftNano && !isRightNano) {
             // Left is nano, right is micro (finer unit = nano, tolerance is in nano).
             // Need slaveUs * 1000 >= leftNs - tolerance  <=>  slaveUs > floor((leftNs - tolerance - 1) / 1000).
-            if (leftTs <= Long.MIN_VALUE + tolerance) {
-                return Long.MIN_VALUE;
-            }
-            final long minFine = leftTs - tolerance;
-            return Math.floorDiv(minFine - 1L, 1000L);
+            // Split into quotient and non-negative remainder to compute exact 128-bit floor division without 64-bit underflow.
+            final long q1 = Math.floorDiv(leftTs, 1000L);
+            final long r1 = Math.floorMod(leftTs, 1000L);
+            final long q2 = Math.floorDiv(tolerance, 1000L);
+            final long r2 = Math.floorMod(tolerance, 1000L);
+            return (q1 - q2) + (r1 <= r2 ? -1L : 0L);
         }
         // Same unit (both micro or both nano).
         if (leftTs <= Long.MIN_VALUE + tolerance) {
@@ -719,6 +734,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             if (frameReader.isLimited()) {
                 tsPool.setParquetDecodeHint(ParquetDecodeHint.SCATTERED, 0);
             }
+            frameReader.attachExtraPool(tsPool);
             isTsPoolOpen = true;
             reportedTsDecodes = 0;
         }
@@ -727,8 +743,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
 
     /**
      * Evaluates the optional right-side residual predicate on candidate row {@code (frameIdx, localRow)}.
-     * Returns {@code 1} if the row passes, {@code 0} if it fails, or {@code -1} if Parquet dictionary
-     * filtering eliminated the entire frame so the caller can skip the rest of {@code frameIdx}.
+     * Returns {@code 1} if the row passes, {@code 0} if it fails, {@code -1} if Parquet dictionary
+     * filtering eliminated the entire frame so the caller can skip the rest of {@code frameIdx}, or
+     * {@link #PRED_ERROR} if a cell error was recorded in {@link #slaveFilterError}.
      */
     private int evaluateSlavePredicate(int frameIdx, int localRow) {
         assert hasSlaveFilter;
@@ -752,10 +769,10 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                 return 1;
             }
         }
-        return frameReader.evaluateOpenFrameRow(openFrameColsDesc, localRow) ? 1 : 0;
+        return frameReader.evaluateOpenFrameRow(openFrameColsDesc, localRow, slaveFilterError);
     }
 
-    private void findMatchForRow(
+    private boolean findMatchForRow(
             int masterRow,
             int slaveIndexKey,
             long targetRightTs,
@@ -773,7 +790,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             final int found = frameTable.findIndexFrame(targetRightTs);
             if (found == FrameTable.FRAME_NOWHERE) {
                 matchedFrame[masterRow] = MATCHED_NONE;
-                return;
+                return true;
             }
             if (found >= 0) {
                 startFrame = found;
@@ -792,7 +809,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             }
             if (frameTable.getIndexFrameLastTime(startFrame) <= afterRightTs) {
                 matchedFrame[masterRow] = MATCHED_NONE;
-                return;
+                return true;
             }
             final int pIdx = framePartitions.get(startFrame);
             final boolean isCustom = addresses.getPartitionFrameState(startFrame) != 0 || !addresses.isFrameRowCountExact(startFrame);
@@ -849,7 +866,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             frameTable.learnIndexFrameBounds(startFrame, firstTs, lastTs);
             if (lastTs <= afterRightTs) {
                 matchedFrame[masterRow] = MATCHED_NONE;
-                return;
+                return true;
             }
             rowMax = binarySearchLastLe(tsAddr, actualRows, targetRightTs);
             if (rowMax >= 0) {
@@ -860,7 +877,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
 
         if (startFrame < 0) {
             matchedFrame[masterRow] = MATCHED_NONE;
-            return;
+            return true;
         }
 
         // Step 3: walk backward from startFrame using per-partition backward indexes.
@@ -881,7 +898,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             final long curLastTime = frameTable.getIndexFrameLastTime(cur);
             if (curLastTime <= afterRightTs) {
                 matchedFrame[masterRow] = MATCHED_NONE;
-                return;
+                return true;
             }
             final int pIdx = framePartitions.get(cur);
             final boolean isCustom = addresses.getPartitionFrameState(cur) != 0 || !addresses.isFrameRowCountExact(cur);
@@ -927,11 +944,11 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                                 expectedRows
                         );
                         if (res == 1) {
-                            return;
+                            return true;
                         }
                         if (res == -1) {
                             matchedFrame[masterRow] = MATCHED_NONE;
-                            return;
+                            return true;
                         }
                         continue;
                     }
@@ -950,7 +967,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                                     : readTimestampAt(cur, localRow, addresses);
                             if (slaveTs <= afterRightTs) {
                                 matchedFrame[masterRow] = MATCHED_NONE;
-                                return;
+                                return true;
                             }
                             if (slaveTs > targetRightTs) {
                                 currentHi = hitIndexRow - 1L;
@@ -959,6 +976,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
+                            if (pred == PRED_ERROR) {
+                                return false;
+                            }
                             if (pred < 0) {
                                 break;
                             }
@@ -976,7 +996,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             matchedFrame[masterRow] = cur;
                             matchedRow[masterRow] = localRow;
                         }
-                        return;
+                        return true;
                     }
                 }
                 case FrameTable.INDEX_BITMAP -> {
@@ -993,7 +1013,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             final long slaveTs = readTimestampAt(cur, localRow, addresses);
                             if (slaveTs <= afterRightTs) {
                                 matchedFrame[masterRow] = MATCHED_NONE;
-                                return;
+                                return true;
                             }
                             if (slaveTs > targetRightTs) {
                                 currentHi = indexLo + localRow - 1L;
@@ -1002,6 +1022,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
+                            if (pred == PRED_ERROR) {
+                                return false;
+                            }
                             if (pred < 0) {
                                 break;
                             }
@@ -1012,7 +1035,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         matchedFrame[masterRow] = cur;
                         matchedRow[masterRow] = localRow;
-                        return;
+                        return true;
                     }
                 }
                 case FrameTable.INDEX_ALL_NULL -> {
@@ -1024,7 +1047,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             final long slaveTs = readTimestampAt(cur, localRow, addresses);
                             if (slaveTs <= afterRightTs) {
                                 matchedFrame[masterRow] = MATCHED_NONE;
-                                return;
+                                return true;
                             }
                             if (slaveTs > targetRightTs) {
                                 continue;
@@ -1032,6 +1055,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
+                            if (pred == PRED_ERROR) {
+                                return false;
+                            }
                             if (pred < 0) {
                                 break;
                             }
@@ -1041,7 +1067,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         matchedFrame[masterRow] = cur;
                         matchedRow[masterRow] = localRow;
-                        return;
+                        return true;
                     }
                 }
                 default -> {
@@ -1069,7 +1095,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             final long slaveTs = Unsafe.getLong(tsAddr + (long) localRow * Long.BYTES);
                             if (slaveTs <= afterRightTs) {
                                 matchedFrame[masterRow] = MATCHED_NONE;
-                                return;
+                                return true;
                             }
                             if (slaveTs > targetRightTs) {
                                 continue;
@@ -1083,6 +1109,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
+                            if (pred == PRED_ERROR) {
+                                return false;
+                            }
                             if (pred < 0) {
                                 break;
                             }
@@ -1092,12 +1121,13 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         }
                         matchedFrame[masterRow] = cur;
                         matchedRow[masterRow] = localRow;
-                        return;
+                        return true;
                     }
                 }
             }
         }
         matchedFrame[masterRow] = MATCHED_NONE;
+        return true;
     }
 
     private long getTimestampColumnAddress(int frameIndex, PageFrameAddressCache addresses) {

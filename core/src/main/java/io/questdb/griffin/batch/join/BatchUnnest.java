@@ -101,6 +101,11 @@ final class BatchUnnest implements BatchOperator, ExecutionMemory.Kept, MemoryTu
         tracker = executionContext.getMemoryTracker();
         this.input = input;
         circuitBreaker = executionContext.getCircuitBreaker();
+        demand = Long.MAX_VALUE;
+        enoughRows = Long.MAX_VALUE;
+        isBegun = false;
+        rowHi = 0;
+        rowLo = 0;
         rows.open(tracker);
         if (documentTurns != null && tracker != null && tracker.hasLimit()) {
             assert turns == null;
@@ -206,11 +211,12 @@ final class BatchUnnest implements BatchOperator, ExecutionMemory.Kept, MemoryTu
     public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
         if (isBegun) {
             isBegun = false;
-            rowLo = 0;
             if (turns != null) {
                 turns.drop(this);
             }
         }
+        rowHi = 0;
+        rowLo = 0;
         morsel = Integer.MAX_VALUE;
         return failure;
     }
@@ -236,10 +242,12 @@ final class BatchUnnest implements BatchOperator, ExecutionMemory.Kept, MemoryTu
             turns = null;
         }
         input = null;
+        demand = Long.MAX_VALUE;
         enoughRows = Long.MAX_VALUE;
         isBegun = false;
         isResumingAfterErrors = false;
         morsel = Integer.MAX_VALUE;
+        rowHi = 0;
         rowLo = 0;
         return rows.release(failure);
     }

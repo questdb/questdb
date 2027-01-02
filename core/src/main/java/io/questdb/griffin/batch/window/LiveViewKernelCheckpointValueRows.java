@@ -127,6 +127,12 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
     @Override
     public long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap) {
         kernel.initialize(state);
+        final long headerBytes = (lastIgnoresNulls ? width : 0L)
+                + Long.BYTES
+                + (!lastIgnoresNulls && kernel instanceof WindowValueKernels.Value ? Long.BYTES : 0L);
+        if (headerBytes > source.size() - offset) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("truncated live view value ROWS checkpoint header");
+        }
         if (lastIgnoresNulls) {
             offset = LiveViewKernelCheckpointWords.restoreSignedValue(source, offset, state + WindowValueKernels.Value.VALUE, width);
         }
@@ -154,6 +160,10 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
                 }
             }
         }
+        final long ringBytes = capacity * width;
+        if (ringBytes > source.size() - offset) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("truncated live view value ROWS checkpoint");
+        }
         final long first = Math.max(0, row - capacity);
         if (lastIgnoresNulls) {
             // The wire stores a value but no source position. Find its latest eligible row on the next fold.
@@ -165,7 +175,7 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
             LiveViewKernelCheckpointWords.restoreValue(source, offset + (i % capacity) * width, value, width);
         }
         Unsafe.putLong(state + COUNT, row);
-        return offset + capacity * width;
+        return offset + ringBytes;
     }
 
     private long positionOf(long row, long next, long slot) {

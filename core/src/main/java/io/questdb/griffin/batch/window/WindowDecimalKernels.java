@@ -31,7 +31,6 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.NumericException;
-import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
@@ -248,30 +247,6 @@ final class WindowDecimalKernels {
         }
 
         /**
-         * Loads the value at {@code value}, which is not NULL, into {@code sink}.
-         */
-        private void load(Decimal256 sink, long value) {
-            switch (inputTag) {
-                case ColumnType.DECIMAL8 -> loadLong(sink, Unsafe.getByte(value));
-                case ColumnType.DECIMAL16 -> loadLong(sink, Unsafe.getShort(value));
-                case ColumnType.DECIMAL32 -> loadLong(sink, Unsafe.getInt(value));
-                case ColumnType.DECIMAL64 -> loadLong(sink, Unsafe.getLong(value));
-                case ColumnType.DECIMAL128 -> {
-                    final long high = Unsafe.getLong(value);
-                    final long sign = high >> 63;
-                    sink.ofRaw(sign, sign, high, Unsafe.getLong(value + 8));
-                }
-                default ->
-                        sink.ofRaw(Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
-            }
-        }
-
-        private void loadLong(Decimal256 sink, long value) {
-            final long sign = value >> 63;
-            sink.ofRaw(sign, sign, sign, value);
-        }
-
-        /**
          * Writes the 256 bits of {@code hh}, {@code hl}, {@code lh} and {@code ll} at {@code target} as a value of the
          * result's type, which holds them.
          */
@@ -354,7 +329,7 @@ final class WindowDecimalKernels {
                 long frameEnd = Unsafe.getLong(state + FRAME_END);
                 long base = WindowRing.baseOf(ring);
                 if (lo != Long.MIN_VALUE) {
-                    while (base < end && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, recordSize, base))) > maxDiff) {
+                    while (base < end && WindowFrameKernels.isRangeTooOld(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, recordSize, base)), maxDiff)) {
                         if (base < frameEnd) {
                             subtract(state, WindowRing.addressOf(ring, recordSize, base) + Long.BYTES);
                         } else {
@@ -374,8 +349,7 @@ final class WindowDecimalKernels {
                 if (lo != Long.MIN_VALUE) {
                     for (; frameEnd < end; frameEnd++) {
                         final long record = WindowRing.addressOf(ring, recordSize, frameEnd);
-                        final long diff = Numbers.saturatedAbsDiff(Unsafe.getLong(record), timestamp);
-                        if (diff > maxDiff || diff < minDiff) {
+                        if (!WindowFrameKernels.isRangeEligible(timestamp, Unsafe.getLong(record), minDiff, maxDiff)) {
                             break;
                         }
                         if (!add(state, record + Long.BYTES)) {
@@ -385,7 +359,7 @@ final class WindowDecimalKernels {
                 } else {
                     while (base < end) {
                         final long record = WindowRing.addressOf(ring, recordSize, base);
-                        if (Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(record)) < minDiff) {
+                        if (!WindowFrameKernels.isRangeUnboundedEntered(timestamp, Unsafe.getLong(record), minDiff)) {
                             break;
                         }
                         if (!add(state, record + Long.BYTES)) {

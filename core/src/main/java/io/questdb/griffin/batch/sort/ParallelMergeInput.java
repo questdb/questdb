@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
+import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptDriver;
@@ -66,6 +67,10 @@ import org.jetbrains.annotations.Nullable;
  * materializing skipped rows.
  */
 final class ParallelMergeInput implements SegmentInput {
+    // Skip-heavy LIMIT threshold above which a non-seekable parallel merge routes to 1-driver BatchMerge
+    // using zero-copy NativeSort.skipStreams instead of materializing discarded rows across parallel drivers.
+    static final long SKIP_HEAVY_THRESHOLD = 4L * BatchRuntime.BATCH_ROW_COUNT;
+
     private final @Nullable LimitBounds briefLimit;
     private final @Nullable BatchMerge firstMerge;
     private final boolean hasWaitingTable;
@@ -96,6 +101,8 @@ final class ParallelMergeInput implements SegmentInput {
     private int rangeCount;
     private long reportedSize = -1;
     private long rowBound;
+    private long singleStreamSkip;
+    private long singleStreamTake = Long.MAX_VALUE;
 
     ParallelMergeInput(
             ObjList<Reader> readers,
@@ -148,6 +155,8 @@ final class ParallelMergeInput implements SegmentInput {
         rangeCount = 0;
         reportedSize = -1;
         rowBound = 0;
+        singleStreamSkip = 0;
+        singleStreamTake = Long.MAX_VALUE;
         if (briefLimit != null) {
             briefLimit.initFunctions(null, open.getExecutionContext());
             briefLimit.evaluate();
@@ -255,12 +264,36 @@ final class ParallelMergeInput implements SegmentInput {
         return preDynamicFilterReportedSize;
     }
 
+    boolean canSkipSingleStream(DriverSegment segment) {
+        return !canSeekExact
+                && !isFixed
+                && !isPrepared
+                && segment.getDriverCount() > 0
+                && segment.getDriver(0).getPipeline().hasNoStages()
+                && segment.getRows().getPhaseCount() == 1;
+    }
+
+    void setSkipRows(long skipRows, long takeRows) {
+        assert !canSeekExact && !isFixed && !isPrepared && skipRows > 0;
+        singleStreamSkip = skipRows;
+        singleStreamTake = Math.max(0L, takeRows);
+    }
+
     @Override
     public int prepare(int phase, SegmentPreparation.Host host) {
         assert phase == 0;
         if (!isPrepared) {
-            final int targetDrivers = isBriefExecution && !isFixed ? 1 : host.getActiveDriverCount();
-            rangeCount = ranges.prepare(targetDrivers, isFixed, hasRowLimit, limitLo, limitHi, memoryTracker, pendingInjection);
+            if (singleStreamSkip > 0) {
+                if (singleStreamTake == 0) {
+                    rangeCount = 0;
+                    isPrepared = true;
+                    return getPhaseCount();
+                }
+                rangeCount = ranges.prepare(1, false, false, 0L, Long.MAX_VALUE, memoryTracker, pendingInjection);
+            } else {
+                final int targetDrivers = isBriefExecution && !isFixed ? 1 : host.getActiveDriverCount();
+                rangeCount = ranges.prepare(targetDrivers, isFixed, hasRowLimit, limitLo, limitHi, memoryTracker, pendingInjection);
+            }
             isPrepared = true;
             if (rangeCount <= 1 && !isFixed) {
                 host.useOwner();
@@ -288,6 +321,8 @@ final class ParallelMergeInput implements SegmentInput {
         rangeCount = 0;
         reportedSize = -1;
         rowBound = 0;
+        singleStreamSkip = 0;
+        singleStreamTake = Long.MAX_VALUE;
         if (briefLimit != null) {
             failure = briefLimit.release(failure);
         }
@@ -482,11 +517,16 @@ final class ParallelMergeInput implements SegmentInput {
             final boolean isAscending = input.isAscending;
             final boolean hasNulls = ranges.hasNulls(range);
             CairoException.rethrowCleanupFailure(merge.resetForNextRange(null));
-            final long residualSkip = range == 0 ? ranges.getResidualSkip() : 0L;
+            final long residualSkip = range == 0
+                    ? (input.singleStreamSkip > 0 ? input.singleStreamSkip : ranges.getResidualSkip())
+                    : 0L;
             if (residualSkip > 0) {
                 merge.setSkipRows(residualSkip);
             }
-            if (input.hasRowLimit && input.rangeCount == 1) {
+            if (input.singleStreamSkip > 0 && input.rangeCount == 1) {
+                final long cap = Math.min(batchRows, Math.max(1L, input.singleStreamTake));
+                merge.demand(cap, cap);
+            } else if (input.hasRowLimit && input.rangeCount == 1) {
                 final long cap = Math.min(batchRows, Math.max(1L, ranges.getWindowRows()));
                 merge.demand(cap, cap);
             } else if (batchRows < BatchRuntime.BATCH_ROW_COUNT) {

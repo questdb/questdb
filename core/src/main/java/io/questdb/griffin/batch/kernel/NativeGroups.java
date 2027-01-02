@@ -148,7 +148,6 @@ public final class NativeGroups {
     private static final MethodHandle RENEW_READER = NativeCalls.bind("qdb_group_renew_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_TOPN = NativeCalls.bind("qdb_group_renew_topn", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_ADMISSION_CAP = NativeCalls.bind("qdb_group_set_admission_cap", JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle SET_EXPECTED_ROWS = NativeCalls.bind("qdb_group_set_expected_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_EXPECTED_ROWS_FILTERED = NativeCalls.bind("qdb_group_set_expected_rows_filtered", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle SET_KEY_CARDINALITY_BOUND = NativeCalls.bind("qdb_group_set_key_cardinality_bound", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
@@ -632,17 +631,6 @@ public final class NativeGroups {
     public static void setAdmissionCap(long grouping, long cap) {
         try {
             NativeCalls.check((long) SET_ADMISSION_CAP.invokeExact(grouping, cap));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /**
-     * Supplies the estimated total input rows across all drivers (0 when unknown).
-     */
-    public static void setExpectedRows(long grouping, long expectedRows) {
-        try {
-            NativeCalls.check((long) SET_EXPECTED_ROWS.invokeExact(grouping, expectedRows));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

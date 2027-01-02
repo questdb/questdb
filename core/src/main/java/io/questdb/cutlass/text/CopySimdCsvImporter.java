@@ -68,7 +68,6 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.DirectIntList;
-import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
@@ -1471,7 +1470,8 @@ public final class CopySimdCsvImporter {
 
             long fileOffset = 0;
             long bufLen = 0;
-            boolean isHeaderDone = !textLoader.isHeaderDetected();
+            final boolean hasHeader = textLoader.isHeaderDetected();
+            boolean isStartDone = false;
             long totalRowsSeen = 0;
             long totalRowsImported = 0;
             long totalErrors = 0;
@@ -1500,43 +1500,57 @@ public final class CopySimdCsvImporter {
                     }
 
                     final boolean isAtEof = fileOffset >= fileLength;
-                    if (!isHeaderDone) {
-                        final long headerStart = skipUtf8Bom(bufAddr, bufLen);
-                        if (headerStart < bufLen
-                                && ReadCsvFunctionFactory.hasMalformedHeaderQuote(bufAddr, headerStart, bufLen, delimiter)) {
-                            safeRollback(tableWriter);
-                            return false;
-                        }
-                        final long nlOff = CsvNativeDecoder.findFirstUnquotedNewline(
-                                bufAddr + headerStart,
-                                bufLen - headerStart,
-                                false,
-                                true
-                        );
-                        if (nlOff < 0 && !isAtEof) {
-                            if (bufCap >= MAX_SERIAL_SLIDING_BUF_BYTES) {
+                    if (!isStartDone) {
+                        if (!hasHeader) {
+                            final long dataStart = skipUtf8Bom(bufAddr, bufLen);
+                            isStartDone = true;
+                            if (dataStart > 0) {
+                                final long remainingAfterBom = bufLen - dataStart;
+                                if (remainingAfterBom <= 0) {
+                                    bufLen = 0;
+                                    continue;
+                                }
+                                Vect.memmove(bufAddr, bufAddr + dataStart, remainingAfterBom);
+                                bufLen = remainingAfterBom;
+                            }
+                        } else {
+                            final long headerStart = skipUtf8Bom(bufAddr, bufLen);
+                            if (headerStart < bufLen
+                                    && ReadCsvFunctionFactory.hasMalformedHeaderQuote(bufAddr, headerStart, bufLen, delimiter)) {
                                 safeRollback(tableWriter);
                                 return false;
                             }
-                            final long newCap = Math.min(fileLength, Math.min(bufCap * 2L, MAX_SERIAL_SLIDING_BUF_BYTES));
-                            bufAddr = Unsafe.realloc(bufAddr, bufCap, newCap, MemoryTag.NATIVE_IMPORT);
-                            bufCap = newCap;
-                            continue;
-                        }
-                        final long dataStart = computeDataStart(bufAddr, bufLen, true, delimiter);
-                        if (dataStart < 0) {
-                            safeRollback(tableWriter);
-                            return false;
-                        }
-                        isHeaderDone = true;
-                        final long remainingAfterHeader = bufLen - dataStart;
-                        if (remainingAfterHeader <= 0) {
-                            bufLen = 0;
-                            continue;
-                        }
-                        if (dataStart > 0) {
-                            Vect.memmove(bufAddr, bufAddr + dataStart, remainingAfterHeader);
-                            bufLen = remainingAfterHeader;
+                            final long nlOff = CsvNativeDecoder.findFirstUnquotedNewline(
+                                    bufAddr + headerStart,
+                                    bufLen - headerStart,
+                                    false,
+                                    true
+                            );
+                            if (nlOff < 0 && !isAtEof) {
+                                if (bufCap >= MAX_SERIAL_SLIDING_BUF_BYTES) {
+                                    safeRollback(tableWriter);
+                                    return false;
+                                }
+                                final long newCap = Math.min(fileLength, Math.min(bufCap * 2L, MAX_SERIAL_SLIDING_BUF_BYTES));
+                                bufAddr = Unsafe.realloc(bufAddr, bufCap, newCap, MemoryTag.NATIVE_IMPORT);
+                                bufCap = newCap;
+                                continue;
+                            }
+                            final long dataStart = computeDataStart(bufAddr, bufLen, true, delimiter);
+                            if (dataStart < 0) {
+                                safeRollback(tableWriter);
+                                return false;
+                            }
+                            isStartDone = true;
+                            final long remainingAfterHeader = bufLen - dataStart;
+                            if (remainingAfterHeader <= 0) {
+                                bufLen = 0;
+                                continue;
+                            }
+                            if (dataStart > 0) {
+                                Vect.memmove(bufAddr, bufAddr + dataStart, remainingAfterHeader);
+                                bufLen = remainingAfterHeader;
+                            }
                         }
                     }
 
@@ -1714,10 +1728,10 @@ public final class CopySimdCsvImporter {
     }
 
     private static long computeDataStart(long addr, long len, boolean hasHeader, byte delimiter) {
-        if (!hasHeader) {
-            return 0;
-        }
         long start = skipUtf8Bom(addr, len);
+        if (!hasHeader) {
+            return start;
+        }
         if (start < len) {
             if (ReadCsvFunctionFactory.hasMalformedHeaderQuote(addr, start, len, delimiter)) {
                 return -1;
@@ -1753,7 +1767,26 @@ public final class CopySimdCsvImporter {
             byte delimiter
     ) throws TextImportException {
         if (!hasHeader) {
-            return 0;
+            if (fileLength < 3) {
+                return 0;
+            }
+            final long bomAddr = Unsafe.malloc(3, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            try {
+                long filled = 0;
+                while (filled < 3) {
+                    final long n = ff.read(fd, bomAddr + filled, 3 - filled, filled);
+                    if (n <= 0) {
+                        throw TextImportException.instance(
+                                CopyImportTask.PHASE_BOUNDARY_CHECK,
+                                "could not read import file (file may have been truncated or modified concurrently) [offset="
+                        ).put(filled).put(", expected=").put(fileLength).put(", errno=").put(ff.errno()).put(']');
+                    }
+                    filled += n;
+                }
+                return skipUtf8Bom(bomAddr, 3);
+            } finally {
+                Unsafe.free(bomAddr, 3, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
         }
         long cap = Math.min(fileLength, HEADER_SCAN_INITIAL_BYTES);
         long bufAddr = 0;

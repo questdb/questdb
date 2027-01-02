@@ -154,11 +154,26 @@ final class LiveViewKernelCheckpointRangeExtremum implements
 
     @Override
     public long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap) {
+        if (3L * Long.BYTES > source.size() - offset) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("truncated live view checkpoint extremum RANGE header");
+        }
         final long frameSize = source.getLong(offset);
         final long size = source.getLong(offset + Long.BYTES);
         final long dequeSize = source.getLong(offset + 2 * Long.BYTES);
         checkFrameSize(frameSize, size);
+        if (dequeSize < 0 || dequeSize > frameSize) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE deque size mismatch");
+        }
         offset += 3 * Long.BYTES;
+        final long remaining = source.size() - offset;
+        final long entryBytes = Long.BYTES + kernel.width;
+        if (size > remaining / entryBytes) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("truncated live view checkpoint extremum RANGE entries");
+        }
+        final long afterRing = remaining - size * entryBytes;
+        if (dequeSize > afterRing / kernel.width) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("truncated live view checkpoint extremum RANGE deque");
+        }
         kernel.initialize(state);
         for (long i = 0; i < size; i++) {
             final long value = append(state, i, source.getLong(offset), heap);

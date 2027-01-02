@@ -566,6 +566,53 @@ final class MergeRanges implements QuietCloseable {
         searchHi = boundHi;
     }
 
+    private long globalMaxBound() {
+        long max = Long.MIN_VALUE;
+        boolean hasAny = false;
+        for (int b = 0, n = tables.size(); b < n; b++) {
+            final IntList nonEmpty = branchNonEmptyFrames.getQuick(b);
+            final int m = nonEmpty.size();
+            if (m == 0) {
+                continue;
+            }
+            final FrameTable table = tables.getQuick(b);
+            final ConcurrentTimeFrameState frames = table.frames();
+            final LongList prefix = branchPrefixRows.getQuick(b);
+            final long lastRows = prefix.getQuick(m) - prefix.getQuick(m - 1);
+            final long bMax = toOutputTime(
+                    frameMaxBound(table, frames, frames.getAddressCache(), nonEmpty.getQuick(m - 1), lastRows),
+                    table.isNano()
+            );
+            if (!hasAny || bMax > max) {
+                max = bMax;
+                hasAny = true;
+            }
+        }
+        return hasAny ? max : Long.MAX_VALUE;
+    }
+
+    private long globalMinBound() {
+        long min = Long.MAX_VALUE;
+        boolean hasAny = false;
+        for (int b = 0, n = tables.size(); b < n; b++) {
+            final IntList nonEmpty = branchNonEmptyFrames.getQuick(b);
+            if (nonEmpty.size() == 0) {
+                continue;
+            }
+            final FrameTable table = tables.getQuick(b);
+            final ConcurrentTimeFrameState frames = table.frames();
+            final long bMin = toOutputTime(
+                    frameMinBound(table, frames, frames.getAddressCache(), nonEmpty.getQuick(0)),
+                    table.isNano()
+            );
+            if (!hasAny || bMin < min) {
+                min = bMin;
+                hasAny = true;
+            }
+        }
+        return hasAny ? min : Long.MIN_VALUE;
+    }
+
     private long frameLowerBound(
             FrameTable table,
             ConcurrentTimeFrameState frames,
@@ -837,7 +884,11 @@ final class MergeRanges implements QuietCloseable {
             @Nullable BatchTestHooks.PendingInjection pendingInjection
     ) {
         if (seekStep == SEEK_LO_PHASE1) {
-            findRankBoundsPhase1(rankLo, Long.MIN_VALUE, Long.MAX_VALUE);
+            final long minBound = globalMinBound();
+            final long maxBound = globalMaxBound();
+            final long initLo = minBound <= maxBound ? minBound : Long.MIN_VALUE;
+            final long initHi = minBound <= maxBound ? maxBound : Long.MAX_VALUE;
+            findRankBoundsPhase1(rankLo, initLo, initHi);
             if (searchLo == searchHi) {
                 tLo = searchLo;
                 seekStep = SEEK_HI_PHASE1;
@@ -863,8 +914,12 @@ final class MergeRanges implements QuietCloseable {
                 tHi = tLo;
                 seekStep = SEEK_CLIP;
             } else {
-                final long initLo = isAscending ? tLo : Long.MIN_VALUE;
-                final long initHi = isAscending ? Long.MAX_VALUE : tLo;
+                final long minBound = globalMinBound();
+                final long maxBound = globalMaxBound();
+                final long boundLo = minBound <= maxBound ? minBound : Long.MIN_VALUE;
+                final long boundHi = minBound <= maxBound ? maxBound : Long.MAX_VALUE;
+                final long initLo = isAscending ? Math.max(tLo, boundLo) : boundLo;
+                final long initHi = isAscending ? boundHi : Math.min(tLo, boundHi);
                 findRankBoundsPhase1(rankHi, initLo, initHi);
                 if (searchLo == searchHi) {
                     tHi = searchLo;

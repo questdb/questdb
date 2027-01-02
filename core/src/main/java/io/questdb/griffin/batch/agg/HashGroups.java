@@ -58,6 +58,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 
+import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
 
 import org.jetbrains.annotations.Nullable;
@@ -83,6 +84,8 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     private final ObjList<AggregateCall> calls;
     // each made by its own thread when it gets its first rows, or a task
     private final ObjList<Driver> drivers = new ObjList<>();
+    private final IntConsumer destroyAllDriver = i -> drivers.getQuick(i).destroy();
+    private final IntConsumer destroyExtraDriver = i -> drivers.getQuick(i + 1).destroy();
     // narrow per-partition fused Top-N or outer aggregate consumer, or null
     private final @Nullable FusedGroupConsumer fusedConsumer;
     private final boolean isMorselOrdered;
@@ -224,16 +227,26 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             }
             isComplete = true;
             // extra drivers never push or merge again in this execution; release them early when partitioned or unkept,
-            // and keep all drivers warm for unpartitioned kept re-executions (trimmed in renew() if over idle budget)
+            // parallelizing destruction on large multi-driver runs to avoid stalling Thread 0
             if (fusedConsumer != null) {
                 if (memory == null || hasPartitionedCombine) {
-                    for (int i = drivers.size() - 1; i >= 0; i--) {
-                        drivers.getQuick(i).destroy();
+                    final int count = drivers.size();
+                    if (count > 1 && (hasPartitionedCombine || groupCount >= 16_384L)) {
+                        CairoException.rethrowCleanupFailure(ParallelFree.runBestEffort(executionContext, count, destroyAllDriver, null));
+                    } else {
+                        for (int i = count - 1; i >= 0; i--) {
+                            drivers.getQuick(i).destroy();
+                        }
                     }
                 }
             } else if (partCount > 1 || memory == null) {
-                for (int i = drivers.size() - 1; i > 0; i--) {
-                    drivers.getQuick(i).destroy();
+                final int extra = drivers.size() - 1;
+                if (extra > 1 && (getPartBytes() >= ParallelFree.MIN_BYTES || groupCount >= 16_384L)) {
+                    CairoException.rethrowCleanupFailure(ParallelFree.runBestEffort(executionContext, extra, destroyExtraDriver, null));
+                } else {
+                    for (int i = drivers.size() - 1; i > 0; i--) {
+                        drivers.getQuick(i).destroy();
+                    }
                 }
             }
         }
@@ -586,6 +599,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             set.address = fusedConsumer.createOrRenew(set.address, set.spec, allocator(), driverCount);
             NativeGroups.setExpectedRowsFiltered(set.address, rowHint, isFilteredHint);
             NativeGroups.setKeyCardinalityBound(set.address, keyCardinalityBound(0, input));
+            if (fusedConsumer instanceof FusedGroupConsumer.TopN topN && topN.isEmptyLimit()) {
+                isEmptyLimit = true;
+                isComplete = true;
+            }
         } else {
             long admissionCap = 0;
             if (admissionLimit != null) {

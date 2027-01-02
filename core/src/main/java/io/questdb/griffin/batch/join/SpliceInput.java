@@ -114,6 +114,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
     private final boolean hasBuildSide;
     private final boolean isFixed;
     private final boolean isOrdered;
+    private final IntList leftKeyColumns = new IntList();
     private final @Nullable FrameTable leftTable;
     private final @Nullable SharedOpen.Hold<SqlExecutionContext> leftHold;
     private final @Nullable SpliceBuild leftBuild;
@@ -124,6 +125,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
     private final @Nullable BatchOpen.Step openRightUpstreamStep;
     private final TimeRanges ranges;
     private final ObjList<Reader> readers;
+    private final IntList rightKeyColumns = new IntList();
     private final @Nullable FrameTable rightTable;
     private final @Nullable SharedOpen.Hold<SqlExecutionContext> rightHold;
     private final @Nullable SpliceBuild rightBuild;
@@ -194,6 +196,16 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         final TimeRanges.RangeSide leftRangeSide = leftTable != null ? new TimeRanges.FrameTableSide(leftTable) : leftBuild.rangeSide;
         final TimeRanges.RangeSide rightRangeSide = rightTable != null ? new TimeRanges.FrameTableSide(rightTable) : rightBuild.rangeSide;
         this.ranges = new TimeRanges(leftRangeSide, rightRangeSide);
+        if (readers.size() > 0) {
+            final long sweepAddr = readers.getQuick(0).driver.getSweepAddress();
+            final long keyCount = Unsafe.getLong(sweepAddr + NativeSweepJoins.SWEEP_KEY_COUNT_OFFSET);
+            final long keysAddr = Unsafe.getLong(sweepAddr + NativeSweepJoins.SWEEP_KEYS_OFFSET);
+            for (int i = 0; i < keyCount; i++) {
+                final long key = keysAddr + (long) i * NativeColumns.KEY_SIZE;
+                leftKeyColumns.add(Unsafe.getInt(key + NativeColumns.KEY_LEFT_OFFSET));
+                rightKeyColumns.add(Unsafe.getInt(key + NativeColumns.KEY_RIGHT_OFFSET));
+            }
+        }
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.getQuick(i).input = this;
         }
@@ -209,13 +221,29 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         return stream.pages;
     }
 
+    private static boolean containsColumn(IntList columns, int column) {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i) == column) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Whether the kernel copies the texts of the rows that it keeps of {@code side}: those of decoded frames, which go with them.
+     * Whether the kernel copies the texts of the rows that it keeps of {@code side}: those of decoded frames
+     * or stages that allocate transient outputs, which go with them.
      */
-    private static boolean copiesTexts(SweepSide side, @Nullable FrameTable table) {
-        if (table != null && table.getAddressCache().hasDecodedFrames()) {
+    private static boolean copiesTexts(SweepSide side, IntList keyColumns, @Nullable FrameTable table, boolean hasStages) {
+        if (table != null && (hasStages || table.getAddressCache().hasDecodedFrames())) {
+            final RecordMetadata meta = side.metadata();
             for (int i = 0, n = side.outputColumns().size(); i < n; i++) {
-                if (ColumnType.isVarSize(side.metadata().getColumnType(side.outputColumns().getQuick(i)))) {
+                if (ColumnType.isVarSize(meta.getColumnType(side.outputColumns().getQuick(i)))) {
+                    return true;
+                }
+            }
+            for (int i = 0, n = keyColumns.size(); i < n; i++) {
+                if (ColumnType.isVarSize(meta.getColumnType(keyColumns.getQuick(i)))) {
                     return true;
                 }
             }
@@ -226,11 +254,20 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
     /**
      * About what the kernel keeps of a row of {@code side} whose texts stay where they are.
      */
-    private static int rowBytes(SweepSide side) {
+    private static int rowBytes(SweepSide side, IntList keyColumns) {
         int bytes = KEPT_ROW_BYTES;
-        for (int i = 0, n = side.outputColumns().size(); i < n; i++) {
-            final int type = side.metadata().getColumnType(side.outputColumns().getQuick(i));
+        final RecordMetadata meta = side.metadata();
+        final IntList outCols = side.outputColumns();
+        for (int i = 0, n = outCols.size(); i < n; i++) {
+            final int type = meta.getColumnType(outCols.getQuick(i));
             bytes += ColumnType.isVarSize(type) ? VIEW_BYTES : ColumnType.sizeOf(type);
+        }
+        for (int i = 0, n = keyColumns.size(); i < n; i++) {
+            final int keyCol = keyColumns.getQuick(i);
+            if (!containsColumn(outCols, keyCol)) {
+                final int type = meta.getColumnType(keyCol);
+                bytes += ColumnType.isVarSize(type) ? VIEW_BYTES : ColumnType.sizeOf(type);
+            }
         }
         return bytes;
     }
@@ -743,7 +780,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
     }
 
     private long rangeRows(int maxRows, @Nullable MemoryTracker tracker) {
-        final long rowBytes = rowBytes(leftSide) + rowBytes(rightSide);
+        final long rowBytes = rowBytes(leftSide, leftKeyColumns) + rowBytes(rightSide, rightKeyColumns);
         final long ceiling = rangeCeiling(rowCount, maxRows, maxRangeRows(width, rowBytes, isOrdered, isFixed));
         final long leftPq = leftTable != null ? leftTable.parquetRowGroupRows(ceiling) : 0;
         final long rightPq = rightTable != null ? rightTable.parquetRowGroupRows(ceiling) : 0;
@@ -755,9 +792,11 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                 rightTable != null ? rightTable.parquetRowGroupRows(Long.MAX_VALUE) : 0
         )
                 : 0;
+        final boolean leftHasStages = firstLeftPipeline != null && !firstLeftPipeline.hasNoStages();
+        final boolean rightHasStages = firstRightPipeline != null && !firstRightPipeline.hasNoStages();
         final boolean copies = hasLimit && (
-                copiesTexts(leftSide, leftTable)
-                        || copiesTexts(rightSide, rightTable)
+                copiesTexts(leftSide, leftKeyColumns, leftTable, leftHasStages)
+                        || copiesTexts(rightSide, rightKeyColumns, rightTable, rightHasStages)
                         || (leftBuild != null && leftBuild.hasCopiedStoreTexts())
                         || (rightBuild != null && rightBuild.hasCopiedStoreTexts())
         );
@@ -1706,38 +1745,67 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         public @Nullable Throwable release(@Nullable Throwable failure) {
             return pool.release(driver.release(failure));
         }
+
+        @Override
+        public void setBatchByteLimit(long bytes) {
+            if (left != null) {
+                left.getPipeline().setBatchByteLimit(bytes);
+            }
+            if (right != null) {
+                right.getPipeline().setBatchByteLimit(bytes);
+            }
+            driver.setBatchByteLimit(bytes);
+        }
     }
 
     /**
-     * The error of a row that a side computes, in the first range that has one. The tasks of a round put out the rows of some
-     * ranges and read those of later ones, so the error waits for the task that puts out the last rows before it.
+     * The error of a row that a side computes, in the first range that has one, tracked independently per side so a
+     * later-timestamp failure on one side never overwrites an earlier-timestamp failure on the other.
      */
     static final class SideFailure {
-        private final AsyncQueryErrorState error = new AsyncQueryErrorState();
-        private int range;
+        private final AsyncQueryErrorState leftError = new AsyncQueryErrorState();
+        private final AsyncQueryErrorState rightError = new AsyncQueryErrorState();
+        private int leftRange;
+        private int rightRange;
 
         synchronized void clear() {
-            error.clear();
-            range = Integer.MAX_VALUE;
+            leftError.clear();
+            rightError.clear();
+            leftRange = Integer.MAX_VALUE;
+            rightRange = Integer.MAX_VALUE;
+        }
+
+        synchronized boolean hasError(boolean isRight) {
+            return isRight ? rightError.hasError() : leftError.hasError();
         }
 
         /**
-         * Whether no one needs a row of range {@code range}, as an earlier one has the error.
+         * Whether no one needs a row of range {@code range} on {@code isRight}, as an earlier range on that side already failed.
          */
-        synchronized boolean isBefore(int range) {
-            return this.range < range;
+        synchronized boolean isBefore(boolean isRight, int range) {
+            return (isRight ? rightRange : leftRange) < range;
         }
 
-        synchronized void set(int range, RuntimeException failure) {
-            if (range < this.range) {
-                this.range = range;
-                error.clear();
-                error.setError(failure);
+        synchronized void set(boolean isRight, int range, RuntimeException failure) {
+            if (isRight) {
+                if (range < rightRange) {
+                    rightRange = range;
+                    rightError.clear();
+                    rightError.setError(failure);
+                }
+            } else if (range < leftRange) {
+                leftRange = range;
+                leftError.clear();
+                leftError.setError(failure);
             }
         }
 
-        synchronized void throwError() {
-            error.throwError();
+        synchronized void throwError(boolean isRight) {
+            if (isRight) {
+                rightError.throwError();
+            } else {
+                leftError.throwError();
+            }
         }
     }
 }

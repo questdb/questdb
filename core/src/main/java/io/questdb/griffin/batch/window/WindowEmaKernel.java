@@ -47,7 +47,7 @@ final class WindowEmaKernel implements WindowKernel {
     private final long tau;
 
     WindowEmaKernel(boolean isVolumeWeighted, double alpha, long tau) {
-        assert tau >= 0 && (tau > 0 || alpha > 0.0 && alpha <= 1.0) : "invalid EMA/VWEMA kernel parameters";
+        assert tau >= 0 && (tau > 0 || alpha > 0.0 && alpha < 2.0) : "invalid EMA/VWEMA kernel parameters";
         this.isVolumeWeighted = isVolumeWeighted;
         this.alpha = alpha;
         this.tau = tau;
@@ -117,7 +117,12 @@ final class WindowEmaKernel implements WindowKernel {
         if (tau == 0) {
             return alpha;
         }
-        final long dt = timestamp - Unsafe.getLong(state + TIMESTAMP);
-        return dt <= 0 ? 1.0 : 1.0 - StrictMath.exp(-(double) dt / tau);
+        final long prev = Unsafe.getLong(state + TIMESTAMP);
+        if (timestamp <= prev) {
+            return 1.0;
+        }
+        final long udt = timestamp - prev;
+        final double dt = udt >= 0 ? (double) udt : (double) (udt >>> 1) * 2.0 + (udt & 1L);
+        return 1.0 - StrictMath.exp(-dt / tau);
     }
 }

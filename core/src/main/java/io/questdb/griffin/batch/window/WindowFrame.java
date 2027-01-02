@@ -304,13 +304,6 @@ final class WindowFrame {
     }
 
     /**
-     * An anchored default RANGE with EXCLUDE CURRENT ROW ends one timestamp tick before the current row.
-     */
-    boolean isAnchoredExcludedRange() {
-        return isAnchored && isLegacyDesignatedTimeRange() && lo == Long.MIN_VALUE && hi == -1;
-    }
-
-    /**
      * A bounded timestamp interval ending at the current row or before it.
      */
     boolean isBoundedPrecedingRange() {

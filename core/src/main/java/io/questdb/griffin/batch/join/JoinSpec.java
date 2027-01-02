@@ -242,7 +242,6 @@ public final class JoinSpec {
             }
             Unsafe.putInt(address + NativeJoins.SPEC_KIND_OFFSET, nativeKind);
             Unsafe.putInt(address + NativeJoins.SPEC_EXTENSION_OFFSET, extension);
-            Unsafe.putInt(address + NativeJoins.SPEC_IS_MARKED_OFFSET, 0);
             Unsafe.putInt(address + NativeJoins.SPEC_IS_COUNTING_OFFSET, isCounting ? 1 : 0);
             Unsafe.putLong(address + NativeJoins.SPEC_KEYS_OFFSET, address + keysOffset);
             Unsafe.putLong(address + NativeJoins.SPEC_KEY_COUNT_OFFSET, keyCount);

@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.window;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.cairo.ColumnType;
-import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 
@@ -161,7 +160,7 @@ final class WindowValueKernels {
                 final long value = batch.values + offset;
                 long end = Unsafe.getLong(state + COUNT);
                 long first = WindowRing.baseOf(ring);
-                while (lo != Long.MIN_VALUE && first < end && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, first))) > -lo) {
+                while (lo != Long.MIN_VALUE && first < end && WindowFrameKernels.isRangeTooOld(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, first)), -lo)) {
                     first++;
                 }
                 WindowRing.dropBefore(ring, first);
@@ -171,14 +170,14 @@ final class WindowValueKernels {
                     WindowValues.copy(width, value, entry + Long.BYTES);
                 }
                 if (isLast) {
-                    while (first + 1 < end && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, first + 1))) >= -hi) {
+                    while (first + 1 < end && WindowFrameKernels.isRangeUnboundedEntered(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, first + 1)), -hi)) {
                         first++;
                     }
                     WindowRing.dropBefore(ring, first);
                 }
                 final long target = output + offset;
                 final long entry = first < end ? WindowRing.addressOf(ring, entrySize, first) : 0;
-                if (entry != 0 && (hi == 0 || Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(entry)) >= -hi)) {
+                if (entry != 0 && (hi == 0 || WindowFrameKernels.isRangeUnboundedEntered(timestamp, Unsafe.getLong(entry), -hi))) {
                     WindowValues.copy(width, entry + Long.BYTES, target);
                 } else if (!isLast && hi == 0 && (!isPartitioned || Unsafe.getLong(state + POSITION) >= 0)) {
                     // For an existing key, the current-row binding returns the input's raw bits when its ring has no answer.
@@ -231,7 +230,7 @@ final class WindowValueKernels {
                 }
                 final long target = output + ((long) i << shift);
                 final long entry = first < end ? WindowRing.addressOf(ring, entrySize, first) : 0;
-                if (entry != 0 && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(entry)) >= -hi) {
+                if (entry != 0 && WindowFrameKernels.isRangeUnboundedEntered(timestamp, Unsafe.getLong(entry), -hi)) {
                     WindowValues.copy(width, entry + Long.BYTES, target);
                 } else {
                     WindowValues.putNull(tag, target);
@@ -595,7 +594,7 @@ final class WindowValueKernels {
          */
         final long streamEnd(long state, long ring, long row, long timestamp) {
             long end = Unsafe.getLong(state + END);
-            while (end < row && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, end + 1))) >= -hi) {
+            while (end < row && WindowFrameKernels.isRangeUnboundedEntered(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, end + 1)), -hi)) {
                 end++;
             }
             Unsafe.putLong(state + END, end);
@@ -607,7 +606,7 @@ final class WindowValueKernels {
          */
         private long streamStart(long state, long ring, long timestamp) {
             long start = Unsafe.getLong(state + START);
-            while (Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, start))) > -lo) {
+            while (WindowFrameKernels.isRangeTooOld(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, start)), -lo)) {
                 start++;
             }
             Unsafe.putLong(state + START, start);

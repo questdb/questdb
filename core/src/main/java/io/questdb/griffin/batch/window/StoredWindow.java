@@ -616,6 +616,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
             synchronized (this) {
                 exec = execution;
             }
+            boolean isTornDown = false;
             try {
                 if (exec != 0) {
                     final SqlExecutionContext context = FREE_CONTEXT.get().context;
@@ -630,12 +631,25 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
                             failure = Misc.foldCleanupFailure(failure, th);
                         }
                     }
-                    NativeWindow.destroy(exec);
+                    try {
+                        NativeWindow.destroy(exec);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailure(failure, th);
+                    }
                 }
                 for (int i = 0, n = held.size(); i < n; i++) {
-                    failure = held.getQuick(i).release(failure);
+                    final BufferOwner owner = held.getQuick(i);
+                    held.setQuick(i, null);
+                    if (owner != null) {
+                        try {
+                            failure = owner.release(failure);
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailure(failure, th);
+                        }
+                    }
                 }
                 held.clear();
+                isTornDown = true;
             } finally {
                 final ExecutionPin detached;
                 synchronized (this) {
@@ -646,8 +660,10 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
                 if (detached != null) {
                     detached.detach();
                 }
-                synchronized (spareRows) {
-                    spareRows.add(this);
+                if (isTornDown && held.size() == 0) {
+                    synchronized (spareRows) {
+                        spareRows.add(this);
+                    }
                 }
             }
             return failure;

@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.window;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 
@@ -129,7 +130,14 @@ final class WindowLagKernel implements WindowKernel {
         public void initialize(long state) {
             Unsafe.putLong(state + FIRST_IDX, 0);
             Unsafe.putLong(state + COUNT, 0);
-            Unsafe.putLong(state + RING, 0);
+            final GroupByAllocator heap = WindowFrameKernels.currentInitHeap();
+            if (heap != null) {
+                final long ring = heap.malloc(ringBytes);
+                Vect.memset(ring, ringBytes, 0);
+                Unsafe.putLong(state + RING, ring);
+            } else {
+                Unsafe.putLong(state + RING, 0);
+            }
         }
 
         @Override

@@ -252,7 +252,6 @@ public class NativeLayoutParityTest {
         verify(rust, "join/ffi.rs:SpecDesc", NativeJoins.SPEC_SIZE,
                 f("kind", NativeJoins.SPEC_KIND_OFFSET),
                 f("extension", NativeJoins.SPEC_EXTENSION_OFFSET),
-                f("is_marked", NativeJoins.SPEC_IS_MARKED_OFFSET),
                 f("is_counting", NativeJoins.SPEC_IS_COUNTING_OFFSET),
                 f("keys", NativeJoins.SPEC_KEYS_OFFSET),
                 f("key_count", NativeJoins.SPEC_KEY_COUNT_OFFSET),

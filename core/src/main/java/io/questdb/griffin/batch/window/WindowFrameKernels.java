@@ -39,21 +39,18 @@ import org.jetbrains.annotations.Nullable;
 /**
  * The frame aggregates of windows over DOUBLE values: sum(), avg(), ksum(), count(), the moments (variance, var_pop,
  * var_samp, stddev, stddev_pop, stddev_samp), the covariances and corr() over (y, x) pairs, and min() and max() over
- * DOUBLE, LONG, DATE, TIMESTAMP and DECIMAL values. Each kernel evaluates the frame shapes legacy's classes of the family
- * evaluate, with their arithmetic in their order, see {@link WindowFrame}:
+ * DOUBLE, LONG, DATE, TIMESTAMP and DECIMAL values. Each kernel evaluates the frame shapes live views stream:
  * <ul>
- *     <li>a frame without rows: NULL, and 0 for count();</li>
- *     <li>{@code ROWS BETWEEN CURRENT ROW AND CURRENT ROW}: the current row's value, which passes infinities on;</li>
  *     <li>a running frame, from UNBOUNDED PRECEDING to the current row, ROWS or RANGE: a running state;</li>
  *     <li>a sliding ROWS frame: the value entering the frame is added, the result written, then the value leaving it
  *     subtracted; a sliding RANGE frame: the values too old leave first, then those that enter are added.</li>
  * </ul>
  * A value that is NULL, or a DOUBLE that is not finite, contributes nothing. The current row's value that the first
  * row of a partition adds to a sliding frame sets the state where legacy's partitioned classes set it, which keeps the
- * sign of a -0.0 that 0.0 plus it loses. The moments and the covariances keep Welford's state in running frames and
- * sums of powers in sliding ones, as legacy.
+ * sign of a -0.0 that 0.0 plus it loses.
  */
-final class WindowFrameKernels {
+public final class WindowFrameKernels {
+    private static final ThreadLocal<InitHeapSlot> INIT_HEAP = ThreadLocal.withInitial(InitHeapSlot::new);
     static final int AVG = 0;
     static final int CORR = 1;
     static final int COUNT = 2;
@@ -73,6 +70,75 @@ final class WindowFrameKernels {
     static final int RUNNING = 4;
 
     private WindowFrameKernels() {
+    }
+
+    /**
+     * Binds {@code heap} for eager per-partition auxiliary slab/ring allocation during kernel {@code initialize()},
+     * returning the previously bound heap so callers restore it in a {@code finally} block.
+     */
+    public static @Nullable GroupByAllocator bindInitHeap(@Nullable GroupByAllocator heap) {
+        final InitHeapSlot slot = INIT_HEAP.get();
+        final GroupByAllocator prev = slot.heap;
+        slot.heap = heap;
+        return prev;
+    }
+
+    static @Nullable GroupByAllocator currentInitHeap() {
+        return INIT_HEAP.get().heap;
+    }
+
+    /**
+     * Returns whether an entry at {@code entryTs} has exited a bounded RANGE frame ending at {@code now} with
+     * maximum distance {@code maxDiff} ({@code maxDiff >= 0}). Uses unsigned 64-bit distance and isolates
+     * {@link Numbers#LONG_NULL} from real timestamps.
+     */
+    static boolean isRangeTooOld(long now, long entryTs, long maxDiff) {
+        if (entryTs == now) {
+            return false;
+        }
+        if (entryTs == Numbers.LONG_NULL || now == Numbers.LONG_NULL) {
+            return true;
+        }
+        final long diff = now >= entryTs ? now - entryTs : entryTs - now;
+        return Long.compareUnsigned(diff, maxDiff) > 0;
+    }
+
+    /**
+     * Returns whether an entry at {@code entryTs} falls inside a bounded RANGE frame {@code [now - maxDiff, now - minDiff]}
+     * ({@code 0 <= minDiff <= maxDiff}), using unsigned 64-bit distance and isolating {@link Numbers#LONG_NULL}.
+     */
+    static boolean isRangeEligible(long now, long entryTs, long minDiff, long maxDiff) {
+        if (entryTs == now) {
+            return minDiff == 0;
+        }
+        if (entryTs == Numbers.LONG_NULL || now == Numbers.LONG_NULL) {
+            return false;
+        }
+        final long diff = now >= entryTs ? now - entryTs : entryTs - now;
+        return Long.compareUnsigned(diff, maxDiff) <= 0 && Long.compareUnsigned(diff, minDiff) >= 0;
+    }
+
+    /**
+     * Returns whether an entry at {@code entryTs} has entered an {@code UNBOUNDED PRECEDING AND minDiff PRECEDING}
+     * RANGE frame at {@code now} ({@code minDiff >= 0}), using unsigned 64-bit distance and isolating
+     * {@link Numbers#LONG_NULL} peers from real timestamps.
+     */
+    static boolean isRangeUnboundedEntered(long now, long entryTs, long minDiff) {
+        if (minDiff == 0) {
+            return true;
+        }
+        if (entryTs == now) {
+            return false;
+        }
+        if (entryTs == Numbers.LONG_NULL || now == Numbers.LONG_NULL) {
+            return true;
+        }
+        final long diff = now >= entryTs ? now - entryTs : entryTs - now;
+        return Long.compareUnsigned(diff, minDiff) >= 0;
+    }
+
+    private static final class InitHeapSlot {
+        @Nullable GroupByAllocator heap;
     }
 
     /**
@@ -210,14 +276,10 @@ final class WindowFrameKernels {
         private static final int READ_DOUBLE = 1;
         private static final int READ_STAR = 2;
         private final int accumulatorSize;
-        // the bytes of a row's input in a ring: one DOUBLE or a pair
-        private final int entrySize;
         private final boolean isBivariate;
         private final boolean isPartitioned;
         private final boolean isSample;
         private final boolean isSqrt;
-        // the moments and the covariances keep Welford's state rather than sums of powers
-        private final boolean isWelford;
         private final int op;
         private final int read;
         // the offsets of the streaming state: the rows of the partition, its ring, and for a RANGE frame the position
@@ -231,6 +293,7 @@ final class WindowFrameKernels {
 
         Accumulate(int op, int type, WindowFrame frame, boolean isPartitioned) {
             super(frame);
+            assert shape == RUNNING || shape == ROWS || shape == RANGE : "unsupported live view frame shape: " + shape;
             this.op = op;
             this.tag = ColumnType.tagOf(type);
             this.shift = type == ColumnType.UNDEFINED ? 0 : AggregateArguments.shiftOf(type);
@@ -239,8 +302,8 @@ final class WindowFrameKernels {
             this.isBivariate = op == CORR || op == COVAR_POP || op == COVAR_SAMP;
             this.isSample = op == VAR_SAMP || op == STDDEV_SAMP || op == COVAR_SAMP;
             this.isSqrt = op == STDDEV_POP || op == STDDEV_SAMP;
-            this.isWelford = shape == RUNNING;
-            this.entrySize = isBivariate ? 2 * Double.BYTES : Double.BYTES;
+            assert shape == RUNNING || op == AVG || op == SUM || op == COUNT || op == KSUM
+                    : "sliding Accumulate only supports AVG, SUM, COUNT, KSUM";
             this.accumulatorSize = switch (op) {
                 case COUNT -> Long.BYTES;
                 case AVG, SUM -> 2 * Long.BYTES;
@@ -269,10 +332,10 @@ final class WindowFrameKernels {
         @Override
         public int stateSize() {
             return switch (shape) {
-                case CURRENT, EMPTY -> 0;
                 case RANGE -> frameEndOffset + Long.BYTES;
                 case ROWS -> endOffset;
-                default -> accumulatorSize;
+                case RUNNING -> accumulatorSize;
+                default -> throw new AssertionError(shape);
             };
         }
 
@@ -303,16 +366,6 @@ final class WindowFrameKernels {
         @Override
         public int stream(Batch batch, long output, @Nullable WindowAccumulatorGroup group, int projectionLo) {
             switch (shape) {
-                case EMPTY -> {
-                    for (int i = 0; i < batch.count; i++) {
-                        writeEmpty(output + ((long) i << 3));
-                    }
-                }
-                case CURRENT -> {
-                    for (int i = 0; i < batch.count; i++) {
-                        writeCurrent(batch.values, batch.secondValues, i, output + ((long) i << 3));
-                    }
-                }
                 case RUNNING -> streamRunning(batch, output, group, projectionLo);
                 case ROWS -> streamRows(batch, output, group, projectionLo);
                 case RANGE -> streamRange(batch, output, group, projectionLo);
@@ -347,36 +400,23 @@ final class WindowFrameKernels {
                 case CORR, COVAR_POP, COVAR_SAMP -> {
                     final long count = Unsafe.getLong(state + 40) + 1;
                     Unsafe.putLong(state + 40, count);
-                    if (isWelford) {
-                        final double oldMeanX = Unsafe.getDouble(state);
-                        final double meanX = oldMeanX + (x - oldMeanX) / count;
-                        final double oldMeanY = Unsafe.getDouble(state + 8);
-                        final double meanY = oldMeanY + (v - oldMeanY) / count;
-                        Unsafe.putDouble(state, meanX);
-                        Unsafe.putDouble(state + 8, meanY);
-                        Unsafe.putDouble(state + 16, Unsafe.getDouble(state + 16) + (x - meanX) * (x - oldMeanX));
-                        Unsafe.putDouble(state + 24, Unsafe.getDouble(state + 24) + (v - meanY) * (v - oldMeanY));
-                        Unsafe.putDouble(state + 32, Unsafe.getDouble(state + 32) + (x - meanX) * (v - oldMeanY));
-                    } else {
-                        Unsafe.putDouble(state, Unsafe.getDouble(state) + x);
-                        Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) + v);
-                        Unsafe.putDouble(state + 16, Unsafe.getDouble(state + 16) + x * x);
-                        Unsafe.putDouble(state + 24, Unsafe.getDouble(state + 24) + v * v);
-                        Unsafe.putDouble(state + 32, Unsafe.getDouble(state + 32) + x * v);
-                    }
+                    final double oldMeanX = Unsafe.getDouble(state);
+                    final double meanX = oldMeanX + (x - oldMeanX) / count;
+                    final double oldMeanY = Unsafe.getDouble(state + 8);
+                    final double meanY = oldMeanY + (v - oldMeanY) / count;
+                    Unsafe.putDouble(state, meanX);
+                    Unsafe.putDouble(state + 8, meanY);
+                    Unsafe.putDouble(state + 16, Unsafe.getDouble(state + 16) + (x - meanX) * (x - oldMeanX));
+                    Unsafe.putDouble(state + 24, Unsafe.getDouble(state + 24) + (v - meanY) * (v - oldMeanY));
+                    Unsafe.putDouble(state + 32, Unsafe.getDouble(state + 32) + (x - meanX) * (v - oldMeanY));
                 }
                 default -> {
                     final long count = Unsafe.getLong(state + 16) + 1;
                     Unsafe.putLong(state + 16, count);
-                    if (isWelford) {
-                        final double oldMean = Unsafe.getDouble(state);
-                        final double mean = oldMean + (v - oldMean) / count;
-                        Unsafe.putDouble(state, mean);
-                        Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) + (v - mean) * (v - oldMean));
-                    } else {
-                        Unsafe.putDouble(state, Unsafe.getDouble(state) + v);
-                        Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) + v * v);
-                    }
+                    final double oldMean = Unsafe.getDouble(state);
+                    final double mean = oldMean + (v - oldMean) / count;
+                    Unsafe.putDouble(state, mean);
+                    Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) + (v - mean) * (v - oldMean));
                 }
             }
         }
@@ -393,7 +433,7 @@ final class WindowFrameKernels {
             }
         }
 
-        private void assign(long state, double v, double x) {
+        private void assign(long state, double v) {
             switch (op) {
                 case AVG, SUM -> {
                     Unsafe.putDouble(state, v);
@@ -405,27 +445,7 @@ final class WindowFrameKernels {
                     Unsafe.putDouble(state + 8, 0.0);
                     Unsafe.putLong(state + 16, 1);
                 }
-                case CORR, COVAR_POP, COVAR_SAMP -> {
-                    if (isWelford) {
-                        Unsafe.putDouble(state, x);
-                        Unsafe.putDouble(state + 8, v);
-                        Unsafe.putDouble(state + 16, 0.0);
-                        Unsafe.putDouble(state + 24, 0.0);
-                        Unsafe.putDouble(state + 32, 0.0);
-                    } else {
-                        Unsafe.putDouble(state, x);
-                        Unsafe.putDouble(state + 8, v);
-                        Unsafe.putDouble(state + 16, x * x);
-                        Unsafe.putDouble(state + 24, v * v);
-                        Unsafe.putDouble(state + 32, x * v);
-                    }
-                    Unsafe.putLong(state + 40, 1);
-                }
-                default -> {
-                    Unsafe.putDouble(state, v);
-                    Unsafe.putDouble(state + 8, isWelford ? 0.0 : v * v);
-                    Unsafe.putLong(state + 16, 1);
-                }
+                default -> throw new AssertionError(op);
             }
         }
 
@@ -445,6 +465,21 @@ final class WindowFrameKernels {
             return Numbers.isFinite(v) && (!isBivariate || Numbers.isFinite(x));
         }
 
+        private boolean isNonFiniteSum(long state) {
+            if (!Numbers.isFinite(Unsafe.getDouble(state))) {
+                return true;
+            }
+            return op == KSUM && !Numbers.isFinite(Unsafe.getDouble(state + 8));
+        }
+
+        private long slidingCount(long state) {
+            return switch (op) {
+                case COUNT -> Unsafe.getLong(state);
+                case KSUM -> Unsafe.getLong(state + 16);
+                default -> Unsafe.getLong(state + 8);
+            };
+        }
+
         /**
          * The ROWS frame of each row: the value entering it, the current one or the one -hi rows back, is added, the
          * result written, then the value -lo rows back, which leaves the frame of the next row, subtracted. A
@@ -456,32 +491,40 @@ final class WindowFrameKernels {
                 final long ring = state + ringOffset;
                 final long row = Unsafe.getLong(state + rowOffset);
                 final double v = input(batch.values, i);
-                final double x = isBivariate ? Unsafe.getDouble(batch.secondValues + ((long) i << 3)) : 0;
                 if (hi == 0) {
-                    if (qualifies(v, x)) {
+                    if (Numbers.isFinite(v)) {
                         // A new key assigns its first input. A reset key retains its allocated ring and adds to +0.
                         if (isPartitioned && row == 0 && !WindowRing.isAllocated(ring)) {
-                            assign(state, v, x);
+                            assign(state, v);
                         } else {
-                            add(state, v, x);
+                            add(state, v, 0);
                         }
                     }
                 } else if (row + hi >= 0) {
-                    addEntry(state, WindowRing.addressOf(ring, entrySize, row + hi));
+                    addEntry(state, WindowRing.addressOf(ring, Double.BYTES, row + hi));
                 }
                 writeResults(state, i, output, group, projectionLo);
+                boolean didSubtract = false;
                 if (lo != Long.MIN_VALUE && row + lo >= 0) {
-                    final long entry = WindowRing.addressOf(ring, entrySize, row + lo);
-                    final double leaving = Unsafe.getDouble(entry);
-                    final double leavingX = isBivariate ? Unsafe.getDouble(entry + Double.BYTES) : 0;
-                    if (qualifies(leaving, leavingX)) {
-                        subtract(state, leaving, leavingX);
+                    final double leaving = Unsafe.getDouble(WindowRing.addressOf(ring, Double.BYTES, row + lo));
+                    if (Numbers.isFinite(leaving)) {
+                        subtract(state, leaving);
+                        didSubtract = true;
                     }
                 }
-                final long entry = WindowRing.append(ring, batch.heap, entrySize, row);
+                final long entry = WindowRing.append(ring, batch.heap, Double.BYTES, row);
                 Unsafe.putDouble(entry, v);
-                if (isBivariate) {
-                    Unsafe.putDouble(entry + Double.BYTES, x);
+                if (didSubtract && op != COUNT) {
+                    if (slidingCount(state) == 0) {
+                        Vect.memset(state, accumulatorSize, 0);
+                    } else if (isNonFiniteSum(state)) {
+                        Vect.memset(state, accumulatorSize, 0);
+                        final long firstActive = Math.max(0, row + lo + 1);
+                        final long lastActive = row + hi;
+                        for (long p = firstActive; p <= lastActive; p++) {
+                            addEntry(state, WindowRing.addressOf(ring, Double.BYTES, p));
+                        }
+                    }
                 }
                 Unsafe.putLong(state + rowOffset, row + 1);
                 WindowRing.dropBefore(ring, row + 1 + (lo != Long.MIN_VALUE ? lo : hi));
@@ -495,7 +538,7 @@ final class WindowFrameKernels {
          * timestamp is within the frame's bounds enter the frame, in timestamp order.
          */
         private void streamRange(Batch batch, long output, @Nullable WindowAccumulatorGroup group, int projectionLo) {
-            final int recordSize = Long.BYTES + entrySize;
+            final int recordSize = Long.BYTES + Double.BYTES;
             final long minDiff = -hi;
             final long maxDiff = -lo;
             for (int i = 0; i < batch.count; i++) {
@@ -507,34 +550,41 @@ final class WindowFrameKernels {
                 long frameEnd = Unsafe.getLong(state + frameEndOffset);
                 long base = WindowRing.baseOf(ring);
                 if (lo != Long.MIN_VALUE) {
-                    while (base < end && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, recordSize, base))) > maxDiff) {
+                    boolean didSubtract = false;
+                    while (base < end && isRangeTooOld(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, recordSize, base)), maxDiff)) {
                         if (base < frameEnd) {
                             final long entry = WindowRing.addressOf(ring, recordSize, base) + Long.BYTES;
-                            subtract(state, Unsafe.getDouble(entry), isBivariate ? Unsafe.getDouble(entry + Double.BYTES) : 0);
+                            subtract(state, Unsafe.getDouble(entry));
+                            didSubtract = true;
                         } else {
                             frameEnd = base + 1;
                         }
                         base++;
                         WindowRing.dropBefore(ring, base);
                     }
+                    if (didSubtract && op != COUNT) {
+                        if (base >= frameEnd || slidingCount(state) == 0) {
+                            Vect.memset(state, accumulatorSize, 0);
+                        } else if (isNonFiniteSum(state)) {
+                            Vect.memset(state, accumulatorSize, 0);
+                            for (long p = base; p < frameEnd; p++) {
+                                add(state, Unsafe.getDouble(WindowRing.addressOf(ring, recordSize, p) + Long.BYTES), 0);
+                            }
+                        }
+                    }
                 }
                 final double v = input(batch.values, i);
-                final double x = isBivariate ? Unsafe.getDouble(batch.secondValues + ((long) i << 3)) : 0;
-                if (qualifies(v, x)) {
+                if (Numbers.isFinite(v)) {
                     final long record = WindowRing.append(ring, batch.heap, recordSize, end++);
                     Unsafe.putLong(record, timestamp);
                     Unsafe.putDouble(record + Long.BYTES, v);
-                    if (isBivariate) {
-                        Unsafe.putDouble(record + Long.BYTES + Double.BYTES, x);
-                    }
                 }
                 // the first row of a partition sets the state of its partitioned frame
                 boolean isFirst = isPartitioned && row == 0;
                 if (lo != Long.MIN_VALUE) {
                     for (; frameEnd < end; frameEnd++) {
                         final long record = WindowRing.addressOf(ring, recordSize, frameEnd);
-                        final long diff = Numbers.saturatedAbsDiff(Unsafe.getLong(record), timestamp);
-                        if (diff > maxDiff || diff < minDiff) {
+                        if (!isRangeEligible(timestamp, Unsafe.getLong(record), minDiff, maxDiff)) {
                             break;
                         }
                         isFirst = addRecord(state, record, isFirst);
@@ -542,7 +592,7 @@ final class WindowFrameKernels {
                 } else {
                     while (base < end) {
                         final long record = WindowRing.addressOf(ring, recordSize, base);
-                        if (Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(record)) < minDiff) {
+                        if (!isRangeUnboundedEntered(timestamp, Unsafe.getLong(record), minDiff)) {
                             break;
                         }
                         isFirst = addRecord(state, record, isFirst);
@@ -559,9 +609,8 @@ final class WindowFrameKernels {
 
         private void addEntry(long state, long entry) {
             final double v = Unsafe.getDouble(entry);
-            final double x = isBivariate ? Unsafe.getDouble(entry + Double.BYTES) : 0;
-            if (qualifies(v, x)) {
-                add(state, v, x);
+            if (Numbers.isFinite(v)) {
+                add(state, v, 0);
             }
         }
 
@@ -571,16 +620,15 @@ final class WindowFrameKernels {
          */
         private boolean addRecord(long state, long record, boolean isFirst) {
             final double v = Unsafe.getDouble(record + Long.BYTES);
-            final double x = isBivariate ? Unsafe.getDouble(record + Long.BYTES + Double.BYTES) : 0;
             if (isFirst) {
-                assign(state, v, x);
+                assign(state, v);
             } else {
-                add(state, v, x);
+                add(state, v, 0);
             }
             return false;
         }
 
-        private void subtract(long state, double v, double x) {
+        private void subtract(long state, double v) {
             switch (op) {
                 case AVG, SUM -> {
                     Unsafe.putDouble(state, Unsafe.getDouble(state) - v);
@@ -595,19 +643,7 @@ final class WindowFrameKernels {
                     Unsafe.putDouble(state, t);
                     Unsafe.putLong(state + 16, Unsafe.getLong(state + 16) - 1);
                 }
-                case CORR, COVAR_POP, COVAR_SAMP -> {
-                    Unsafe.putDouble(state, Unsafe.getDouble(state) - x);
-                    Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) - v);
-                    Unsafe.putDouble(state + 16, Unsafe.getDouble(state + 16) - x * x);
-                    Unsafe.putDouble(state + 24, Unsafe.getDouble(state + 24) - v * v);
-                    Unsafe.putDouble(state + 32, Unsafe.getDouble(state + 32) - x * v);
-                    Unsafe.putLong(state + 40, Unsafe.getLong(state + 40) - 1);
-                }
-                default -> {
-                    Unsafe.putDouble(state, Unsafe.getDouble(state) - v);
-                    Unsafe.putDouble(state + 8, Unsafe.getDouble(state + 8) - v * v);
-                    Unsafe.putLong(state + 16, Unsafe.getLong(state + 16) - 1);
-                }
+                default -> throw new AssertionError(op);
             }
         }
 
@@ -623,19 +659,13 @@ final class WindowFrameKernels {
                         Unsafe.putDouble(target, Unsafe.getLong(state + 16) != 0 ? Unsafe.getDouble(state) : Double.NaN);
                 case SUM ->
                         Unsafe.putDouble(target, Unsafe.getLong(state + 8) != 0 ? Unsafe.getDouble(state) : Double.NaN);
-                case CORR -> Unsafe.putDouble(target, isWelford
-                        ? AbstractBivariateStatWindowFunctionFactory.computeCorrWelford(Unsafe.getDouble(state + 32), Unsafe.getDouble(state + 16),
-                        Unsafe.getDouble(state + 24), Unsafe.getLong(state + 40))
-                        : AbstractBivariateStatWindowFunctionFactory.computeCorr(Unsafe.getDouble(state + 32), Unsafe.getDouble(state + 16),
-                        Unsafe.getDouble(state + 24), Unsafe.getDouble(state), Unsafe.getDouble(state + 8), Unsafe.getLong(state + 40)));
-                case COVAR_POP, COVAR_SAMP -> Unsafe.putDouble(target, isWelford
-                        ? AbstractBivariateStatWindowFunctionFactory.computeCovarWelford(Unsafe.getDouble(state + 32), Unsafe.getLong(state + 40), isSample)
-                        : AbstractBivariateStatWindowFunctionFactory.computeCovar(Unsafe.getDouble(state + 32), Unsafe.getDouble(state),
-                        Unsafe.getDouble(state + 8), Unsafe.getLong(state + 40), isSample));
-                default -> Unsafe.putDouble(target, isWelford
-                        ? AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(Unsafe.getDouble(state + 8), Unsafe.getLong(state + 16), isSample, isSqrt)
-                        : AbstractStdDevDoubleWindowFunctionFactory.computeResult(Unsafe.getDouble(state), Unsafe.getDouble(state + 8),
-                        Unsafe.getLong(state + 16), isSample, isSqrt));
+                case CORR -> Unsafe.putDouble(target, AbstractBivariateStatWindowFunctionFactory.computeCorrWelford(
+                        Unsafe.getDouble(state + 32), Unsafe.getDouble(state + 16),
+                        Unsafe.getDouble(state + 24), Unsafe.getLong(state + 40)));
+                case COVAR_POP, COVAR_SAMP -> Unsafe.putDouble(target, AbstractBivariateStatWindowFunctionFactory.computeCovarWelford(
+                        Unsafe.getDouble(state + 32), Unsafe.getLong(state + 40), isSample));
+                default -> Unsafe.putDouble(target, AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
+                        Unsafe.getDouble(state + 8), Unsafe.getLong(state + 16), isSample, isSqrt));
             }
         }
 
@@ -646,50 +676,19 @@ final class WindowFrameKernels {
                 group.write(state, ((long) projectionLo + row) << 3);
             }
         }
-
-        /**
-         * The result of a frame of the current row alone, as legacy's class of that frame writes it: the value as it
-         * is for the sums, which passes infinities on, and the count or the statistic of the one value otherwise.
-         */
-        private void writeCurrent(long values, long secondValues, int row, long target) {
-            final double v = input(values, row);
-            switch (op) {
-                case AVG, KSUM, SUM -> Unsafe.putDouble(target, v);
-                case COUNT -> Unsafe.putLong(target, Numbers.isFinite(v) ? 1 : 0);
-                case CORR, COVAR_POP, COVAR_SAMP ->
-                        Unsafe.putDouble(target, qualifies(v, Unsafe.getDouble(secondValues + ((long) row << 3)))
-                                && op == COVAR_POP ? 0.0 : Double.NaN);
-                default -> Unsafe.putDouble(target, Numbers.isFinite(v) && !isSample ? 0.0 : Double.NaN);
-            }
-        }
-
-        private void writeEmpty(long target) {
-            if (op == COUNT) {
-                Unsafe.putLong(target, 0);
-            } else {
-                Unsafe.putDouble(target, Double.NaN);
-            }
-        }
     }
 
     /**
      * max() and min(): the greatest or least value of the frame that is not NULL, a DOUBLE that is not finite being
-     * NULL, by legacy's comparator of the type: {@code Double.compare} for max(DOUBLE), {@code Numbers.compare},
-     * which takes values within 1e-10 as equal, for min(DOUBLE), the order of the longs for LONG, DATE and TIMESTAMP,
-     * and the order of the unscaled values for a DECIMAL of any width. Of equal values the first one in the frame
-     * stays. A running frame folds the values into the extremum; a sliding frame keeps a deque of the
-     * positions whose values a later value does not beat, and drops the front by its position when it leaves the
-     * frame. Values keep the bytes of their type, from 1 to 32.
+     * NULL, using exact {@code Double.compare} for DOUBLE, signed long order for LONG, DATE and TIMESTAMP,
+     * and signed unscaled order for DECIMAL of any width. Of equal values the first one in the frame stays.
+     * Supports running frames and bounded sliding RANGE frames (bounded ROWS frames use {@link LiveViewRowsExtremum}).
      */
     static final class Extremum extends Frame {
-        // the streaming state: the extremum, whether there is one, the rows of the partition, the ring of the values
-        // of the last rows of a ROWS frame that ends before the current row, or of the timestamps and the values of a
-        // RANGE frame, the deque of positions and values, and its first position and the position after its last one,
-        // and the position after the last entry of a RANGE frame's ring and the first position the frame does not hold
         static final int VALUE = 0;
         static final int HAS_VALUE = VALUE + 32;
-        private static final int ROW = HAS_VALUE + Long.BYTES;
-        static final int RING = ROW + Long.BYTES;
+        private static final int RUNNING_STATE_SIZE = HAS_VALUE + Long.BYTES;
+        static final int RING = RUNNING_STATE_SIZE;
         static final int DEQUE = RING + WindowRing.SIZE;
         static final int DEQUE_END = DEQUE + WindowRing.SIZE;
         static final int END = DEQUE_END + Long.BYTES;
@@ -698,27 +697,25 @@ final class WindowFrameKernels {
         // a deque entry: a position and its value, and a RANGE ring's record: a timestamp and a value
         final int entrySize;
         private final boolean isMax;
-        // the deque of a sliding frame, which a frame from UNBOUNDED PRECEDING replaces with the extremum
-        private final boolean isSliding;
         private final int shift;
         final int tag;
         final int width;
 
         Extremum(boolean isMax, int type, WindowFrame frame) {
             super(frame);
+            assert shape == RUNNING || (shape == RANGE && lo != Long.MIN_VALUE)
+                    : "Extremum only supports RUNNING or bounded preceding RANGE frames";
             this.isMax = isMax;
             this.tag = ColumnType.tagOf(type);
             this.shift = ColumnType.pow2SizeOf(type);
             this.width = 1 << shift;
             this.entrySize = Long.BYTES + Math.max(width, Long.BYTES);
-            this.isSliding = (shape == ROWS || shape == RANGE) && lo != Long.MIN_VALUE;
         }
 
         @Override
         public void initialize(long state) {
             Unsafe.putLong(state + HAS_VALUE, 0);
-            if (shape == ROWS || shape == RANGE) {
-                Unsafe.putLong(state + ROW, 0);
+            if (shape == RANGE) {
                 WindowRing.initialize(state + RING);
                 WindowRing.initialize(state + DEQUE);
                 Unsafe.putLong(state + DEQUE_END, 0);
@@ -730,21 +727,15 @@ final class WindowFrameKernels {
         @Override
         public int stateSize() {
             return switch (shape) {
-                case CURRENT, EMPTY -> 0;
-                case RUNNING -> ROW;
-                default -> STATE_SIZE;
+                case RUNNING -> RUNNING_STATE_SIZE;
+                case RANGE -> STATE_SIZE;
+                default -> throw new AssertionError(shape);
             };
         }
 
         @Override
         public int stream(Batch batch, long output) {
             switch (shape) {
-                case EMPTY -> {
-                    for (int i = 0; i < batch.count; i++) {
-                        WindowValues.putNull(tag, output + ((long) i << shift));
-                    }
-                }
-                case CURRENT -> Vect.memcpy(output, batch.values, (long) batch.count << shift);
                 case RUNNING -> {
                     for (int i = 0; i < batch.count; i++) {
                         final long state = Unsafe.getLong(batch.states + ((long) i << 3));
@@ -752,7 +743,6 @@ final class WindowFrameKernels {
                         writeExtremum(Unsafe.getLong(state + HAS_VALUE) != 0 ? state + VALUE : 0, output + ((long) i << shift));
                     }
                 }
-                case ROWS -> streamRows(batch, output);
                 case RANGE -> streamRange(batch, output);
                 default -> throw new AssertionError(shape);
             }
@@ -771,13 +761,11 @@ final class WindowFrameKernels {
         }
 
         /**
-         * Whether the value at {@code value} beats the value at {@code other}, as legacy's comparator of the type
-         * tells.
+         * Whether the value at {@code value} beats the value at {@code other}.
          */
         private boolean isBetter(long value, long other) {
             final int comparison = switch (tag) {
-                case ColumnType.DOUBLE -> isMax ? Double.compare(Unsafe.getDouble(value), Unsafe.getDouble(other))
-                        : Numbers.compare(Unsafe.getDouble(value), Unsafe.getDouble(other));
+                case ColumnType.DOUBLE -> Double.compare(Unsafe.getDouble(value), Unsafe.getDouble(other));
                 case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
                      ColumnType.DECIMAL128,
                      ColumnType.DECIMAL256 -> DecimalLimbs.compare(value, other, shift);
@@ -809,47 +797,10 @@ final class WindowFrameKernels {
         }
 
         /**
-         * The ROWS frame of each row: the value entering it, the current one or the one -hi rows back, joins the deque,
-         * or the extremum of a frame from UNBOUNDED PRECEDING, the result is written, then the front leaves the deque if
-         * it is the row -lo rows back. The ring keeps the values of the last -hi rows.
-         */
-        private void streamRows(Batch batch, long output) {
-            for (int i = 0; i < batch.count; i++) {
-                final long state = Unsafe.getLong(batch.states + ((long) i << 3));
-                final long ring = state + RING;
-                final long row = Unsafe.getLong(state + ROW);
-                final long value = value(batch.values, i);
-                final long position = row + hi;
-                if (position >= 0) {
-                    final long entering = hi == 0 ? value : WindowRing.addressOf(ring, width, position);
-                    if (isSliding) {
-                        if (!isNull(entering)) {
-                            push(state, batch.heap, position, entering);
-                        }
-                    } else {
-                        fold(state, HAS_VALUE, entering);
-                    }
-                }
-                final long target = output + ((long) i << shift);
-                if (isSliding) {
-                    writeFront(state, target);
-                    dropFront(state, row + lo);
-                } else {
-                    writeExtremum(Unsafe.getLong(state + HAS_VALUE) != 0 ? state + VALUE : 0, target);
-                }
-                if (hi < 0) {
-                    WindowValues.copy(width, value, WindowRing.append(ring, batch.heap, width, row));
-                    WindowRing.dropBefore(ring, row + 1 + hi);
-                }
-                Unsafe.putLong(state + ROW, row + 1);
-            }
-        }
-
-        /**
-         * The RANGE frame of each row: the ring keeps the timestamps and the values that are not NULL, from the frame's
-         * first one, or, from UNBOUNDED PRECEDING, those that did not enter the frame yet. The values too old for the
-         * frame leave it, and the deque's front with them, the current one enters the ring, then those whose distance
-         * from the current timestamp is within the frame's bounds join the deque, or the extremum, in timestamp order.
+         * The bounded RANGE frame of each row: the ring keeps the timestamps and the values that are not NULL. The
+         * values too old for the frame leave it, and the deque's front with them, the current one enters the ring,
+         * then those whose distance from the current timestamp is within the frame's bounds join the deque in
+         * timestamp order.
          */
         private void streamRange(Batch batch, long output) {
             final long minDiff = -hi;
@@ -861,16 +812,14 @@ final class WindowFrameKernels {
                 long end = Unsafe.getLong(state + END);
                 long frameEnd = Unsafe.getLong(state + FRAME_END);
                 long base = WindowRing.baseOf(ring);
-                if (isSliding) {
-                    while (base < end && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, base))) > maxDiff) {
-                        if (base < frameEnd) {
-                            dropFront(state, base);
-                        } else {
-                            frameEnd = base + 1;
-                        }
-                        base++;
-                        WindowRing.dropBefore(ring, base);
+                while (base < end && isRangeTooOld(timestamp, Unsafe.getLong(WindowRing.addressOf(ring, entrySize, base)), maxDiff)) {
+                    if (base < frameEnd) {
+                        dropFront(state, base);
+                    } else {
+                        frameEnd = base + 1;
                     }
+                    base++;
+                    WindowRing.dropBefore(ring, base);
                 }
                 final long value = value(batch.values, i);
                 if (!isNull(value)) {
@@ -878,28 +827,14 @@ final class WindowFrameKernels {
                     Unsafe.putLong(record, timestamp);
                     WindowValues.copy(width, value, record + Long.BYTES);
                 }
-                if (isSliding) {
-                    for (; frameEnd < end; frameEnd++) {
-                        final long record = WindowRing.addressOf(ring, entrySize, frameEnd);
-                        final long diff = Numbers.saturatedAbsDiff(Unsafe.getLong(record), timestamp);
-                        if (diff > maxDiff || diff < minDiff) {
-                            break;
-                        }
-                        push(state, batch.heap, frameEnd, record + Long.BYTES);
+                for (; frameEnd < end; frameEnd++) {
+                    final long record = WindowRing.addressOf(ring, entrySize, frameEnd);
+                    if (!isRangeEligible(timestamp, Unsafe.getLong(record), minDiff, maxDiff)) {
+                        break;
                     }
-                    writeFront(state, output + ((long) i << shift));
-                } else {
-                    while (base < end) {
-                        final long record = WindowRing.addressOf(ring, entrySize, base);
-                        if (Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(record)) < minDiff) {
-                            break;
-                        }
-                        fold(state, HAS_VALUE, record + Long.BYTES);
-                        base++;
-                        WindowRing.dropBefore(ring, base);
-                    }
-                    writeExtremum(Unsafe.getLong(state + HAS_VALUE) != 0 ? state + VALUE : 0, output + ((long) i << shift));
+                    push(state, batch.heap, frameEnd, record + Long.BYTES);
                 }
+                writeFront(state, output + ((long) i << shift));
                 Unsafe.putLong(state + END, end);
                 Unsafe.putLong(state + FRAME_END, frameEnd);
             }
@@ -983,7 +918,8 @@ final class WindowFrameKernels {
             Unsafe.putLong(state + LO_IDX, 0);
             Unsafe.putLong(state + DEQUE_START, 0);
             Unsafe.putLong(state + DEQUE_END, 0);
-            Unsafe.putLong(state + SLAB, 0);
+            final GroupByAllocator heap = currentInitHeap();
+            Unsafe.putLong(state + SLAB, heap != null ? allocateSlab(heap) : 0);
         }
 
         @Override
@@ -1084,9 +1020,7 @@ final class WindowFrameKernels {
 
         boolean isBetter(long candidate, long existing) {
             final int comparison = switch (tag) {
-                case ColumnType.DOUBLE ->
-                        isMax ? Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing))
-                                : Numbers.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
+                case ColumnType.DOUBLE -> Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
                 case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
                      ColumnType.DECIMAL128,
                      ColumnType.DECIMAL256 -> DecimalLimbs.compare(candidate, existing, shift);
@@ -1097,8 +1031,9 @@ final class WindowFrameKernels {
 
         boolean isEqual(long left, long right) {
             return switch (tag) {
-                // Legacy equates -0.0 and +0.0 on eviction via primitive ==.
-                case ColumnType.DOUBLE -> Unsafe.getDouble(left) == Unsafe.getDouble(right);
+                // Match exact IEEE-754 bit pattern so an expired -0.0 never evicts an active +0.0.
+                case ColumnType.DOUBLE ->
+                        Double.doubleToRawLongBits(Unsafe.getDouble(left)) == Double.doubleToRawLongBits(Unsafe.getDouble(right));
                 case ColumnType.DECIMAL8 -> Unsafe.getByte(left) == Unsafe.getByte(right);
                 case ColumnType.DECIMAL16 -> Unsafe.getShort(left) == Unsafe.getShort(right);
                 case ColumnType.DECIMAL32 -> Unsafe.getInt(left) == Unsafe.getInt(right);

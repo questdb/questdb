@@ -80,8 +80,7 @@ public final class NativeJoins {
     public static final int SPEC_DEFERRED_OFFSET = 104;
     public static final int SPEC_EXTENSION_OFFSET = 4;
     public static final int SPEC_EXTREMES_OFFSET = 88;
-    public static final int SPEC_IS_COUNTING_OFFSET = 12;
-    public static final int SPEC_IS_MARKED_OFFSET = 8;
+    public static final int SPEC_IS_COUNTING_OFFSET = 8;
     /**
      * Whether the rows follow those of the probing batch, for a join without keys: any other does so anyway.
      */
@@ -128,7 +127,6 @@ public final class NativeJoins {
     private static final MethodHandle IS_DONE_EARLY = NativeCalls.bindGetter("qdb_join_is_done_early", JAVA_LONG);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_join_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_join_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_join_next_round", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle NEXT_ROUND_STEP = NativeCalls.bind("qdb_join_next_round_step", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle PAIRS = NativeCalls.bindGetter("qdb_join_pairs", JAVA_LONG);
     private static final MethodHandle PART_BYTES = NativeCalls.bindGetter("qdb_join_part_bytes", JAVA_LONG);
@@ -384,26 +382,11 @@ public final class NativeJoins {
     }
 
     /**
-     * Plans the next round, once every driver finished and every task of the last round ended, and returns its number
-     * of tasks, or 0 once the build is complete. {@code dictionaries} has the address of the dictionary of each column
-     * of a build batch, or 0. {@code symbolMaps} has {@link NativeTimeJoins#SYMBOL_MAP_SIZE} bytes per key column, or 0
-     * when {@code keyCount == 0}. At most {@code drivers} drivers run tasks at once.
-     */
-    public static int nextRound(long build, long dictionaries, int columnCount, int drivers) {
-        return nextRound(build, dictionaries, columnCount, 0, 0, drivers);
-    }
-
-    public static int nextRound(long build, long dictionaries, int columnCount, long symbolMaps, int keyCount, int drivers) {
-        try {
-            return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(build, dictionaries, columnCount, symbolMaps, keyCount, drivers));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /**
-     * Bounded cooperative step of {@link #nextRound}: returns {@link #ROUND_NOT_DONE} when a planning quantum
-     * yielded for cancellation checks, 0 once the build is complete, or a positive task count for the next round.
+     * Plans the next round in bounded cooperative steps, once every driver finished and every task of the last round
+     * ended: returns {@link #ROUND_NOT_DONE} when a planning quantum yielded for cancellation checks, 0 once the build
+     * is complete, or a positive task count for the next round. {@code dictionaries} has the address of the dictionary
+     * of each column of a build batch, or 0. {@code symbolMaps} has {@link NativeTimeJoins#SYMBOL_MAP_SIZE} bytes per
+     * key column, or 0 when {@code keyCount == 0}. At most {@code drivers} drivers run tasks at once.
      */
     public static int nextRoundStep(long build, long dictionaries, int columnCount, long symbolMaps, int keyCount, int drivers) {
         try {

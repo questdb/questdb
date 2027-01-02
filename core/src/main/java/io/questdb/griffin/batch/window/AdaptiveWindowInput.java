@@ -75,8 +75,10 @@ final class AdaptiveWindowInput extends EitherInput {
      * aggregates), where sorting by partition improves cache locality once input exceeds a few batches.
      */
     static final long PARTITIONED_SLIDING_PARALLEL_THRESHOLD = 8_192L;
-    // Extra per-row overhead for partition hash/sort metadata in StoredWindow when partitioned.
-    private static final long PARTITIONED_STORED_EXTRA_BYTES_PER_ROW = 16L;
+    // Extra per-row overhead for partition hash/sort/radix scatter metadata in StoredWindow when partitioned.
+    private static final long PARTITIONED_STORED_EXTRA_BYTES_PER_ROW = 64L;
+    // Additional per-row overhead for partitioned sliding windows (ring/deque/frame evaluation state).
+    private static final long PARTITIONED_SLIDING_STORED_EXTRA_BYTES_PER_ROW = 32L;
 
     private final BatchOpen.Step chooseAndOpenStep = this::chooseAndOpen;
     private final boolean isUnorderedSliding;
@@ -180,7 +182,9 @@ final class AdaptiveWindowInput extends EitherInput {
     public void setDriverCount(int driverCount) {
         activeDrivers = driverCount;
         streamed.setDriverCount(driverCount);
-        if (!isStored) {
+        if (isStored) {
+            storedInput.setDriverCount(driverCount);
+        } else {
             upstreamRows.setDriverCount(driverCount);
         }
     }
@@ -247,6 +251,9 @@ final class AdaptiveWindowInput extends EitherInput {
             long bytesPerRow = step.estimateStoredBytesPerRow(canShareNativePages);
             if (bytesPerRow > 0 && !step.isUnpartitioned()) {
                 bytesPerRow += PARTITIONED_STORED_EXTRA_BYTES_PER_ROW;
+                if (isUnorderedSliding) {
+                    bytesPerRow += PARTITIONED_SLIDING_STORED_EXTRA_BYTES_PER_ROW;
+                }
             }
             if (bytesPerRow <= 0 || worstRows > maxAllowed / bytesPerRow) {
                 return false;

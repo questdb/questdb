@@ -74,6 +74,9 @@ import org.jetbrains.annotations.Nullable;
  * them as it goes straight on to its next morsel, while their reservation fits.
  */
 public final class FrameReader implements TimeSlave {
+    static final int ROW_EVAL_ERROR = -2;
+    static final int ROW_EVAL_FALSE = 0;
+    static final int ROW_EVAL_TRUE = 1;
     private static final int DESCRIPTIONS_SIZE = NativeTimeJoins.OPEN_FRAME_SIZE + NativeExpressions.COLUMN_DESC_SIZE;
     // describes the open frame for the kernel, and behind that the values of the filter
     private final KeptBlock description;
@@ -95,6 +98,8 @@ public final class FrameReader implements TimeSlave {
     private long address;
     // the TableRows reading through this reader, used to verify no pending stage holds freed frames
     private @Nullable TableRows attachedRows;
+    // optional auxiliary decode pool (e.g., timestamp-only pool in BatchIndexedAsofJoin) whose decoded buffers follow this reader's lifecycle
+    private @Nullable PageFrameMemoryPool extraPool;
     // whether this reader has been closed so close() is idempotent
     private boolean isClosed;
     // whether the decoded frames of the reader are under its driver's frame pages until it releases them, see capFrames()
@@ -257,11 +262,16 @@ public final class FrameReader implements TimeSlave {
         failure = symbols.release(failure);
         failure = frame.release(failure);
         failure = source.release(failure);
+        extraPool = null;
         isHoldingFrames = false;
         isLimited = false;
         isReleased = false;
         observedFrameBytes = 0;
         return hold.detach(failure);
+    }
+
+    void attachExtraPool(@Nullable PageFrameMemoryPool pool) {
+        this.extraPool = pool;
     }
 
     /**
@@ -272,6 +282,9 @@ public final class FrameReader implements TimeSlave {
      */
     public void capFrames(long bytes) {
         source.viewPool().setParquetDecodeHint(ParquetDecodeHint.SCATTERED, bytes);
+        if (extraPool != null) {
+            extraPool.setParquetDecodeHint(ParquetDecodeHint.SCATTERED, 0);
+        }
         isHoldingFrames = true;
     }
 
@@ -308,9 +321,10 @@ public final class FrameReader implements TimeSlave {
 
     /**
      * Evaluates the reader's filter predicate on a single row {@code localRow} of the currently open frame
-     * whose column descriptors start at {@code colsDesc}, returning {@code true} if the row passes.
+     * whose column descriptors start at {@code colsDesc}, returning {@link #ROW_EVAL_TRUE}, {@link #ROW_EVAL_FALSE},
+     * or {@link #ROW_EVAL_ERROR} after recording the row error in {@code outError} without throwing.
      */
-    boolean evaluateOpenFrameRow(long colsDesc, int localRow) {
+    int evaluateOpenFrameRow(long colsDesc, int localRow, AsyncQueryErrorState outError) {
         assert filter != null && rows != null && filterReadCols != null;
         for (int i = 0, n = filterReadCols.size(); i < n; i++) {
             final int col = filterReadCols.getQuick(i);
@@ -326,13 +340,17 @@ public final class FrameReader implements TimeSlave {
         error.clear();
         final int completed = filter.evaluate(rows, 1, error);
         if (error.hasError()) {
-            error.throwError();
+            outError.copyFrom(error);
+            error.clear();
+            return ROW_EVAL_ERROR;
         }
         if (completed == 0) {
-            return false;
+            return ROW_EVAL_FALSE;
         }
         filter.publish(0, completed, filterValues);
-        return Unsafe.getByte(filterValues.getDataAddress() + filterValues.physicalRow(0)) == 1;
+        return Unsafe.getByte(filterValues.getDataAddress() + filterValues.physicalRow(0)) == 1
+                ? ROW_EVAL_TRUE
+                : ROW_EVAL_FALSE;
     }
 
     boolean hasFilter() {
@@ -428,7 +446,9 @@ public final class FrameReader implements TimeSlave {
     public long measureFrames() {
         final PageFrameMemoryPool pool = source.viewPool();
         final long taken = pool.takeCachedNativePeak();
-        final long bytes = pool.getCachedFrameCount() == 1 && table.frames().getFrameCount() > 1 ? Math.max(taken, 2 * pool.getCachedNativeBytes()) : taken;
+        final long mainBytes = pool.getCachedFrameCount() == 1 && table.frames().getFrameCount() > 1 ? Math.max(taken, 2 * pool.getCachedNativeBytes()) : taken;
+        final long extraBytes = extraPool != null ? extraPool.takeCachedNativePeak() : 0;
+        final long bytes = mainBytes + extraBytes;
         if (bytes > observedFrameBytes) {
             observedFrameBytes = bytes;
             table.observeFrameBytes(bytes);
@@ -473,6 +493,9 @@ public final class FrameReader implements TimeSlave {
         assert attachedRows == null || !attachedRows.hasPendingFrameBatch()
                 : "releasing decoded Parquet frames while a stage still holds raw frame columns";
         source.viewPool().releaseDecodedFrameBuffers();
+        if (extraPool != null) {
+            extraPool.releaseDecodedFrameBuffers();
+        }
         isHoldingFrames = false;
         isReleased = true;
     }

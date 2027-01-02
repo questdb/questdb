@@ -124,7 +124,6 @@ public final class ParquetPartitionSink {
     private static final int APPEND_MEMORY_CAP = 5;
     private static final int APPEND_OK = 0;
     private static final int APPEND_OVERLAP = 1;
-    private static final int APPEND_STREAM_OOO = 4;
     private static final int APPEND_UNSUPPORTED_LAYOUT = 3;
     private static final long DEFAULT_HARD_MEM_CAP_BYTES = 128L * 1024L * 1024L;
     private static final long DEFAULT_STREAM_FLUSH_BYTES = 32L * 1024L * 1024L;
@@ -150,7 +149,6 @@ public final class ParquetPartitionSink {
     private static final long STREAM_FLAG_FINALIZED = 1L;
     private static final long STREAM_FLAG_OPEN_STREAM = 4L;
     private static final long STREAM_FLAG_SORTED = 2L;
-    private static final long STREAM_FLAG_SPILLED = 8L;
     private static final int SYMBOL_ENCODE_DESC_BYTES = 56;
     private static final int TS_SCALE_IDENTITY = 0;
     private static final int TS_SCALE_MICRO_TO_NANO = 1;
@@ -173,11 +171,6 @@ public final class ParquetPartitionSink {
     @TestOnly
     public static long getSpilledSinkCountForTesting() {
         return SPILLED_SINK_COUNT.get();
-    }
-
-    public static long getMinInsertRows() {
-        final long override = minInsertRowsOverride;
-        return override > 0 ? override : DEFAULT_MIN_INSERT_ROWS;
     }
 
     public static long getMinInsertRows(CairoConfiguration configuration) {
@@ -380,7 +373,7 @@ public final class ParquetPartitionSink {
      * <p>
      * If ineligible before consuming any rows, returns {@code -1} with {@code outStaged[0] = null} so
      * the caller runs its standard copy path. If fallback triggers mid-stream (e.g., overlapping
-     * partition on batch N, or unknown-size cursor with fewer than {@link #getMinInsertRows()} rows), drains
+     * partition on batch N, or unknown-size cursor with fewer than {@link #getMinInsertRows(CairoConfiguration)} rows), drains
      * buffered rows into {@code walWriter}, finishes the remaining rows on the SAME {@link ResultBatch},
      * leaves {@code outStaged[0] = null}, and returns total rows written to {@code walWriter} so the
      * caller commits {@code walWriter} normally.
@@ -2512,8 +2505,10 @@ public final class ParquetPartitionSink {
                     // TableReader coordinates safely with ReaderPool/lockReaders() (TRUNCATE/DROP)
                     // while avoiding full existing symbol table materialization on Java heap.
                     if (symColCount > 0) {
-                        symDescsBytes = (long) symColCount * SYMBOL_ENCODE_DESC_BYTES;
-                        symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                        if (symDescsAddr == 0) {
+                            symDescsBytes = (long) symColCount * SYMBOL_ENCODE_DESC_BYTES;
+                            symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                        }
                         final int colCount = plan.targetColTypes.size();
                         boolean hasAnyExistingReferencedSym = false;
                         for (int c = 0; c < colCount; c++) {

@@ -59,7 +59,10 @@ final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckp
         final long dqStart = Unsafe.getLong(state + DEQUE_START);
         final long dqEnd = Unsafe.getLong(state + DEQUE_END);
         final long slab = Unsafe.getLong(state + SLAB);
-        assert slab != 0;
+        if (slab == 0) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("uninitialized live view extremum ROWS slab");
+        }
         sink.putLong(loIdx);
         sink.putLong(dqStart);
         sink.putLong(dqEnd);
@@ -84,7 +87,10 @@ final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckp
     @Override
     public void relocate(long source, long target, GroupByAllocator heap) {
         final long srcSlab = Unsafe.getLong(source + SLAB);
-        assert srcSlab != 0;
+        if (srcSlab == 0) {
+            Unsafe.putLong(target + SLAB, 0);
+            return;
+        }
         final long dstSlab = heap.malloc(kernel.slabBytes);
         Vect.memcpy(dstSlab, srcSlab, kernel.slabBytes);
         Unsafe.putLong(target + SLAB, dstSlab);
@@ -96,9 +102,10 @@ final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckp
         Unsafe.putLong(state + DEQUE_START, 0);
         Unsafe.putLong(state + DEQUE_END, 0);
         final long slab = Unsafe.getLong(state + SLAB);
-        assert slab != 0;
-        // Legacy fills the ring with NULL sentinels and leaves deque slab bytes intact.
-        kernel.fillRingNull(slab);
+        if (slab != 0) {
+            // Legacy fills the ring with NULL sentinels and leaves deque slab bytes intact.
+            kernel.fillRingNull(slab);
+        }
     }
 
     @Override
