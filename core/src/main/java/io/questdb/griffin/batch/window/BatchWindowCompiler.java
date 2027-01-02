@@ -255,7 +255,7 @@ public final class BatchWindowCompiler {
      * argument's own width for a DECIMAL; the keep flags of a series read its timestamps and its values, LONG ones for
      * integral values but for sdt(), which reads DOUBLE ones; an aggregate of a GROUP BY reads what that GROUP BY does.
      */
-    static int argumentType(FunctionExpression call, int index) {
+    public static int argumentType(FunctionExpression call, int index) {
         if (call.isAggregate()) {
             final IntList types = BatchAggregateCompiler.argumentTypes(call, null);
             return index < types.size() ? AggregateArguments.valueType(types.getQuick(index), call.argumentAt(index)) : ColumnType.UNDEFINED;
@@ -292,7 +292,7 @@ public final class BatchWindowCompiler {
      * The argument of {@code call} whose values its kernel reads as its argument {@code index}, see
      * {@link #argumentType}: the volume of a volume-weighted average follows its kind and its parameter.
      */
-    static int argumentPosition(FunctionExpression call, int index) {
+    public static int argumentPosition(FunctionExpression call, int index) {
         return index == 1 && call.getOverload().getWindowLowering() == WindowLowering.Family.VWEMA ? 3 : index;
     }
 
@@ -590,7 +590,7 @@ public final class BatchWindowCompiler {
     /**
      * Whether {@code call} is the overload of its family over a DECIMAL.
      */
-    static boolean isDecimal(FunctionExpression call) {
+    public static boolean isDecimal(FunctionExpression call) {
         return call.getOverload().getArgType(0) == ColumnType.DECIMAL;
     }
 

@@ -56,6 +56,9 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 /**
@@ -166,8 +169,28 @@ public final class BatchFallibility {
                 yield index < 0 || index >= keyCount && BatchAggregateCompiler.canFinishFail(aggregate.getAggregates().getQuick(index - keyCount),
                         aggregate.getChild());
             }
+            case WindowJoinPlan wj -> canWindowJoinColumnFail(wj, id);
             default -> true;
         };
+    }
+
+    private static boolean canWindowJoinColumnFail(WindowJoinPlan wj, int id) {
+        if (wj.getMaster().getOutput().getColumnIndexById(id) >= 0) {
+            return canColumnFail(wj.getMaster(), id);
+        }
+        final ObjList<WindowJoinStep> steps = wj.getSteps();
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final WindowJoinStep step = steps.getQuick(i);
+            if (step.getSlave().getOutput().getColumnIndexById(id) >= 0) {
+                return canColumnFail(step.getSlave(), id);
+            }
+            final IntList aggIds = step.getAggregateColumnIds();
+            final int aggIdx = aggIds.indexOf(id, 0, aggIds.size());
+            if (aggIdx >= 0) {
+                return BatchAggregateCompiler.canFinishFail(step.getAggregates().getQuick(aggIdx), step.getSlave());
+            }
+        }
+        return true;
     }
 
     /**
@@ -257,20 +280,18 @@ public final class BatchFallibility {
             case DATEDIFF -> call.getArgumentCount() >= 3 && hasMixedTimestampPrecision(call, 1, 3);
             case DATE_TRUNC, EXTRACT, TIMESTAMP_CEIL, TIMESTAMP_FLOOR ->
                     call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression);
-            case TIMESTAMP_FLOOR_FROM ->
-                    call.getArgumentCount() < 3
-                            || !(call.argumentAt(0) instanceof ConstantExpression)
-                            || !(call.argumentAt(2) instanceof ConstantExpression)
-                            || hasMixedTimestampPrecision(call, 1, 3)
-                            || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
-            case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC ->
-                    call.getArgumentCount() < 5
-                            || !(call.argumentAt(0) instanceof ConstantExpression)
-                            || !(call.argumentAt(2) instanceof ConstantExpression)
-                            || !(call.argumentAt(3) instanceof ConstantExpression)
-                            || !(call.argumentAt(4) instanceof ConstantExpression)
-                            || hasMixedTimestampPrecision(call, 1, 3)
-                            || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
+            case TIMESTAMP_FLOOR_FROM -> call.getArgumentCount() < 3
+                    || !(call.argumentAt(0) instanceof ConstantExpression)
+                    || !(call.argumentAt(2) instanceof ConstantExpression)
+                    || hasMixedTimestampPrecision(call, 1, 3)
+                    || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
+            case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC -> call.getArgumentCount() < 5
+                    || !(call.argumentAt(0) instanceof ConstantExpression)
+                    || !(call.argumentAt(2) instanceof ConstantExpression)
+                    || !(call.argumentAt(3) instanceof ConstantExpression)
+                    || !(call.argumentAt(4) instanceof ConstantExpression)
+                    || hasMixedTimestampPrecision(call, 1, 3)
+                    || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
             case EQ_IPV4, LT_IPV4 -> hasNonConstantTextArg(call);
             case BITWISE_AND_IPV4, BITWISE_OR_IPV4, IPV4_MINUS_IPV4 -> hasTextArg(call);
             case NULLIF -> hasMixedTimestampPrecision(call, 0, call.getArgumentCount())
@@ -285,6 +306,7 @@ public final class BatchFallibility {
             // a decimal of another scale rescales to the scale of the result, which can overflow its precision
             case GREATEST, LEAST -> ColumnType.isDecimal(call.getDataType()) && hasRescaledArgument(call)
                     || hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
+            case IN_LONG, IN_DOUBLE, IN_LONG256 -> hasNonConstantArgFrom(call, 1) && hasTextArgFrom(call, 1);
             case IN_TIMESTAMP, IN_TIMESTAMP_INTERVAL -> call.getArgumentCount() > 2
                     || call.getArgumentCount() == 2 && (!ColumnType.isInterval(call.argumentAt(1).getDataType())
                     || hasMixedTimestampPrecision(call, 0, 2));
@@ -312,14 +334,15 @@ public final class BatchFallibility {
                  BITWISE_XOR_LONG, CEIL_DOUBLE, CEIL_FLOAT, COS, COT, CURRENT_USER,
                  DAY, DAYS_IN_MONTH, DAY_OF_WEEK, DAY_OF_WEEK_SUNDAY_FIRST,
                  DEGREES, DIV_DOUBLE, DIV_FLOAT, DIV_INT, DIV_LONG, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, EQ_BINARY,
-                 EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CANONICAL_DOUBLE_KEY, EQ_CHAR, EQ_DATE, EQ_DOUBLE, EQ_DOUBLE_KEY, EQ_GEOHASH,
+                 EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CANONICAL_DOUBLE_KEY, EQ_CHAR, EQ_DATE, EQ_DOUBLE,
+                 EQ_DOUBLE_KEY, EQ_GEOHASH,
                  EQ_INT,
                  EQ_INTERVAL, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG_CHAR,
                  EQ_SHORT, EQ_STR, EQ_STR_CHAR, EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_LONG, EQ_SYMBOL_STR,
                  EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, FLOOR_DOUBLE,
                  FLOOR_FLOAT,
                  FLUSH_QUERY_CACHE, FOLDED, HOUR, INTERVAL_END, INTERVAL_START, INT_ARRAY_DEREFERENCE,
-                 INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_DOUBLE, IN_IPV4, IN_LONG, IN_LONG256, IN_STR, IN_SYMBOL,
+                 INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_IPV4, IN_STR, IN_SYMBOL,
                  IN_SYMBOL_CURSOR,
                  IN_UUID, IN_VARCHAR, IN_VARCHAR_ARRAY,
                  IPV4_MINUS_INT, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
@@ -380,7 +403,11 @@ public final class BatchFallibility {
     }
 
     private static boolean hasTextArg(FunctionExpression call) {
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+        return hasTextArgFrom(call, 0);
+    }
+
+    private static boolean hasTextArgFrom(FunctionExpression call, int from) {
+        for (int i = from, n = call.getArgumentCount(); i < n; i++) {
             if (ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(i).getDataType())) {
                 return true;
             }
@@ -407,7 +434,7 @@ public final class BatchFallibility {
                 || ColumnType.isDecimal(type);
     }
 
-    private static boolean hasMixedTimestampPrecision(FunctionExpression call, int from, int to) {
+    static boolean hasMixedTimestampPrecision(FunctionExpression call, int from, int to) {
         boolean hasNano = ColumnType.isTimestampNano(call.getDataType());
         boolean hasCoarse = false;
         for (int i = from, n = Math.min(to, call.getArgumentCount()); i < n; i++) {

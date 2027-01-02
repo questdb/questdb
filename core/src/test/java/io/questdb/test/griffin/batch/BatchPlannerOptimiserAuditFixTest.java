@@ -255,7 +255,7 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                 assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorOverflowOriginSql + ")", ImplicitCastException.class, "inconvertible value");
                 assertFails(compiler, context, QueryEngine.BATCH, floorOverflowSymOriginSql, ImplicitCastException.class, "inconvertible value");
 
-                // (c) Failing constant implicit conversion (k + 'z'::CHAR) must be marked fallible.
+                // (c) Failing constant implicit conversion (k + 'z'::CHAR) and mixed invalid text + bind in IN_LONG/IN_DOUBLE.
                 final String badConstCharSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k + 'z'::CHAR > 0) r ON (k)";
                 final String badConstCharDirectSql = "SELECT count() FROM t_bf WHERE k + 'z'::CHAR > 0";
                 assertFails(compiler, context, QueryEngine.BATCH, badConstCharSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
@@ -263,9 +263,31 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                 assertFails(compiler, context, QueryEngine.BATCH, badConstCharDirectSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
                 assertFails(compiler, context, QueryEngine.LEGACY, badConstCharDirectSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
 
-                // Control: valid digit CHAR constant stays infallible and returns exact count.
+                binds.clear();
+                binds.setLong(0, 1L);
+                final String mixedInLongSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k::LONG IN ('not-a-num', $1)) r ON (k)";
+                assertFails(compiler, context, QueryEngine.BATCH, mixedInLongSql, SqlException.class, "invalid LONG value");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + mixedInLongSql + ")", SqlException.class, "invalid LONG value");
+
+                // Control: valid digit CHAR constant, constant EQ_IPV4, and pure numeric IN_LONG stay infallible.
                 TestUtils.assertEquals("valid CHAR constant", "count\n20\n",
                         runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM t_bf WHERE k + '5'::CHAR > 0"));
+                TestUtils.assertEquals("constant EQ_IPV4", "count\n20\n",
+                        runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE ip = '1.2.3.4') r ON (k)"));
+                TestUtils.assertEquals("numeric bind IN_LONG", "count\n20\n",
+                        runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k::LONG IN (0L, $1)) r ON (k)"));
+                final String constIpv4Plan = runSql(compiler, context, QueryEngine.BATCH,
+                        "EXPLAIN SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE ip = '1.2.3.4') r ON (k)");
+                Assert.assertTrue("expected single-worker RowCount over Gather for constant EQ_IPV4:\n" + constIpv4Plan,
+                        constIpv4Plan.contains("| Group By") && constIpv4Plan.contains("Gather"));
+                final String pureNumInPlan = runSql(compiler, context, QueryEngine.BATCH,
+                        "EXPLAIN SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k::LONG IN (0L, $1)) r ON (k)");
+                Assert.assertTrue("expected single-worker RowCount over Gather for numeric IN_LONG:\n" + pureNumInPlan,
+                        pureNumInPlan.contains("| Group By") && pureNumInPlan.contains("Gather"));
+                // Contrast: fallible mixed text+bind IN_LONG must NOT use RowCount over Gather (uses parallel Group By).
+                final String mixedInPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + mixedInLongSql);
+                Assert.assertFalse("fallible IN_LONG must not use RowCount over Gather:\n" + mixedInPlan,
+                        mixedInPlan.contains("Gather"));
             } finally {
                 binds.clear();
             }
@@ -434,11 +456,143 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
             assertFails(compiler, context, QueryEngine.BATCH, sharedCteSampleByCdsSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
             assertFails(compiler, context, QueryEngine.BATCH, windowImplicitAggCdsSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> DOUBLE]");
 
-            // Control: infallible ASOF JOIN and nested count() still return exact counts cleanly.
+            // Window percentile_cont out-of-range constant, lag failing constant default, and streaming SAMPLE BY FILL(LINEAR)
+            // with late out-of-order / NULL synthetic designated timestamp must not be bypassed by CountDistinctSymbol early-exit.
+            final String windowBadPercentileSql = """
+                    SELECT count_distinct(sym)
+                    FROM (
+                        SELECT sym, percentile_cont(1.0, 1.5) OVER () p FROM t_sb_cds
+                    )
+                    WHERE p >= -1.0 OR p IS NULL""";
+            final String windowBadLagCharDefaultSql = """
+                    WITH w AS MATERIALIZED (
+                        SELECT sym, lag(1.0, 1, 'z'::CHAR) OVER (ORDER BY ts) lg FROM t_sb_cds
+                    )
+                    SELECT d.cd, m.lg
+                    FROM (SELECT count_distinct(sym) cd FROM w) d
+                    LEFT JOIN (SELECT lg FROM w LIMIT 0) m ON true""";
+            final String windowBadLagStrDefaultSql = """
+                    WITH w AS MATERIALIZED (
+                        SELECT sym, lag(1L, 1, 'bad') OVER (ORDER BY ts) lg FROM t_sb_cds
+                    )
+                    SELECT d.cd, m.lg
+                    FROM (SELECT count_distinct(sym) cd FROM w) d
+                    LEFT JOIN (SELECT lg FROM w LIMIT 0) m ON true""";
+            assertFails(compiler, context, QueryEngine.BATCH, windowBadPercentileSql, CairoException.class, "percentile");
+            assertFails(compiler, context, QueryEngine.BATCH, windowBadLagCharDefaultSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> DOUBLE]");
+            assertFails(compiler, context, QueryEngine.BATCH, windowBadLagStrDefaultSql, ImplicitCastException.class, "inconvertible value: `bad` [STRING -> LONG]");
+
+            local.execute("""
+                    CREATE TABLE t_sb_ooo AS (
+                        SELECT
+                            ('K' || (x % 4))::SYMBOL sym,
+                            x::DOUBLE v,
+                            CASE WHEN x = 6_000 THEN NULL::TIMESTAMP ELSE timestamp_sequence('2024-01-01', 1_000_000L) END ts_null
+                        FROM long_sequence(8_000)
+                    )""", context);
+            final String sampleByNullTsCdsSql = """
+                    SELECT count_distinct(sym) FROM (
+                        SELECT ts_null, sym, avg(v) a
+                        FROM (SELECT ts_null, sym, v FROM t_sb_ooo) TIMESTAMP(ts_null)
+                        SAMPLE BY 1s FILL(LINEAR)
+                    )""";
+            final String sampleByUnsupportedLinearSql = """
+                    WITH g AS MATERIALIZED (
+                        SELECT ts, sym, string_agg(sym, ',') s
+                        FROM t_sb_cds
+                        SAMPLE BY 1s FILL(LINEAR)
+                    )
+                    SELECT d.cd, m.s
+                    FROM (SELECT count_distinct(sym) cd FROM g) d
+                    LEFT JOIN (SELECT s FROM g LIMIT 0) m ON true""";
+            assertFails(compiler, context, QueryEngine.BATCH, sampleByNullTsCdsSql, CairoException.class, "SAMPLE BY designated timestamp cannot be NULL");
+            assertFails(compiler, context, QueryEngine.BATCH, sampleByUnsupportedLinearSql, SqlException.class, "support for LINEAR fill is not yet implemented");
+
+            // Fast-path preservation: infallible window functions, keyed WINDOW JOIN on matching key types,
+            // and infallible ASOF JOIN must keep count() size shortcuts and CountDistinctSymbol early-exit.
             final String okAsofSql = "SELECT count() FROM l ASOF JOIN r ON (k)";
             TestUtils.assertEquals("4T ok ASOF count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okAsofSql));
             TestUtils.assertEquals("1T ok ASOF count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ count() FROM l ASOF JOIN r ON (k)"));
             TestUtils.assertEquals("4T ok nested count", "count\n1\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM (SELECT count() FROM l)"));
+
+            final String okRowNumCountSql = "SELECT count() FROM (SELECT row_number() OVER (ORDER BY ts) rn FROM l)";
+            final String okLagColCountSql = "SELECT count() FROM (SELECT lag(k, 1, k) OVER (ORDER BY ts) lg FROM l)";
+            final String okSumWindowCountSql = "SELECT count() FROM (SELECT sum(k::DOUBLE) OVER (ORDER BY ts) s FROM l)";
+            final String okWindowJoinCountSql = """
+                    SELECT count() FROM (
+                        SELECT l.ts, sum(r.k) s
+                        FROM l
+                        WINDOW JOIN r ON l.k = r.k
+                            RANGE BETWEEN 5 SECONDS PRECEDING AND CURRENT ROW
+                    )""";
+            final String okWindowJoinCdsSql = """
+                    SELECT count_distinct(sym) FROM (
+                        SELECT a.ts, a.sym, sum(b.k) s
+                        FROM t_sb_cds a
+                        WINDOW JOIN r b ON a.ts = b.ts
+                            RANGE BETWEEN 5 SECONDS PRECEDING AND CURRENT ROW
+                    )""";
+            TestUtils.assertEquals("ok row_number count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okRowNumCountSql));
+            TestUtils.assertEquals("ok lag col count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okLagColCountSql));
+            TestUtils.assertEquals("ok sum window count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okSumWindowCountSql));
+            TestUtils.assertEquals("ok window join count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okWindowJoinCountSql));
+            TestUtils.assertEquals("ok window join cds", "count_distinct\n4\n", runSql(compiler, context, QueryEngine.BATCH, okWindowJoinCdsSql));
+
+            // Verify BatchPlanGenerator.canInputFail stays false on normal infallible window and keyed WINDOW JOIN plans
+            // even when an outer predicate retains all window / window-join outputs against column pruning.
+            final String retainedWindowPlanSql = """
+                    SELECT count_distinct(sym) cd
+                    FROM (
+                        SELECT sym,
+                               row_number() OVER (ORDER BY ts) rn,
+                               lag(ts, 1, ts) OVER (ORDER BY ts) lg,
+                               sum(1.0) OVER (ORDER BY ts) sm
+                        FROM t_sb_cds
+                    )
+                    WHERE rn >= 1 AND (lg IS NULL OR lg >= 0::TIMESTAMP) AND sm >= 0.0""";
+            final String retainedWindowJoinPlanSql = """
+                    SELECT count_distinct(sym) cd
+                    FROM (
+                        SELECT a.ts, a.sym, sum(b.k) s
+                        FROM t_sb_cds a
+                        WINDOW JOIN r b ON a.ts = b.ts
+                            RANGE BETWEEN 5 SECONDS PRECEDING AND CURRENT ROW
+                    )
+                    WHERE s IS NULL OR s >= -1""";
+            final String okRowNumPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + okRowNumCountSql);
+            final String okLagColPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + okLagColCountSql);
+            final String okWindowJoinAnalyze = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + okWindowJoinCountSql);
+            final String retainedWindowPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + retainedWindowPlanSql);
+            final String retainedWindowJoinPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + retainedWindowJoinPlanSql);
+            Assert.assertTrue("expected scan row-count shortcut over row_number():\n" + okRowNumPlan,
+                    okRowNumPlan.contains("counts the rows the scan reports"));
+            Assert.assertTrue("expected scan row-count shortcut over lag(k, 1, k):\n" + okLagColPlan,
+                    okLagColPlan.contains("counts the rows the scan reports"));
+            // RowCount over an infallible keyed WINDOW JOIN reads reportedSize() without scanning rows of l/r.
+            Assert.assertFalse("expected RowCount shortcut to skip scanning rows of keyed WINDOW JOIN:\n" + okWindowJoinAnalyze,
+                    okWindowJoinAnalyze.contains("Window Join") && okWindowJoinAnalyze.contains("| 20 |"));
+            Assert.assertTrue("expected retained Window with direct CountDistinctSymbol:\n" + retainedWindowPlan,
+                    retainedWindowPlan.contains("Window")
+                            && retainedWindowPlan.contains("values: [count_distinct(sym) AS cd]")
+                            && !retainedWindowPlan.contains("keys: [sym]"));
+            Assert.assertTrue("expected retained Window Join with direct CountDistinctSymbol:\n" + retainedWindowJoinPlan,
+                    retainedWindowJoinPlan.contains("Window Join")
+                            && retainedWindowJoinPlan.contains("values: [count_distinct(sym) AS cd]")
+                            && !retainedWindowJoinPlan.contains("keys: [sym]"));
+            // Also verify CountDistinctSymbol early-exits (without scanning all 8_000 rows) over retained infallible
+            // window and keyed WINDOW JOIN plans when run single-threaded under EXPLAIN ANALYZE.
+            final String retainedWindowAnalyze = runSql(compiler, context, QueryEngine.BATCH,
+                    "EXPLAIN ANALYZE SELECT /*+ parallel(1) */ * FROM (" + retainedWindowPlanSql + ")");
+            final String retainedWindowJoinAnalyze = runSql(compiler, context, QueryEngine.BATCH,
+                    "EXPLAIN ANALYZE SELECT /*+ parallel(1) */ * FROM (" + retainedWindowJoinPlanSql + ")");
+            Assert.assertFalse("expected CountDistinctSymbol early-exit over retained infallible window:\n" + retainedWindowAnalyze,
+                    retainedWindowAnalyze.contains("8000"));
+            Assert.assertFalse("expected CountDistinctSymbol early-exit over retained keyed WINDOW JOIN:\n" + retainedWindowJoinAnalyze,
+                    retainedWindowJoinAnalyze.contains("8000"));
+            TestUtils.assertEquals("retained infallible window cds", "cd\n4\n",
+                    runSql(compiler, context, QueryEngine.BATCH, retainedWindowPlanSql));
+            TestUtils.assertEquals("retained keyed window join cds", "cd\n4\n",
+                    runSql(compiler, context, QueryEngine.BATCH, retainedWindowJoinPlanSql));
         });
     }
 
