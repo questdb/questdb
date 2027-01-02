@@ -79,6 +79,12 @@ public class BlockFileWriter implements Closeable {
         isCommitted = false;
     }
 
+    /**
+     * Writes the appended blocks to the file and publishes them. When only the last flush fails, this throws with the
+     * new blocks already in force: readers and a restart find them, though a power loss may still lose them. After any
+     * earlier failure the file holds the blocks of the last successful commit. A caller whose failed commit must take
+     * no effect uses {@link #commitOrRevert()}.
+     */
     public void commit() {
         if (!blockMemoryHandle.isCommitted) {
             throw CairoException.critical(0).put("block must be committed before writer commit call");
@@ -132,6 +138,27 @@ public class BlockFileWriter implements Closeable {
         isCommitted = true;
     }
 
+    /**
+     * Commits as {@link #commit()} does, but a failed commit takes no effect: when this throws, the file holds the
+     * blocks of the last successful commit, or no committed block when there was none.
+     */
+    public void commitOrRevert() {
+        final long previousVersion = getVersionVolatile();
+        try {
+            commit();
+        } catch (Throwable th) {
+            if (getVersionVolatile() != previousVersion) {
+                // The version moves on rather than back: slots alternate by version parity, so the next version selects
+                // the previous region, which the failed commit did not touch. Going back would let the next commit
+                // publish the failed version again for another region, and BlockFileReader accepts the region it copied
+                // as long as the version is still the same. The first commit has no previous region: version 0 marks a
+                // file without one.
+                setVersionVolatile(previousVersion > 0 ? previousVersion + 2 : 0);
+            }
+            throw th;
+        }
+    }
+
     public long getRegionLength(final long version) {
         return file.getLong(getRegionLengthOffset(version));
     }
@@ -152,6 +179,8 @@ public class BlockFileWriter implements Closeable {
         close();
         if (file == null) {
             file = Vm.getCMARWInstance();
+            // commitOrRevert() reads the version after a commit that failed to grow the file
+            file.setMappingKeptOnFailedRemap(true);
         }
         file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
 

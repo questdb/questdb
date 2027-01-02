@@ -154,6 +154,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static io.questdb.PropertyKey.*;
 
@@ -5535,6 +5536,60 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointRestoreFailsWhenPreferencesCannotBeCopied() throws Exception {
+        // The disk fills up while the restore copies the preferences: the native copy has truncated the file by then.
+        // The start must fail and keep the checkpoint, so that the next start restores the preferences. If it went on,
+        // it would run without them, and remove the only copy with the checkpoint.
+        final AtomicBoolean isDiskFull = new AtomicBoolean(true);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int copy(LPSZ from, LPSZ to) {
+                if (isDiskFull.get() && Utf8s.endsWithAscii(to, SettingsStore.PREFERENCES_FILE_NAME)) {
+                    removeQuiet(to);
+                    Assert.assertTrue(touch(to));
+                    return -1;
+                }
+                return super.copy(from, to);
+            }
+        };
+        assertMemoryLeak(() -> {
+            final File dir1 = temp.newFolder("server1_prefs_copy");
+            final File dir2 = temp.newFolder("server2_prefs_copy");
+            try (TestServerMain server1 = startServerMain(dir1.getAbsolutePath())) {
+                try (DirectUtf8Sink preferencesJson = new DirectUtf8Sink(128)) {
+                    preferencesJson.put("{\"instance_name\":\"My Test Instance\"}");
+                    server1.getEngine().getSettingsStore().save(preferencesJson, SettingsStore.Mode.OVERWRITE, 0L);
+                }
+                server1.execute("CHECKPOINT CREATE");
+                copyDirectory(dir1, dir2);
+                server1.execute("CHECKPOINT RELEASE");
+            }
+            try (Path triggerPath = new Path().of(dir2.getAbsolutePath()).concat(TableUtils.RESTORE_FROM_CHECKPOINT_TRIGGER_FILE_NAME)) {
+                Files.touch(triggerPath.$());
+            }
+
+            final Function<CairoConfiguration, CairoConfiguration> onFullDisk = conf -> new CairoConfigurationWrapper(conf) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (TestServerMain ignore = startServerMainWithConfiguration(dir2.getAbsolutePath(), onFullDisk)) {
+                Assert.fail("the start must fail when it cannot restore the preferences");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Recovery failed. Could not copy _preferences~store file [src=");
+            }
+
+            isDiskFull.set(false);
+            try (TestServerMain server2 = startServerMainWithConfiguration(dir2.getAbsolutePath(), onFullDisk)) {
+                final SettingsStore settingsStore = server2.getEngine().getSettingsStore();
+                Assert.assertEquals(1, settingsStore.getVersion());
+                settingsStore.observe(prefs -> TestUtils.assertEquals("My Test Instance", prefs.get("instance_name")));
+            }
+        });
+    }
+
+    @Test
     public void testCheckpointRestoresPreferencesStore() throws Exception {
         File dir1 = temp.newFolder("server1_prefs");
         File dir2 = temp.newFolder("server2_prefs");
@@ -5595,6 +5650,62 @@ public class CheckpointTest extends AbstractCairoTest {
                 Assert.assertEquals("production", prefs.get("instance_type").toString());
             });
         }
+    }
+
+    @Test
+    public void testCheckpointPreservesDroppedPreferencesUntilNextSave() throws Exception {
+        assertMemoryLeak(() -> {
+            File dir1 = temp.newFolder("server1_dropped_prefs");
+            File dir2 = temp.newFolder("server2_dropped_prefs");
+
+            // Save 3 preferences under default limits
+            try (TestServerMain server1 = startServerMain(dir1.getAbsolutePath())) {
+                SettingsStore settingsStore = server1.getEngine().getSettingsStore();
+                try (DirectUtf8Sink preferencesJson = new DirectUtf8Sink(128)) {
+                    preferencesJson.put("{\"instance_name\":\"My Test Instance\",\"instance_type\":\"production\",\"extra\":\"value\"}");
+                    settingsStore.save(preferencesJson, SettingsStore.Mode.OVERWRITE, 0L);
+                }
+                Assert.assertEquals(1, settingsStore.getVersion());
+            }
+
+            // Restart under a lower entry limit so startup drops "extra", then checkpoint without saving
+            try (TestServerMain server1 = startServerMain(
+                    dir1.getAbsolutePath(),
+                    PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getEnvVarName(),
+                    "2"
+            )) {
+                SettingsStore settingsStore = server1.getEngine().getSettingsStore();
+                Assert.assertEquals(1, settingsStore.getVersion());
+                settingsStore.observe(prefs -> {
+                    Assert.assertEquals("My Test Instance", prefs.get("instance_name").toString());
+                    Assert.assertEquals("production", prefs.get("instance_type").toString());
+                    Assert.assertNull(prefs.get("extra"));
+                });
+
+                server1.execute("CHECKPOINT CREATE");
+                copyDirectory(dir1, dir2);
+                server1.execute("CHECKPOINT RELEASE");
+            }
+
+            // Remove the live preferences store in dir2 so server2 can only load them from the checkpoint
+            try (Path livePrefsPath = new Path().of(dir2.getAbsolutePath()).concat("db").concat(SettingsStore.PREFERENCES_FILE_NAME)) {
+                Assert.assertTrue(Files.remove(livePrefsPath.$()));
+            }
+
+            // Restore the checkpoint under default limits: all 3 preferences must survive
+            try (Path triggerPath = new Path().of(dir2.getAbsolutePath()).concat(TableUtils.RESTORE_FROM_CHECKPOINT_TRIGGER_FILE_NAME)) {
+                Files.touch(triggerPath.$());
+            }
+            try (TestServerMain server2 = startServerMain(dir2.getAbsolutePath())) {
+                SettingsStore settingsStore = server2.getEngine().getSettingsStore();
+                Assert.assertEquals(1, settingsStore.getVersion());
+                settingsStore.observe(prefs -> {
+                    Assert.assertEquals("My Test Instance", prefs.get("instance_name").toString());
+                    Assert.assertEquals("production", prefs.get("instance_type").toString());
+                    Assert.assertEquals("value", prefs.get("extra").toString());
+                });
+            }
+        });
     }
 
     @Test
@@ -7994,7 +8105,11 @@ public class CheckpointTest extends AbstractCairoTest {
         }
     }
 
-    private static TestServerMain startServerMainWithListener(String root, CheckpointListener listener, String... envKeyValues) {
+    private static TestServerMain startServerMainWithConfiguration(
+            String root,
+            Function<CairoConfiguration, CairoConfiguration> cairoConfigurationWrapper,
+            String... envKeyValues
+    ) {
         Map<String, String> env = new HashMap<>(System.getenv());
         for (int i = 0; i < envKeyValues.length; i += 2) {
             env.put(envKeyValues[i], envKeyValues[i + 1]);
@@ -8016,14 +8131,7 @@ public class CheckpointTest extends AbstractCairoTest {
                     @Override
                     public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
                         ServerConfiguration baseConfig = super.getServerConfiguration(bootstrap);
-                        // Wrap the CairoConfiguration to inject our listener
-                        CairoConfiguration wrappedCairoConfig = new CairoConfigurationWrapper(baseConfig.getCairoConfiguration()) {
-                            @Override
-                            public @NotNull CheckpointListener getCheckpointListener() {
-                                return listener;
-                            }
-                        };
-                        return new ServerConfigurationWrapper(baseConfig, wrappedCairoConfig);
+                        return new ServerConfigurationWrapper(baseConfig, cairoConfigurationWrapper.apply(baseConfig.getCairoConfiguration()));
                     }
                 },
                 Bootstrap.getServerMainArgs(root)
@@ -8035,6 +8143,19 @@ public class CheckpointTest extends AbstractCairoTest {
             serverMain.close();
             throw th;
         }
+    }
+
+    private static TestServerMain startServerMainWithListener(String root, CheckpointListener listener, String... envKeyValues) {
+        return startServerMainWithConfiguration(
+                root,
+                conf -> new CairoConfigurationWrapper(conf) {
+                    @Override
+                    public @NotNull CheckpointListener getCheckpointListener() {
+                        return listener;
+                    }
+                },
+                envKeyValues
+        );
     }
 
     private String getTestTableName() {

@@ -1104,6 +1104,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getPreferencesMaxEntries() {
+        return 64;
+    }
+
+    @Override
+    public int getPreferencesMaxSize() {
+        return 64 * 1024;
+    }
+
+    @Override
     public int getPreferencesStringPoolCapacity() {
         return 64;
     }

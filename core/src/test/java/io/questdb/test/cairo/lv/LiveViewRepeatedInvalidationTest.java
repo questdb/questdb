@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.wal.LocalDurabilityPolicy;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
@@ -48,6 +49,7 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * A live view keeps the reason and the time of the first invalidation that reached it, in memory and in
@@ -56,6 +58,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * RENAME, UPDATE or schema change runs. A later invalidation still writes the state file, with the first
  * reason, so a view whose first write failed is durably invalid all the same. An invalidation that meets a
  * view a DROP LIVE VIEW has marked dropped writes nothing over the drop's teardown.
+ * <p>
+ * An invalidation whose write reaches the state file and fails only its last flush stands after a restart too.
  * <p>
  * The first invalidation lands where a concurrent one would: from the refresh-fault observer of the turn
  * that spends the budget, once the fault reached the handler and before the turn charges it; from the hook
@@ -581,6 +585,14 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
     }
 
     @Test
+    public void testAnInvalidationWhoseLastFlushFailsStands() throws Exception {
+        // As testAnUpdateWhoseInvalidationFailsItsLastFlushStands, with the invalidation made on the instance, as
+        // the refresh worker's and the scan's are.
+        final String reason = "invalidated on the instance";
+        assertInvalidationWhoseLastFlushFailsStands(reason, instance -> engine.invalidateLiveView(instance, reason));
+    }
+
+    @Test
     public void testAnInvalidationWhoseWritesBothFailStaysInvalidInMemoryOnly() throws Exception {
         // As testASecondInvalidationPersistsTheFirstWhoseWriteFailed, but the turn's own write fails too. Both
         // failures name the first reason, the view stays invalid in memory with it, and a restart loads the view
@@ -695,6 +707,20 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
                     .expectSize()
                     .returns(FIXTURE_ROWS);
             assertInvalidAfterARestart(UPDATE_REASON, firstUs.get());
+        });
+    }
+
+    @Test
+    public void testAnUpdateWhoseInvalidationFailsItsLastFlushStands() throws Exception {
+        // Nothing sees an applied UPDATE again after a restart, so the state file alone must keep the view invalid. A
+        // view that came back valid would serve the rows it computed before the UPDATE and build new ones on them.
+        assertInvalidationWhoseLastFlushFailsStands(UPDATE_REASON, instance -> {
+            try {
+                execute("UPDATE base SET x = 99 WHERE ts = '2026-06-01T00:00:01.000000Z'");
+            } catch (SqlException e) {
+                throw new AssertionError(e);
+            }
+            drainWalQueue();
         });
     }
 
@@ -842,6 +868,35 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
         engine.buildViewGraphs();
         assertLiveViewsRow("lv\tinvalid\t" + reason + '\n');
         Assert.assertEquals(firstUs, instance().getStateReader().getInvalidationTimestampUs());
+    }
+
+    // On an Enterprise replica in adaptive commit mode, the one configuration that flushes the state file and keeps
+    // running when a flush fails, the last flush of the invalidation's write fails. The new state is in the file by
+    // then, so the view stays invalid after a restart, as it is in memory.
+    private void assertInvalidationWhoseLastFlushFailsStands(String reason, Consumer<LiveViewInstance> invalidation) throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        assertMemoryLeak(fault, () -> {
+            engine.setLocalDurabilityPolicy(LocalDurabilityPolicy.REPLICA_SKIP);
+            try {
+                final LiveViewInstance instance = createBaseView();
+                fault.watchStateFile(instance);
+                fault.failStateFileSync(2);
+                final long invalidatedUs = currentMicros + 1_000_000;
+                setCurrentMicros(invalidatedUs);
+                invalidation.accept(instance);
+                Assert.assertFalse("a replica must keep running", engine.isDurabilityFailed());
+                Assert.assertTrue(instance.isInvalid());
+                TestUtils.assertEquals(reason, instance.getInvalidationReason());
+                Assert.assertEquals(
+                        "the last flush of the invalidation's write must have failed",
+                        1,
+                        events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, ", reason=" + reason + ", error=")
+                );
+                assertInvalidAfterARestart(reason, invalidatedUs);
+            } finally {
+                engine.setLocalDurabilityPolicy(LocalDurabilityPolicy.ALWAYS_ON);
+            }
+        });
     }
 
     private void assertLiveViewsRow(String expectedRow) throws Exception {

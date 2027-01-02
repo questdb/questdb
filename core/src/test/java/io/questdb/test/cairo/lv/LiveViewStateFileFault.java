@@ -42,8 +42,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link #runAtNextStateFileOpen} names; then it counts the open when the view is marked dropped by then, and
  * fails it, reporting a missing file, while {@link #failStateFileOpens} has failures left. It keeps the
  * descriptors the opens return until they are closed, fails an allocation that grows the file through one of them
- * while {@link #failStateFileGrowths} has failures left, and counts each close by whether the closing thread holds
- * the view's monitor.
+ * while {@link #failStateFileGrowths} has failures left, fails the flush {@link #failStateFileSync} names, and counts
+ * each close by whether the closing thread holds the view's monitor.
  */
 class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
     private final AtomicBoolean isMissingStateFileErrnoPending = new AtomicBoolean();
@@ -55,6 +55,11 @@ class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
     private final AtomicReference<Runnable> stateFileOpenAction = new AtomicReference<>();
     private final AtomicInteger stateFileOpenFailures = new AtomicInteger();
     private final AtomicInteger stateFileOpensAfterDrop = new AtomicInteger();
+    // The flushes of the watched state file since its last open for writing.
+    private final AtomicInteger stateFileSyncCount = new AtomicInteger();
+    private final AtomicInteger stateFileSyncToFail = new AtomicInteger();
+    // Where the last open of the watched state file for writing is mapped, 0 while it is closed.
+    private volatile long stateFileAddress;
     // The file name, with the view's directory and the separators ahead of it, of the watched state file.
     private volatile String watchedFileName;
     private volatile LiveViewInstance watchedInstance;
@@ -72,6 +77,7 @@ class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
     public boolean close(long fd) {
         // Ahead of the close, so no other open can take the descriptor's number while it is still listed.
         if (openStateFileFds.remove(fd) != null) {
+            stateFileAddress = 0;
             if (Thread.holdsLock(watchedInstance)) {
                 stateFileClosesHoldingTheMonitor.incrementAndGet();
             } else {
@@ -84,6 +90,26 @@ class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
     @Override
     public int errno() {
         return isMissingStateFileErrnoPending.compareAndSet(true, false) ? CairoException.ERRNO_FILE_DOES_NOT_EXIST : super.errno();
+    }
+
+    @Override
+    public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+        return recordStateFileMapping(fd, super.mmap(fd, len, offset, flags, memoryTag));
+    }
+
+    @Override
+    public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+        return recordStateFileMapping(fd, super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag));
+    }
+
+    @Override
+    public void msync(long addr, long len, boolean async) {
+        if (addr == stateFileAddress && stateFileSyncCount.incrementAndGet() == stateFileSyncToFail.get()) {
+            stateFileSyncToFail.set(0);
+            // Raised as FilesFacadeImpl raises a flush the OS failed, so the engine's failed-flush policy applies.
+            throw CairoException.dataSyncFailureOfMapping(this, addr, LiveViewMidDrainFault.ERRNO_EIO, "msync", "could not msync");
+        }
+        super.msync(addr, len, async);
     }
 
     @Override
@@ -107,8 +133,16 @@ class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
         final long fd = super.openRW(name, opts);
         if (isWatched && fd > -1) {
             openStateFileFds.put(fd, Boolean.TRUE);
+            stateFileSyncCount.set(0);
         }
         return fd;
+    }
+
+    private long recordStateFileMapping(long fd, long address) {
+        if (openStateFileFds.containsKey(fd)) {
+            stateFileAddress = address;
+        }
+        return address;
     }
 
     // Fails the next count allocations that grow the watched state file through a descriptor its opens returned. The
@@ -120,6 +154,12 @@ class LiveViewStateFileFault extends LiveViewBaseAmountOpenFault {
 
     void failStateFileOpens(int count) {
         stateFileOpenFailures.set(count);
+    }
+
+    // Fails the given flush, counted from 1, of the next write of the watched state file that makes that many. In a
+    // commit mode that flushes, a write makes two: before and after it publishes the new state in the file.
+    void failStateFileSync(int sync) {
+        stateFileSyncToFail.set(sync);
     }
 
     int getOpenStateFileFdCount() {
