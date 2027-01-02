@@ -36,17 +36,6 @@ parameters:
   - name: testCommitModeMember
     type: string
     default: ""
-  # How the batch engine's scans read column files in the tests (-Dquestdb.test.batch.read.mode:
-  # mmap, io, or direct_io). Empty leaves the suite default (mmap) and lets QueryFuzzTest draw
-  # the mode from its seed.
-  - name: testBatchReadMode
-    type: string
-    default: ""
-  # Which SQL query engine the tests run under (-Dquestdb.test.query.engine: legacy or batch).
-  # Empty leaves the suite default.
-  - name: testQueryEngine
-    type: string
-    default: ""
 
 steps:
   - ${{ if eq(parameters.isCheckoutEnabled, true) }}:
@@ -96,12 +85,6 @@ steps:
       # Empty unless the Windows-only step before the tests moves the test root. Defined here for the
       # same reason.
       echo "##vso[task.setvariable variable=TEST_TMPDIR_OPT]"
-      # The flag of testBatchReadMode, empty when the suite default applies.
-      batchReadMode="${{ parameters.testBatchReadMode }}"
-      echo "##vso[task.setvariable variable=TEST_BATCH_READ_MODE_OPT]${batchReadMode:+-Dquestdb.test.batch.read.mode=$batchReadMode}"
-      # The flag of testQueryEngine, empty when the suite default applies.
-      queryEngine="${{ parameters.testQueryEngine }}"
-      echo "##vso[task.setvariable variable=TEST_QUERY_ENGINE_OPT]${queryEngine:+-Dquestdb.test.query.engine=$queryEngine}"
     displayName: "Select Maven settings (local proxy vs default)"
   - bash: |
       rm -rf /tmp/junit* /tmp/surefire-agent /tmp/libquestdbr* /tmp/libqdbsqllogic*
@@ -418,7 +401,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -450,7 +433,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -572,7 +555,7 @@ steps:
         -Dsurefire.failIfNoSpecifiedTests=false
         -P $(COVERAGE_PROFILES)
         -Dcoverage.includes=$(COVERAGE_INCLUDES)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
@@ -593,14 +576,6 @@ steps:
             eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
         )
       )
-  - ${{ if ne(parameters.testBatchReadMode, '') }}:
-      - template: verify-test-batch-read-mode.yml
-        parameters:
-          mode: ${{ parameters.testBatchReadMode }}
-  - ${{ if ne(parameters.testQueryEngine, '') }}:
-      - template: verify-test-query-engine.yml
-        parameters:
-          mode: ${{ parameters.testQueryEngine }}
 
   # On a cache miss Maven compiled the library; put it where the cache task saves it from when
   # the job ends. The task saves only after a job that succeeded. A failed copy must not fail

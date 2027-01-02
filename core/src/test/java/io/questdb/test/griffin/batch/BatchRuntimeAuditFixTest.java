@@ -297,15 +297,15 @@ public class BatchRuntimeAuditFixTest extends AbstractCairoTest {
             //    with interleaved wide VARCHAR and NULL rows.
             engine.execute(
                     """
-                    CREATE TABLE t_audit AS (
-                        SELECT
-                            (x % 17)::INT k,
-                            x v,
-                            CASE WHEN x % 3 = 0 THEN NULL ELSE rpad('v' || x, 256, 'a') END::VARCHAR s,
-                            timestamp_sequence('2025-01-01', 1_000_000L) ts
-                        FROM long_sequence(4_096)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE t_audit AS (
+                                SELECT
+                                    (x % 17)::INT k,
+                                    x v,
+                                    CASE WHEN x % 3 = 0 THEN NULL ELSE rpad('v' || x, 256, 'a') END::VARCHAR s,
+                                    timestamp_sequence('2025-01-01', 1_000_000L) ts
+                                FROM long_sequence(4_096)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             final QueryEngine prevEngine = context.getQueryEngine();

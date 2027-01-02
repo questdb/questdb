@@ -870,7 +870,7 @@ public final class DriverSegment extends DriverSegmentRhsPadding implements Batc
                 final boolean isPaceOver = leadRows < 0 || claimedRows == 0
                         ? nanos >= LEAD_NANOS
                         : leadRows > claimedRows
-                                && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
+                          && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
                 if (isPaceOver && (rows.hasCostlyRows() || nanos >= ADMISSION_LEAD_NANOS)) {
                     return true;
                 }
@@ -886,7 +886,7 @@ public final class DriverSegment extends DriverSegmentRhsPadding implements Batc
         return leadRows < 0 || claimedRows == 0
                 ? nanos >= LEAD_NANOS
                 : leadRows > claimedRows
-                        && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
+                  && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
     }
 
     /**

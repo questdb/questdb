@@ -165,7 +165,7 @@ final class BatchJoinPlanner {
     private boolean isNodeDisqualifiedForAdaptive(LogicalPlan node) {
         if (generator.sharedResults.isShared(node)
                 || (state.runtimeFilters != null && (state.runtimeFilters.hasTargets(node)
-                        || node instanceof JoinPlan jp && state.runtimeFilters.hasProducedFilters(jp)))
+                || node instanceof JoinPlan jp && state.runtimeFilters.hasProducedFilters(jp)))
                 || node instanceof ScanPlan scan && scan.getTableToken() != null && scan.getTableToken().isLiveView()) {
             return true;
         }

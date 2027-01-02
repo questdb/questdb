@@ -32,10 +32,10 @@ import org.jetbrains.annotations.Nullable;
  * derives from what the consumer reads and the driver segment at that boundary instantiates. No delivery restores the
  * order of errors: an execution raises any error of the rows its result reads.
  *
- * @param mode         what the consumer requires of the arrival order
- * @param consumer     the operation that reads the output, as the plan shows it
- * @param reason       why the mode suffices where the consumer reads no order, or why an ordered delivery is chosen for a
- *                     consumer that reads none; empty for a consumer that reads the order
+ * @param mode           what the consumer requires of the arrival order
+ * @param consumer       the operation that reads the output, as the plan shows it
+ * @param reason         why the mode suffices where the consumer reads no order, or why an ordered delivery is chosen for a
+ *                       consumer that reads none; empty for a consumer that reads the order
  * @param isPositional   whether the consumer reads nothing of the order but the place of each row among all the rows, as a
  *                       client, a LIMIT or a sort of rows with equal keys does, so that an order that only some of the rows
  *                       keep among themselves tells it nothing, see DeliveryPlanning.OutputOrder

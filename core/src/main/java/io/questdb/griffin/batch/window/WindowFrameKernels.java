@@ -662,8 +662,9 @@ public final class WindowFrameKernels {
                 case CORR -> Unsafe.putDouble(target, AbstractBivariateStatWindowFunctionFactory.computeCorrWelford(
                         Unsafe.getDouble(state + 32), Unsafe.getDouble(state + 16),
                         Unsafe.getDouble(state + 24), Unsafe.getLong(state + 40)));
-                case COVAR_POP, COVAR_SAMP -> Unsafe.putDouble(target, AbstractBivariateStatWindowFunctionFactory.computeCovarWelford(
-                        Unsafe.getDouble(state + 32), Unsafe.getLong(state + 40), isSample));
+                case COVAR_POP, COVAR_SAMP ->
+                        Unsafe.putDouble(target, AbstractBivariateStatWindowFunctionFactory.computeCovarWelford(
+                                Unsafe.getDouble(state + 32), Unsafe.getLong(state + 40), isSample));
                 default -> Unsafe.putDouble(target, AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
                         Unsafe.getDouble(state + 8), Unsafe.getLong(state + 16), isSample, isSqrt));
             }

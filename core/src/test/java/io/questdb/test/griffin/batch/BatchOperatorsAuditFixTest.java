@@ -66,26 +66,26 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (eng, compiler, rootCtx) -> {
             eng.execute(
                     """
-                    CREATE TABLE m_dup AS (
-                        SELECT
-                            x AS id,
-                            (x % 4)::INT AS k,
-                            ('2024-01-01'::TIMESTAMP + ((x - 1) / 5_000) * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(20_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE m_dup AS (
+                                SELECT
+                                    x AS id,
+                                    (x % 4)::INT AS k,
+                                    ('2024-01-01'::TIMESTAMP + ((x - 1) / 5_000) * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(20_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     rootCtx
             );
             eng.execute(
                     """
-                    CREATE TABLE s_dup AS (
-                        SELECT
-                            x AS sid,
-                            (x % 4)::INT AS k,
-                            ('2024-01-01'::TIMESTAMP + ((x - 1) / 5_000) * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(20_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE s_dup AS (
+                                SELECT
+                                    x AS sid,
+                                    (x % 4)::INT AS k,
+                                    ('2024-01-01'::TIMESTAMP + ((x - 1) / 5_000) * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(20_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     rootCtx
             );
 
@@ -141,11 +141,11 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
             assertBatch(
                     baseSql + " LIMIT 3",
                     """
-                    id\tv
-                    1\t1
-                    2\t2
-                    3\t3
-                    """,
+                            id\tv
+                            1\t1
+                            2\t2
+                            3\t3
+                            """,
                     null
             );
 
@@ -243,34 +243,34 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
             assertBatch(
                     "SELECT /*+ asof_index(m_ns s_us) */ m_ns.id, s_us.v FROM m_ns ASOF JOIN s_us ON (k) TOLERANCE 499n",
                     """
-                    id\tv
-                    1\t10
-                    2\tnull
-                    3\tnull
-                    4\tnull
-                    """,
+                            id\tv
+                            1\t10
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            """,
                     null
             );
             assertBatch(
                     "SELECT /*+ asof_index(m_ns s_us) */ m_ns.id, s_us.v FROM m_ns ASOF JOIN s_us ON (k) TOLERANCE 500n",
                     """
-                    id\tv
-                    1\t10
-                    2\t10
-                    3\tnull
-                    4\tnull
-                    """,
+                            id\tv
+                            1\t10
+                            2\t10
+                            3\tnull
+                            4\tnull
+                            """,
                     null
             );
             assertBatch(
                     "SELECT /*+ asof_index(m_ns s_us) */ m_ns.id, s_us.v FROM m_ns ASOF JOIN s_us ON (k) TOLERANCE 1000n",
                     """
-                    id\tv
-                    1\t10
-                    2\t10
-                    3\t10
-                    4\t20
-                    """,
+                            id\tv
+                            1\t10
+                            2\t10
+                            3\t10
+                            4\t20
+                            """,
                     null
             );
 
@@ -333,10 +333,10 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
             assertBatch(
                     baseSql + " LIMIT 2",
                     """
-                    id\tv
-                    1\t10
-                    2\t20
-                    """,
+                            id\tv
+                            1\t10
+                            2\t20
+                            """,
                     null
             );
 
@@ -543,16 +543,16 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (eng, compiler, rootCtx) -> {
             eng.execute(
                     """
-                    CREATE TABLE cds_sat AS (
-                        SELECT
-                            x AS id,
-                            concat('A', x % 4)::SYMBOL AS s1,
-                            concat('B', x % 4)::SYMBOL AS s2,
-                            concat('C', x % 3_000)::SYMBOL AS s3,
-                            ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(10_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE cds_sat AS (
+                                SELECT
+                                    x AS id,
+                                    concat('A', x % 4)::SYMBOL AS s1,
+                                    concat('B', x % 4)::SYMBOL AS s2,
+                                    concat('C', x % 3_000)::SYMBOL AS s3,
+                                    ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(10_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     rootCtx
             );
 
@@ -813,24 +813,24 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (eng, compiler, rootCtx) -> {
             eng.execute(
                     """
-                    CREATE TABLE pm1 AS (
-                        SELECT
-                            (x * 2 - 1) AS id,
-                            ('2024-01-01'::TIMESTAMP + (x * 2 - 1) * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(10_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE pm1 AS (
+                                SELECT
+                                    (x * 2 - 1) AS id,
+                                    ('2024-01-01'::TIMESTAMP + (x * 2 - 1) * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(10_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     rootCtx
             );
             eng.execute(
                     """
-                    CREATE TABLE pm2 AS (
-                        SELECT
-                            (x * 2) AS id,
-                            ('2024-01-01'::TIMESTAMP + (x * 2) * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(10_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE pm2 AS (
+                                SELECT
+                                    (x * 2) AS id,
+                                    ('2024-01-01'::TIMESTAMP + (x * 2) * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(10_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     rootCtx
             );
 
@@ -875,13 +875,13 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
                 // Verify exact independent values on unfilteredAsc (ids 18001..18005) and unfilteredDesc (ids 2000..1996).
                 TestUtils.assertEquals(
                         """
-                        id\tts
-                        18001\t2024-01-01T05:00:01.000000Z
-                        18002\t2024-01-01T05:00:02.000000Z
-                        18003\t2024-01-01T05:00:03.000000Z
-                        18004\t2024-01-01T05:00:04.000000Z
-                        18005\t2024-01-01T05:00:05.000000Z
-                        """,
+                                id\tts
+                                18001\t2024-01-01T05:00:01.000000Z
+                                18002\t2024-01-01T05:00:02.000000Z
+                                18003\t2024-01-01T05:00:03.000000Z
+                                18004\t2024-01-01T05:00:04.000000Z
+                                18005\t2024-01-01T05:00:05.000000Z
+                                """,
                         queryBatch(compiler, ctx4, unfilteredAsc)
                 );
             }
@@ -894,26 +894,26 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (eng, compiler, rootCtx) -> {
             eng.execute(
                     """
-                    CREATE TABLE sp_l AS (
-                        SELECT
-                            x AS id,
-                            (x % 8)::INT AS k,
-                            ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(8_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR
-                    """,
+                            CREATE TABLE sp_l AS (
+                                SELECT
+                                    x AS id,
+                                    (x % 8)::INT AS k,
+                                    ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(8_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
                     rootCtx
             );
             eng.execute(
                     """
-                    CREATE TABLE sp_r AS (
-                        SELECT
-                            x AS id,
-                            (x % 8)::INT AS k,
-                            ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
-                        FROM long_sequence(8_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR
-                    """,
+                            CREATE TABLE sp_r AS (
+                                SELECT
+                                    x AS id,
+                                    (x % 8)::INT AS k,
+                                    ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
+                                FROM long_sequence(8_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
                     rootCtx
             );
 

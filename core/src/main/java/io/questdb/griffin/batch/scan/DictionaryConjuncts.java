@@ -558,8 +558,8 @@ public final class DictionaryConjuncts {
                 && testedFileId == frameFileId
                 && testedMetaAddr == frameMetaAddr
                 && (hasFileIdentity
-                        ? (testedDecoder != null && frameDecoder != null && testedDecoder.getClass() == frameDecoder.getClass())
-                        : testedDecoder == frameDecoder);
+                ? (testedDecoder != null && frameDecoder != null && testedDecoder.getClass() == frameDecoder.getClass())
+                : testedDecoder == frameDecoder);
         if (filter == null) {
             filter = new ParquetDictionaryFilter(tracker);
         } else if (!isSameRowGroup) {

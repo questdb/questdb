@@ -517,13 +517,12 @@ final class TimeStepPlanner {
         final FunctionFactory impl = call.getOverload().getImplementation();
         final boolean isKnownInfallible = switch (impl) {
             case LongSequenceFunctionFactory _, GenerateSeriesLongDefaultFunctionFactory _ -> true;
-            case GenerateSeriesLongFunctionFactory _ ->
-                    call.getArgumentCount() == 3
-                            && call.argumentAt(2) instanceof ConstantExpression step
-                            && !step.isNull()
-                            && BatchRuntime.isIntegral(step.getDataType())
-                            && step.getLong() != 0L
-                            && step.getLong() != Numbers.LONG_NULL;
+            case GenerateSeriesLongFunctionFactory _ -> call.getArgumentCount() == 3
+                    && call.argumentAt(2) instanceof ConstantExpression step
+                    && !step.isNull()
+                    && BatchRuntime.isIntegral(step.getDataType())
+                    && step.getLong() != 0L
+                    && step.getLong() != Numbers.LONG_NULL;
             default -> false;
         };
         if (!isKnownInfallible) {
@@ -546,7 +545,8 @@ final class TimeStepPlanner {
             case FunctionSourcePlan source -> canFunctionSourceFail(source, functionSources);
             case FilterPlan filter ->
                     BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild(), functionSources);
-            case ProjectPlan project -> BatchPlanGenerator.canProjectFail(project) || canPlanFail(project.getChild(), functionSources);
+            case ProjectPlan project ->
+                    BatchPlanGenerator.canProjectFail(project) || canPlanFail(project.getChild(), functionSources);
             case ReadPlan read -> canPlanFail(read.getTarget(), functionSources);
             case LimitPlan limit -> canExpressionFail(limit.getChild(), limit.getLo())
                     || canExpressionFail(limit.getChild(), limit.getHi())

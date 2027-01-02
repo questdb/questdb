@@ -51,14 +51,11 @@ jobs:
       JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
       poolName: "hetzner-incus-zfs"
     steps:
-      # Pin the shipped default legacy engine on ZFS so master CI keeps full-reactor legacy
-      # coverage alongside the batch engine runs on linux_arm64_jdk25 and linux_x64_graal.
       - template: steps.yml
         parameters:
           prebuiltRustArtifact: qdbr-native-linux-x86-64
           testCommitModeGroup: "linux_arm64_jdk25 linux_x64_zfs_jdk25 linux_x64_graal"
           testCommitModeMember: linux_x64_zfs_jdk25
-          testQueryEngine: legacy
 
   - job: linux_x64_graal
     workspace:

@@ -141,7 +141,7 @@ public class BatchParallelMergeLimitSeekTest extends AbstractCairoTest {
                     final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     final String actual = assertMatchesSerial(sql, engine, compiler, context, evidence);
                     Assert.assertTrue("large clipped window should run multiple parallel morsels for " + sql
-                            + ", got " + evidence.getMetric(PlanAnalysis.Metric.MORSELS),
+                                    + ", got " + evidence.getMetric(PlanAnalysis.Metric.MORSELS),
                             evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                     Assert.assertTrue(actual.lines().count() > 65_536L);
                 }
