@@ -5385,11 +5385,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             case ExecutionModel.DELETE: {
                 final QueryModel deleteQueryModel = (QueryModel) model;
                 executionContext.setStatementTargetTableName(deleteQueryModel.getTableName());
-                final TableToken deleteTableToken = executionContext.getTableToken(deleteQueryModel.getTableName());
-                if (!executionContext.getSecurityContext().isTableVisible(deleteTableToken)) {
+                final TableToken deleteTableToken = executionContext.getVisibleTableTokenIfExists(deleteQueryModel.getTableName());
+                if (engine.isReadOnlyMode()) {
+                    executionContext.getSecurityContext().authorizeTableDelete(deleteTableToken);
+                    throw CairoException.readOnlyAccess();
+                }
+                if (deleteTableToken == null) {
                     throw CairoException.tableDoesNotExist(deleteQueryModel.getTableName());
                 }
                 executionContext.getSecurityContext().authorizeTableDelete(deleteTableToken);
+                checkViewModification(deleteTableToken, deleteQueryModel.getTableNameExpr().position);
                 if (!deleteTableToken.isDelta()) {
                     throw SqlException.position(deleteQueryModel.getModelPosition())
                             .put("DELETE is only supported on Delta tables [table=")
@@ -6774,7 +6779,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     break;
                 case ExecutionModel.DELETE:
                     QueryProgress.logStart(sqlId, sqlText, executionContext, false);
-                    checkVisibleViewModification(executionModel, executionContext);
+                    if (engine.isReadOnlyMode()) {
+                        throw CairoException.readOnlyAccess();
+                    }
                     final QueryModel deleteQueryModel = (QueryModel) executionModel;
                     final TableToken deleteTableToken = executionContext.getTableToken(deleteQueryModel.getTableName());
                     try (TableRecordMetadata metadata = executionContext.getMetadataForWrite(deleteTableToken)) {

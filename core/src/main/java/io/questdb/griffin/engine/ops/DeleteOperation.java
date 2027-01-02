@@ -43,6 +43,7 @@ import static io.questdb.tasks.TableWriterTask.CMD_DELETE_TABLE;
 
 public final class DeleteOperation extends AbstractOperation {
     private DeletePredicatePlan predicatePlan;
+    private boolean queryRegistered;
 
     public DeleteOperation(
             @NotNull TableToken tableToken,
@@ -90,6 +91,10 @@ public final class DeleteOperation extends AbstractOperation {
         return predicatePlan;
     }
 
+    public boolean isQueryRegistered() {
+        return queryRegistered;
+    }
+
     @Override
     public boolean isStructural() {
         return false;
@@ -99,6 +104,10 @@ public final class DeleteOperation extends AbstractOperation {
     public void serialize(TableWriterTask task) {
         super.serialize(task);
         task.setAsyncWriterCommand(this);
+    }
+
+    public void setQueryRegistered(boolean queryRegistered) {
+        this.queryRegistered = queryRegistered;
     }
 
     @Override

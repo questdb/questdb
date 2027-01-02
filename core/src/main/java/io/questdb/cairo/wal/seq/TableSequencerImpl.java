@@ -1045,7 +1045,11 @@ public class TableSequencerImpl implements TableSequencer {
 
     long reserveDeltaTxn(long structureVersion, long appliedTxn) {
         checkDropped();
-        checkHardSuspended();
+        // Delta tables have no detached WAL buffer, so suspension always refuses new Delta
+        // publications regardless of cairo.wal.apply.suspended.write.denied.
+        if (engine.isWalApplySuspended(tableToken)) {
+            throw CairoException.tableSuspended(tableToken);
+        }
         checkNoDeltaPublication();
         if (!tableToken.isDelta() || metadata.getMetadataVersion() != structureVersion) {
             throw TableReferenceOutOfDateException.of(tableToken);

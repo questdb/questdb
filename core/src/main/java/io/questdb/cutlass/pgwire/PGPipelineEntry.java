@@ -1781,9 +1781,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 // inside the same role-switch fence so a concurrent demote cannot
                                 // commit earlier INSERTs while rejecting the DELETE read-only.
                                 try {
+                                    long deleteQueryId = -1L;
+                                    if (!operation.isQueryRegistered() && operation.getSqlText() != null) {
+                                        deleteQueryId = engine.getQueryRegistry().register(operation.getSqlText(), sqlExecutionContext);
+                                        operation.setQueryRegistered(true);
+                                    }
                                     try {
                                         if (!SuspensionScope.hasAnyRoleSwitchLock()) {
-                                            writer.awaitPublicationReady();
+                                            writer.awaitPublicationReady(circuitBreaker);
                                         }
                                         sqlAffectedRowCount = engine.getDeltaTableCoordinator().runUnderRoleFence(
                                                 () -> {
@@ -1792,10 +1797,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                                     }
                                                     return writer.apply(operation);
                                                 },
-                                                writer::awaitPublicationReady
+                                                () -> writer.awaitPublicationReady(circuitBreaker)
                                         );
                                     } finally {
                                         writer.cancelPublicationWait();
+                                        if (deleteQueryId != -1L) {
+                                            operation.setQueryRegistered(false);
+                                            engine.getQueryRegistry().unregister(deleteQueryId, sqlExecutionContext);
+                                        }
                                     }
                                 } catch (Throwable th) {
                                     if (th instanceof CairoException e && e.isReadOnlyAccessRefusal()) {

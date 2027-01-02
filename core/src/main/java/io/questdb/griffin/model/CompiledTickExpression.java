@@ -540,51 +540,59 @@ public class CompiledTickExpression extends UntypedFunction {
             if (start <= end) {
                 out.add(start, end);
             }
-        } else if (startDay <= endDay) {
-            // O(1) fast path for contiguous whole-day ranges: Phase 5 (and applyTickCalendarFilter)
-            // would union all consecutive days into a single [startDay, endOfDay(endDay)] anyway.
-            if (!isBusinessDay
-                    && timeOverrideCount == 0
-                    && (durationPartCount == 0 || hasDurationWithExchange)
-                    && dayFilterMask == 0
-                    && tzRules == null) {
-                out.add(startDay, timestampDriver.endOfDay(endDay));
-                return;
+        } else {
+            if (startDay == Numbers.LONG_NULL) {
+                startDay = timestampDriver.addDays(startDay, 0);
             }
-            // Cap raw emitted intervals before dayFilter/exchangeSchedule/union so huge runtime
-            // ranges cannot exhaust JVM heap. 8x slack accommodates a single-weekday filter (#Mon)
-            // up to maxIntervalsAfterMerge (7x days).
-            final long maxRawIntervals = Math.max((long) maxIntervalsAfterMerge, 1024L) * 8L;
-            long currentDay = startDay;
-            while (currentDay <= endDay) {
-                if (isBusinessDay) {
-                    int dow = timestampDriver.getDayOfWeek(currentDay);
-                    if (dow == SATURDAY || dow == SUNDAY) {
-                        if (currentDay >= endDay) {
-                            break;
+            if (endDay == Numbers.LONG_NULL) {
+                endDay = timestampDriver.addDays(endDay, 0);
+            }
+            if (startDay <= endDay) {
+                // O(1) fast path for contiguous whole-day ranges: Phase 5 (and applyTickCalendarFilter)
+                // would union all consecutive days into a single [startDay, endOfDay(endDay)] anyway.
+                if (!isBusinessDay
+                        && timeOverrideCount == 0
+                        && (durationPartCount == 0 || hasDurationWithExchange)
+                        && dayFilterMask == 0
+                        && tzRules == null) {
+                    out.add(startDay, timestampDriver.endOfDay(endDay));
+                    return;
+                }
+                // Cap raw emitted intervals before dayFilter/exchangeSchedule/union so huge runtime
+                // ranges cannot exhaust JVM heap. 8x slack accommodates a single-weekday filter (#Mon)
+                // up to maxIntervalsAfterMerge (7x days).
+                final long maxRawIntervals = Math.max((long) maxIntervalsAfterMerge, 1024L) * 8L;
+                long currentDay = startDay;
+                while (currentDay <= endDay) {
+                    if (isBusinessDay) {
+                        int dow = timestampDriver.getDayOfWeek(currentDay);
+                        if (dow == SATURDAY || dow == SUNDAY) {
+                            if (currentDay >= endDay) {
+                                break;
+                            }
+                            long nextDay = timestampDriver.addDays(currentDay, 1);
+                            if (nextDay <= currentDay) {
+                                break;
+                            }
+                            currentDay = nextDay;
+                            continue;
                         }
-                        long nextDay = timestampDriver.addDays(currentDay, 1);
-                        if (nextDay <= currentDay) {
-                            break;
-                        }
-                        currentDay = nextDay;
-                        continue;
                     }
+                    emitDayInterval(currentDay, out);
+                    if (((out.size() - outStart) >>> 1) > maxRawIntervals) {
+                        throw CairoException.nonCritical()
+                                .put("Bracket expansion produces too many intervals (max ")
+                                .put(maxIntervalsAfterMerge).put(')');
+                    }
+                    if (currentDay >= endDay) {
+                        break;
+                    }
+                    long nextDay = timestampDriver.addDays(currentDay, 1);
+                    if (nextDay <= currentDay) {
+                        break;
+                    }
+                    currentDay = nextDay;
                 }
-                emitDayInterval(currentDay, out);
-                if (((out.size() - outStart) >>> 1) > maxRawIntervals) {
-                    throw CairoException.nonCritical()
-                            .put("Bracket expansion produces too many intervals (max ")
-                            .put(maxIntervalsAfterMerge).put(')');
-                }
-                if (currentDay >= endDay) {
-                    break;
-                }
-                long nextDay = timestampDriver.addDays(currentDay, 1);
-                if (nextDay <= currentDay) {
-                    break;
-                }
-                currentDay = nextDay;
             }
         }
     }

@@ -65,6 +65,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -1625,6 +1626,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             // EXEC_DONE carrying the op type + rows affected. Non-SELECTs are never
                             // cached: they mutate state and can't be reused as plans.
                             if (!isStreamingType(type, cq)) {
+                                if (engine.isReadOnlyMode()
+                                        && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine.getConfiguration())) {
+                                    cq.closeAllButSelect();
+                                    Misc.free(cq.getOperation());
+                                    throw CairoException.readOnlyAccess();
+                                }
                                 try {
                                     // Keep the request's owner across stale-plan retries, as on the streaming path.
                                     if (!state.isSqlExecutionOwnerStarted()) {

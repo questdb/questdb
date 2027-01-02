@@ -3150,7 +3150,12 @@ public final class DeletePredicatePlan implements QuietCloseable {
 
     private static CharSequence singleArrayElement(Function function, int position) {
         final ArrayView array = function.getArray(null);
-        final Utf8Sequence element = array.getCardinality() == 1 ? array.getVarchar(0) : null;
+        final Utf8Sequence element = array != null
+                && !array.isNull()
+                && array.getDimCount() == 1
+                && array.getCardinality() == 1
+                ? array.getVarchar(0)
+                : null;
         if (element == null) {
             throw bindError(position, "DELETE does not support NULL or a list as the only value of IN on a column of type SYMBOL,"
                     + " use IS NULL or a bind variable for each value");

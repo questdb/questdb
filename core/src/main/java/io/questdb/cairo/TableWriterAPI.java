@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.DeleteOperation;
@@ -101,6 +102,14 @@ public interface TableWriterAPI extends Closeable {
      * DDL command).
      */
     default void awaitPublicationReady() {
+    }
+
+    /**
+     * Same as {@link #awaitPublicationReady()}, while also polling {@code circuitBreaker} for
+     * query cancellation / statement timeout during the wait.
+     */
+    default void awaitPublicationReady(@Nullable SqlExecutionCircuitBreaker circuitBreaker) {
+        awaitPublicationReady();
     }
 
     /**

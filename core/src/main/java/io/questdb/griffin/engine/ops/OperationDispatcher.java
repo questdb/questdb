@@ -32,6 +32,8 @@ import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.SuspensionScope;
@@ -268,9 +270,25 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
+        final SqlExecutionContext executionContext = operation.getSqlExecutionContext();
+        final DeleteOperation deleteOp = operation instanceof DeleteOperation del ? del : null;
+        final SqlExecutionCircuitBreaker waitBreaker = deleteOp != null && executionContext != null
+                ? executionContext.getCircuitBreaker()
+                : null;
+        final QueryRegistry queryRegistry = engine.getQueryRegistry();
+        long queryId = -1L;
+        if (deleteOp != null && executionContext != null) {
+            if (waitBreaker != null && waitBreaker.checkIfTrippedNoThrottle()) {
+                waitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+            }
+            if (!deleteOp.isQueryRegistered() && deleteOp.getSqlText() != null) {
+                queryId = queryRegistry.register(deleteOp.getSqlText(), executionContext);
+                deleteOp.setQueryRegistered(true);
+            }
+        }
         try {
             if (!SuspensionScope.hasAnyRoleSwitchLock()) {
-                writer.awaitPublicationReady();
+                writer.awaitPublicationReady(waitBreaker);
             }
             return engine.getDeltaTableCoordinator().runUnderRoleFence(
                     () -> {
@@ -288,10 +306,14 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                         }
                         return apply(operation, writer);
                     },
-                    writer::awaitPublicationReady
+                    () -> writer.awaitPublicationReady(waitBreaker)
             );
         } finally {
             writer.cancelPublicationWait();
+            if (queryId != -1L) {
+                deleteOp.setQueryRegistered(false);
+                queryRegistry.unregister(queryId, executionContext);
+            }
         }
     }
 
