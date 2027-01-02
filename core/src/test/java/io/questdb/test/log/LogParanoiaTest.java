@@ -24,6 +24,7 @@
 
 package io.questdb.test.log;
 
+import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.log.Log;
 import io.questdb.log.LogError;
 import io.questdb.log.LogFactory;
@@ -132,6 +133,76 @@ public class LogParanoiaTest {
             }
             LOG.info().$("good record").$();
         }
+    }
+
+    @Test
+    public void testLogLevelInitAndHeaderMutationSync() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final AtomicReference<RingQueue<LogRecordUtf8Sink>> ringRef = new AtomicReference<>();
+            final AtomicReference<SCSequence> seqRef = new AtomicReference<>();
+            final boolean wasVerbose = " INFO ".equals(LogLevel.INFO_HEADER);
+            try (LogFactory factory = new LogFactory()) {
+                factory.add(new LogWriterConfig(LogLevel.ALL, (ring, seq, level) -> {
+                    ringRef.set(ring);
+                    seqRef.set(seq);
+                    return new LogWriter() {
+                        @Override
+                        public void bindProperties(LogFactory f) {
+                        }
+
+                        @Override
+                        public boolean run(@NotNull WorkerContext workerContext) {
+                            return false;
+                        }
+                    };
+                }));
+                factory.bind();
+                final Log log = factory.create("io.questdb.hdr", false);
+
+                LogLevel.init(new DefaultCairoConfiguration(".") {
+                    @Override
+                    public boolean getLogLevelVerbose() {
+                        return true;
+                    }
+                });
+                log.advisoryW().$("a").$();
+                log.critical().$("c").$();
+                log.debugW().$("d").$();
+                log.errorW().$("e").$();
+                log.infoW().$("i").$();
+
+                final String[] expectedVerbose = {
+                        " ADVISORY i.q.hdr a",
+                        " CRITICAL i.q.hdr c",
+                        " DEBUG i.q.hdr d",
+                        " ERROR i.q.hdr e",
+                        " INFO i.q.hdr i"
+                };
+                for (String exp : expectedVerbose) {
+                    final long c = seqRef.get().next();
+                    Assert.assertTrue(c >= 0);
+                    final String line = ringRef.get().get(c).toString();
+                    seqRef.get().done(c);
+                    TestUtils.assertContains(line, exp);
+                }
+
+                // Direct mutation of public LogLevel.INFO_HEADER must take effect immediately via $safe fallback.
+                LogLevel.INFO_HEADER = " \u00cfNFO ";
+                log.info().$("mut").$();
+                final long cm = seqRef.get().next();
+                Assert.assertTrue(cm >= 0);
+                final String mutLine = ringRef.get().get(cm).toString();
+                seqRef.get().done(cm);
+                TestUtils.assertContains(mutLine, " \u00cfNFO i.q.hdr mut");
+            } finally {
+                LogLevel.init(new DefaultCairoConfiguration(".") {
+                    @Override
+                    public boolean getLogLevelVerbose() {
+                        return wasVerbose;
+                    }
+                });
+            }
+        });
     }
 
     // ParanoiaState.LOG_PARANOIA_MODE is set during class init and checks its stack

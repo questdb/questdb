@@ -47,7 +47,7 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
     protected final long lim;
     private final AsciiCharSequence asciiCharSequence = new AsciiCharSequence();
     protected long _wptr;
-    private boolean done = false;
+    protected boolean done = false;
     private int level;
     private int[] ryuE10;
 

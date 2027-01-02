@@ -73,32 +73,32 @@ abstract class AbstractLogRecord implements Log {
 
     public LogRecord advisory() {
         // Same as advisoryW()
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER_UTF8);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER, LogLevel.ADVISORY_HEADER_SOURCE, LogLevel.ADVISORY_HEADER_UTF8);
     }
 
     public LogRecord advisoryW() {
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER_UTF8);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER, LogLevel.ADVISORY_HEADER_SOURCE, LogLevel.ADVISORY_HEADER_UTF8);
     }
 
     public LogRecord critical() {
         // same as criticalW()
-        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER_UTF8);
+        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER, LogLevel.CRITICAL_HEADER_SOURCE, LogLevel.CRITICAL_HEADER_UTF8);
     }
 
     public LogRecord debug() {
-        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER_UTF8);
+        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER, LogLevel.DEBUG_HEADER_SOURCE, LogLevel.DEBUG_HEADER_UTF8);
     }
 
     public LogRecord debugW() {
-        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER_UTF8);
+        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER, LogLevel.DEBUG_HEADER_SOURCE, LogLevel.DEBUG_HEADER_UTF8);
     }
 
     public LogRecord error() {
-        return addTimestamp(xerror(), LogLevel.ERROR_HEADER_UTF8);
+        return addTimestamp(xerror(), LogLevel.ERROR_HEADER, LogLevel.ERROR_HEADER_SOURCE, LogLevel.ERROR_HEADER_UTF8);
     }
 
     public LogRecord errorW() {
-        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER_UTF8);
+        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER, LogLevel.ERROR_HEADER_SOURCE, LogLevel.ERROR_HEADER_UTF8);
     }
 
     public Sequence getCriticalSequence() {
@@ -106,11 +106,11 @@ abstract class AbstractLogRecord implements Log {
     }
 
     public LogRecord info() {
-        return addTimestamp(xinfo(), LogLevel.INFO_HEADER_UTF8);
+        return addTimestamp(xinfo(), LogLevel.INFO_HEADER, LogLevel.INFO_HEADER_SOURCE, LogLevel.INFO_HEADER_UTF8);
     }
 
     public LogRecord infoW() {
-        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER_UTF8);
+        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER, LogLevel.INFO_HEADER_SOURCE, LogLevel.INFO_HEADER_UTF8);
     }
 
     @Override
@@ -130,10 +130,6 @@ abstract class AbstractLogRecord implements Log {
      */
     public LogRecord xInfoW() {
         return nextWaiting(infoSeq, infoRing, LogLevel.INFO);
-    }
-
-    protected LogRecord addTimestamp(LogRecord rec, String level) {
-        return rec.ts().$safe(level).$(name);
     }
 
     /**
@@ -162,7 +158,10 @@ abstract class AbstractLogRecord implements Log {
         return nextWaiting(criticalSeq, criticalRing, LogLevel.CRITICAL);
     }
 
-    private LogRecord addTimestamp(LogRecord rec, Utf8String level) {
-        return rec.ts().$(level).$(name);
+    private LogRecord addTimestamp(LogRecord rec, String level, String cachedSource, Utf8String cachedUtf8) {
+        if (level == cachedSource) {
+            return rec.ts().$(cachedUtf8).$(name);
+        }
+        return rec.ts().$safe(level).$(name);
     }
 }

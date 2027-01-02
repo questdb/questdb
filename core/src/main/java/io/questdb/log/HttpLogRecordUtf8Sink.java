@@ -182,6 +182,7 @@ public class HttpLogRecordUtf8Sink extends LogRecordUtf8Sink {
 
     public HttpLogRecordUtf8Sink rewindToMark() {
         _wptr = mark == MARK_NOT_SET ? address : mark;
+        done = false;
         return this;
     }
 

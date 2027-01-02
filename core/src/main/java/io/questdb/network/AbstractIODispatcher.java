@@ -40,9 +40,9 @@ import io.questdb.mp.SynchronizedJob;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjLongMatrix;
-import io.questdb.std.str.Utf8String;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.std.str.Utf8String;
 
 import java.util.concurrent.atomic.AtomicInteger;
 

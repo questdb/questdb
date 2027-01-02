@@ -191,8 +191,8 @@ public class LogRecordUtf8SafetyTest {
     @Test
     public void testAllowsSafeAndAsciiConstantCalls() throws Exception {
         final List<String> violations = scanFixtureClasses(
-                List.of(ValidFixtures.class, ValidDelegatingLogRecord.class, StubLogRecord.class),
-                List.of()
+                List.of(ValidFixtures.class, ValidLoggingRecord.class, ValidDelegatingLogRecord.class, StubLogRecord.class),
+                List.of(buildSyntheticFieldMethodHandleLdcFixture())
         );
         Assert.assertTrue("expected no violations for valid fixtures, got: " + violations, violations.isEmpty());
     }
@@ -244,7 +244,8 @@ public class LogRecordUtf8SafetyTest {
     @Test
     public void testRejectsDynamicAndNonAsciiCalls() throws Exception {
         final List<ClassModel> syntheticModels = List.of(
-                buildSyntheticMethodHandleLdcFixture()
+                buildSyntheticMethodHandleLdcFixture(),
+                buildSyntheticInternalSinkMethodHandleFixture()
         );
         final List<String> violations = scanFixtureClasses(
                 List.of(
@@ -289,6 +290,7 @@ public class LogRecordUtf8SafetyTest {
         // InvalidFixtures
         expected.put("InvalidFixtures.arrayCheckcastPutAscii", new ExpectedViolation(1, "[unsafe-sink-call="));
         expected.put("InvalidFixtures.arrayLoadPutAscii", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.charSeqSubtypeOverloadDynamic", new ExpectedViolation(1, "[dynamic-arg]"));
         expected.put("InvalidFixtures.checkcastObjectToLogRecordThenUpcast", new ExpectedViolation(1, "[unsafe-sink-call="));
         expected.put("InvalidFixtures.covariantSubtypeDynamic", new ExpectedViolation(1, "[dynamic-arg]"));
         expected.put("InvalidFixtures.covariantSubtypeMethodRef", new ExpectedViolation(1, "[method-ref="));
@@ -340,9 +342,10 @@ public class LogRecordUtf8SafetyTest {
         expected.put("InvalidReassignDelegatingLogRecord.$", new ExpectedViolation(1, "[dynamic-arg]"));
         expected.put("InvalidNonAsciiDelegatingLogRecord.$", new ExpectedViolation(1, "[non-ascii-literal]"));
 
-        // Synthetic LDC MethodHandleEntry fixture
+        // Synthetic LDC MethodHandleEntry fixtures
         expected.put("SyntheticMethodHandleFixture.ldcDollarHandle", new ExpectedViolation(1, "[method-handle="));
         expected.put("SyntheticMethodHandleFixture.ldcPutAsciiHandle", new ExpectedViolation(1, "[method-handle="));
+        expected.put("SyntheticInternalSinkMhLogRecord.ldcInternalSinkPutAsciiHandle", new ExpectedViolation(1, "[internal-sink-method-handle="));
 
         int totalExpectedViolations = 0;
         for (Map.Entry<String, ExpectedViolation> entry : expected.entrySet()) {
@@ -477,7 +480,7 @@ public class LogRecordUtf8SafetyTest {
 
             final Instruction insn = insns.get(idx);
             if (insn instanceof DiscontinuedInstruction.JsrInstruction jsr) {
-                // JVMS §6.5.jsr pushes returnAddress only on entry to jsr.target(), not on fall-through.
+                // JVMS section 6.5.jsr pushes returnAddress only on entry to jsr.target(), not on fall-through.
                 final Integer t = labelToIdx.get(jsr.target());
                 if (t != null && t < n) {
                     scratch.copyFrom(cur);
@@ -521,9 +524,13 @@ public class LogRecordUtf8SafetyTest {
 
             if (insn instanceof ConstantInstruction.LoadConstantInstruction ldc
                     && ldc.constantEntry() instanceof MethodHandleEntry mhe) {
+                final String rawDesc = mhe.reference().type().stringValue();
+                if (!rawDesc.startsWith("(")) {
+                    continue;
+                }
                 final String owner = mhe.reference().owner().asInternalName();
                 final String targetName = mhe.reference().name().stringValue();
-                final MethodTypeDesc targetType = MethodTypeDesc.ofDescriptor(mhe.reference().type().stringValue());
+                final MethodTypeDesc targetType = MethodTypeDesc.ofDescriptor(rawDesc);
                 if (isDirectUnsafeLogRecordTarget(owner, targetName, targetType, isLogRecordPutByteImpl, types)) {
                     violations.add(className + "." + methodName + ":" + lines[i]
                             + " [method-handle=" + owner + "." + targetName + "]");
@@ -549,10 +556,14 @@ public class LogRecordUtf8SafetyTest {
                 }
                 for (ConstantDesc arg : indy.bootstrapArgs()) {
                     if (arg instanceof DirectMethodHandleDesc dmhd) {
+                        final String rawDesc = dmhd.lookupDescriptor();
+                        if (!rawDesc.startsWith("(")) {
+                            continue;
+                        }
                         final ClassDesc ownerDesc = dmhd.owner();
                         final String owner = descriptorToInternalName(ownerDesc.descriptorString());
                         final String targetName = dmhd.methodName();
-                        final MethodTypeDesc lookupType = MethodTypeDesc.ofDescriptor(dmhd.lookupDescriptor());
+                        final MethodTypeDesc lookupType = MethodTypeDesc.ofDescriptor(rawDesc);
                         final boolean isDirect = isDirectUnsafeLogRecordTarget(
                                 owner,
                                 targetName,
@@ -632,6 +643,51 @@ public class LogRecordUtf8SafetyTest {
                 violations.add(className + "." + methodName + ":" + lines[i] + " [" + reason + "]");
             }
         }
+    }
+
+    private static ClassModel buildSyntheticFieldMethodHandleLdcFixture() {
+        final ClassDesc fixtureClass = ClassDesc.of("io.questdb.test.log.SyntheticFieldMhFixture");
+        final ClassDesc mhDesc = ClassDesc.of("java.lang.invoke.MethodHandle");
+        final MethodTypeDesc noArgReturnsMh = MethodTypeDesc.of(mhDesc);
+        final DirectMethodHandleDesc fieldHandle = MethodHandleDesc.ofField(
+                DirectMethodHandleDesc.Kind.GETTER,
+                fixtureClass,
+                "put",
+                ConstantDescs.CD_int
+        );
+        final byte[] bytes = ClassFile.of().build(fixtureClass, cb -> {
+            cb.withField("put", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE);
+            cb.withMethodBody("ldcFieldHandle", noArgReturnsMh, ClassFile.ACC_STATIC, code -> {
+                code.lineNumber(10);
+                code.loadConstant(fieldHandle);
+                code.areturn();
+            });
+        });
+        return CLASS_FILE.parse(bytes);
+    }
+
+    private static ClassModel buildSyntheticInternalSinkMethodHandleFixture() {
+        final ClassDesc fixtureClass = ClassDesc.of("io.questdb.test.log.SyntheticInternalSinkMhLogRecord");
+        final ClassDesc logRecordDesc = ClassDesc.of("io.questdb.log.LogRecord");
+        final ClassDesc utf8SinkDesc = ClassDesc.of("io.questdb.std.str.Utf8Sink");
+        final ClassDesc charSeqDesc = ClassDesc.of("java.lang.CharSequence");
+        final ClassDesc mhDesc = ClassDesc.of("java.lang.invoke.MethodHandle");
+        final MethodTypeDesc noArgReturnsMh = MethodTypeDesc.of(mhDesc);
+        final DirectMethodHandleDesc sinkPutAsciiHandle = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL,
+                utf8SinkDesc,
+                "putAscii",
+                MethodTypeDesc.of(utf8SinkDesc, charSeqDesc)
+        );
+        final byte[] bytes = ClassFile.of().build(fixtureClass, cb -> {
+            cb.withInterfaceSymbols(logRecordDesc);
+            cb.withMethodBody("ldcInternalSinkPutAsciiHandle", noArgReturnsMh, ClassFile.ACC_STATIC, code -> {
+                code.lineNumber(10);
+                code.loadConstant(sinkPutAsciiHandle);
+                code.areturn();
+            });
+        });
+        return CLASS_FILE.parse(bytes);
     }
 
     private static ClassModel buildSyntheticMethodHandleLdcFixture() {
@@ -840,7 +896,7 @@ public class LogRecordUtf8SafetyTest {
                 }
             } else if (el instanceof InvokeDynamicInstruction indy) {
                 for (ConstantDesc arg : indy.bootstrapArgs()) {
-                    if (arg instanceof DirectMethodHandleDesc dmhd) {
+                    if (arg instanceof DirectMethodHandleDesc dmhd && dmhd.lookupDescriptor().startsWith("(")) {
                         final String name = dmhd.methodName();
                         if (SINK_ASCII_METHODS.contains(name) || "$".equals(name) || RAW_BYTE_METHODS.contains(name)) {
                             return true;
@@ -848,7 +904,8 @@ public class LogRecordUtf8SafetyTest {
                     }
                 }
             } else if (el instanceof ConstantInstruction.LoadConstantInstruction ldc
-                    && ldc.constantEntry() instanceof MethodHandleEntry) {
+                    && ldc.constantEntry() instanceof MethodHandleEntry mhe
+                    && mhe.reference().type().stringValue().startsWith("(")) {
                 return true;
             }
         }
@@ -1355,6 +1412,8 @@ public class LogRecordUtf8SafetyTest {
     private interface CustomLogRecord extends LogRecord {
         @Override
         CustomLogRecord $(@Nullable CharSequence sequence);
+
+        CustomLogRecord $(@Nullable String sequence);
     }
 
     private record ExpectedViolation(int count, String tagPrefix) {
@@ -1559,12 +1618,16 @@ public class LogRecordUtf8SafetyTest {
             sink.putAscii(value);
         }
 
+        void charSeqSubtypeOverloadDynamic(CustomLogRecord rec, String value) {
+            rec.$(value).$();
+        }
+
         void checkcastObjectToLogRecordThenUpcast(Object obj, CharSequence value) {
             final Utf8Sink sink = (LogRecord) obj;
             sink.putAscii(value);
         }
 
-        void covariantSubtypeDynamic(CustomLogRecord rec, String value) {
+        void covariantSubtypeDynamic(CustomLogRecord rec, CharSequence value) {
             rec.$(value).$();
         }
 
@@ -1985,9 +2048,8 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void asciiConstantThroughCheckcast(Log log) {
-            final Object obj = (CharSequence) "ascii";
-            log.info().$((CharSequence) "casted").$();
-            Assert.assertNotNull(obj);
+            // Narrowing cast from Object emits an explicit CHECKCAST java/lang/String on the ASCII constant.
+            log.info().$((String) (Object) "casted").$();
         }
 
         void asciiNestedTernary(Log log, boolean isFirst, boolean isSecond) {
@@ -2020,6 +2082,13 @@ public class LogRecordUtf8SafetyTest {
 
         void safeDynamicAndNonAscii(Log log, CharSequence value) {
             log.info().$safe(value).$safe("t\u00e4ble").$();
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private record ValidLoggingRecord(int put) {
+        void logOk(Log log) {
+            log.info().$("ok").$();
         }
     }
 }

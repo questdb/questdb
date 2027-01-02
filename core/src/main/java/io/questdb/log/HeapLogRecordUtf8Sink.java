@@ -139,8 +139,13 @@ public class HeapLogRecordUtf8Sink implements Utf8Sink, Utf8Sequence, Mutable {
             }
         }
         pos = p;
-        if (i < hi) {
-            return Utf8Sink.super.put(cs, i, hi);
+        while (i < hi && !isDone) {
+            final char c = cs.charAt(i++);
+            if (c < 128) {
+                put((byte) c);
+            } else {
+                i = Utf8s.encodeUtf16Char(this, cs, hi, i, c);
+            }
         }
         return this;
     }
