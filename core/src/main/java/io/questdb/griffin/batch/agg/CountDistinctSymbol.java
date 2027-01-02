@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.BatchDriver;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
@@ -812,7 +813,9 @@ final class CountDistinctSymbol implements BatchOperator {
             assert mergeTaskResults != null;
             long total = 0;
             for (int i = from; i < to; i++) {
-                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                if (i > from && ((i - from) & 15) == 0) {
+                    BatchDriver.throwIfCancelled(circuitBreaker);
+                }
                 total += mergePage(col, mergePages.getQuick(i), scratch);
             }
             mergeTaskResults[part * MERGE_RESULT_STRIDE] = total;
