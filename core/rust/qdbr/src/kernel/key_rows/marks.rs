@@ -41,6 +41,8 @@ const FEW: usize = 4;
 pub struct Marks {
     /// The row of the frame that bit 0 of the first word stands for.
     first: usize,
+    /// The span of rows accepted by the current set.
+    span_rows: Range<usize>,
     words: AcVec<u64>,
     /// A bit for each word that may have rows.
     used: AcVec<u64>,
@@ -54,6 +56,7 @@ impl Marks {
     pub fn new(allocator: &QdbAllocator) -> Self {
         Self {
             first: 0,
+            span_rows: 0..0,
             words: AcVec::new_in(allocator.clone()),
             used: AcVec::new_in(allocator.clone()),
             ranks: AcVec::new_in(allocator.clone()),
@@ -83,15 +86,20 @@ impl Marks {
                 }
             }
         }
+        self.span_rows = rows.clone();
         self.first = rows.start / WORD * WORD;
-        self.left = 0..(rows.end - self.first).div_ceil(WORD * WORD);
+        self.left = 0..(rows.end.saturating_sub(self.first)).div_ceil(WORD * WORD);
     }
 
-    /// Adds rows of those that the set began with; it leaves out others that it has no room for.
+    /// Adds rows of those that the set began with; it leaves out others outside the span.
     #[inline(always)]
     pub fn add(&mut self, rows: impl Iterator<Item = usize>) {
+        let span = self.span_rows.clone();
         for row in rows {
-            let row = row.wrapping_sub(self.first);
+            if !span.contains(&row) {
+                continue;
+            }
+            let row = row - self.first;
             self.put(row / WORD, 1 << (row % WORD));
         }
     }
@@ -159,12 +167,14 @@ impl SimdTask for Sort<'_> {
     #[inline(always)]
     fn run<S: Simd>(self, _: S) -> usize {
         let Self { marks, direction, rows, sorted, places } = self;
-        let Marks { first, words, used, ranks, .. } = marks;
+        let Marks { first, span_rows, words, used, ranks, left } = marks;
+        let used_end = left.end.min(used.len());
+        let used_start = left.start.min(used_end);
         let mut count = 0;
-        for step in 0..used.len() {
+        for step in used_start..used_end {
             let at = match direction {
                 Direction::OldestFirst => step,
-                Direction::NewestFirst => used.len() - 1 - step,
+                Direction::NewestFirst => used_start + used_end - 1 - step,
             };
             let mut used = used.get(at).copied().unwrap_or(0);
             while used != 0 {
@@ -181,11 +191,17 @@ impl SimdTask for Sort<'_> {
             }
         }
         for (place, &row) in (0..).zip(rows) {
-            let at = (row as usize).wrapping_sub(*first);
+            if !span_rows.contains(&(row as usize)) {
+                continue;
+            }
+            let at = (row as usize) - *first;
             let (word, bit) = (at / WORD, at % WORD);
-            let (Some(marked), Some(rank)) = (words.get(word), ranks.get(word)) else {
+            let (Some(&marked), Some(rank)) = (words.get(word), ranks.get(word)) else {
                 continue;
             };
+            if marked & (1u64 << bit) == 0 {
+                continue;
+            }
             let before = match direction {
                 Direction::OldestFirst => marked & first_rows(bit),
                 Direction::NewestFirst => marked >> bit >> 1,
@@ -303,4 +319,51 @@ fn bits(mut word: u64) -> impl Iterator<Item = usize> {
             bit
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn add_ignores_out_of_span_rows_and_sort_respects_left_range() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut marks = Marks::new(&alloc);
+        // Reserve a large historical buffer first, then begin a narrow span inside word 0.
+        marks.reserve(100_000).unwrap();
+        marks.begin(&(10..20));
+        // Rows 5 (below start) and 25 (above end, yet inside `words`) must be ignored.
+        marks.add([5, 18, 12, 25, 15].into_iter());
+        let rows = [5u32, 18, 12, 25, 15];
+        let mut sorted = [0u32; 5];
+        let mut places = [0u32; 5];
+        let count = marks
+            .sort(
+                Tier::detect(),
+                Direction::OldestFirst,
+                &rows,
+                &mut sorted,
+                &mut places,
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(&sorted[..3], &[12, 15, 18]);
+        assert_eq!(&places[..3], &[2, 4, 1]);
+
+        // NewestFirst must also scan `left` and produce exact reverse order.
+        let count_rev = marks
+            .sort(
+                Tier::detect(),
+                Direction::NewestFirst,
+                &rows,
+                &mut sorted,
+                &mut places,
+            )
+            .unwrap();
+        assert_eq!(count_rev, 3);
+        assert_eq!(&sorted[..3], &[18, 15, 12]);
+        assert_eq!(&places[..3], &[1, 4, 2]);
+    }
 }

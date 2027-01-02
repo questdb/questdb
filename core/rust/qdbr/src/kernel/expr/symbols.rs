@@ -162,9 +162,6 @@ impl SymbolsDesc {
     }
 }
 
-/// The size Java writes for each [`SymbolsDesc`].
-pub const SYMBOLS_DESC_SIZE: usize = size_of::<SymbolsDesc>();
-
 /// The size of the length of a text.
 const LEN_SIZE: u64 = 4;
 

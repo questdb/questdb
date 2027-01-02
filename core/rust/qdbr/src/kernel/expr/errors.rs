@@ -545,6 +545,10 @@ impl Failures {
 
     /// Forgets the records of the previous evaluation, or piece of a batch.
     pub fn clear(&mut self) {
+        if self.is_dirty {
+            self.failed.iter_mut().for_each(|word| *word = 0);
+            self.is_dirty = false;
+        }
         self.data.clear();
         self.records.clear();
         self.held.clear();
@@ -765,5 +769,29 @@ mod tests {
         }
         // the memory serves one batch after another
         assert_eq!(errors.allocated(), allocated);
+    }
+
+    #[test]
+    fn clear_resets_failed_bitset_for_row_zero() {
+        let tas = TestAllocatorState::new();
+        let mut failures = Failures::new(tas.allocator());
+        let first = RowError::new(ErrorKind::InconvertibleLong, [1, 2]);
+        let second = RowError::new(ErrorKind::DecimalOperation, [3, 4]);
+        failures.begin_root(0).unwrap();
+        failures.fail(0, first).unwrap();
+        assert!(failures.is_failed(0));
+        assert_eq!(failures.records().len(), 1);
+
+        // Clearing must reset the failed bitset so reusing without `begin_root` does not
+        // silently drop a subsequent error on row 0 (e.g. during `State::open`).
+        failures.clear();
+        assert!(!failures.is_failed(0));
+        failures.fail(0, second).unwrap();
+        assert!(failures.is_failed(0));
+        assert_eq!(failures.records().len(), 1);
+        assert_eq!(
+            failures.records()[0].kind,
+            ErrorKind::DecimalOperation as u16
+        );
     }
 }

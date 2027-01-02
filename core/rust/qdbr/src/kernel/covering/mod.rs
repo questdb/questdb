@@ -74,7 +74,8 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::array;
 use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::simd::{u64x8, u8x64, ToBytes};
+use std::simd::num::SimdUint;
+use std::simd::{u16x8, u32x8, u64x8, u8x64, u8x8, ToBytes};
 
 pub use texts::{copy_texts, Copied, Offsets, Texts};
 
@@ -373,6 +374,81 @@ impl Packed<'_> {
     ) {
         let start = first * self.bits;
         let bytes = self.bytes.get(start / 8..).unwrap_or_default();
+        match self.bits {
+            8 if bytes.len() >= output.len() => {
+                let mut ptr = bytes.as_ptr();
+                let (chunks, tail) = output.as_chunks_mut::<8>();
+                for chunk in chunks {
+                    // SAFETY: `bytes.len() >= output.len()` guarantees 8 readable bytes per chunk.
+                    let v = unsafe { ptr.cast::<u8x8>().read_unaligned() }.cast::<u64>();
+                    *chunk = v.to_array().map(MaybeUninit::new);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(8) };
+                }
+                for slot in tail {
+                    // SAFETY: `bytes` has 1 readable byte per remaining element.
+                    slot.write(unsafe { *ptr } as u64);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(1) };
+                }
+                return;
+            }
+            16 if bytes.len() >= output.len() * 2 => {
+                let mut ptr = bytes.as_ptr();
+                let (chunks, tail) = output.as_chunks_mut::<8>();
+                for chunk in chunks {
+                    // SAFETY: `bytes.len() >= output.len() * 2` guarantees 16 readable bytes.
+                    let v = unsafe { ptr.cast::<u16x8>().read_unaligned() }.cast::<u64>();
+                    *chunk = v.to_array().map(MaybeUninit::new);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(16) };
+                }
+                for slot in tail {
+                    // SAFETY: `bytes` has 2 readable bytes per remaining element.
+                    slot.write(unsafe { ptr.cast::<u16>().read_unaligned().to_le() } as u64);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(2) };
+                }
+                return;
+            }
+            32 if bytes.len() >= output.len() * 4 => {
+                let mut ptr = bytes.as_ptr();
+                let (chunks, tail) = output.as_chunks_mut::<8>();
+                for chunk in chunks {
+                    // SAFETY: `bytes.len() >= output.len() * 4` guarantees 32 readable bytes.
+                    let v = unsafe { ptr.cast::<u32x8>().read_unaligned() }.cast::<u64>();
+                    *chunk = v.to_array().map(MaybeUninit::new);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(32) };
+                }
+                for slot in tail {
+                    // SAFETY: `bytes` has 4 readable bytes per remaining element.
+                    slot.write(unsafe { ptr.cast::<u32>().read_unaligned().to_le() } as u64);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(4) };
+                }
+                return;
+            }
+            64 if bytes.len() >= output.len() * 8 => {
+                let mut ptr = bytes.as_ptr();
+                let (chunks, tail) = output.as_chunks_mut::<8>();
+                for chunk in chunks {
+                    // SAFETY: `bytes.len() >= output.len() * 8` guarantees 64 readable bytes.
+                    let v = unsafe { ptr.cast::<u64x8>().read_unaligned() };
+                    *chunk = v.to_array().map(MaybeUninit::new);
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(64) };
+                }
+                for slot in tail {
+                    // SAFETY: `bytes` has 8 readable bytes per remaining element.
+                    slot.write(unsafe { ptr.cast::<u64>().read_unaligned().to_le() });
+                    // SAFETY: advances within `bytes`.
+                    ptr = unsafe { ptr.add(8) };
+                }
+                return;
+            }
+            _ => {}
+        }
         let needed = (start % 8 + output.len() * self.bits).div_ceil(8);
         if needed + LOAD <= bytes.len() {
             // SAFETY: the values end `LOAD` bytes before the end.
@@ -601,12 +677,21 @@ impl<D: Decoding> SimdTask for Decode<'_, D> {
 
     #[inline(always)]
     fn run<S: Simd>(mut self, simd: S) {
+        let bits = self.packed.bits;
+        if bits == 0 {
+            for output in self.output.iter_mut() {
+                *output = self.decoding.value(0);
+            }
+            return;
+        }
         let mut words = [MaybeUninit::uninit(); STEP];
         let mut first = self.first;
-        let bits = self.packed.bits;
+        // Byte-aligned widths (8/16/32/64) unpack via direct SIMD widen/load without shuffles.
+        let is_byte_aligned = matches!(bits, 8 | 16 | 32 | 64);
         // each step ends with a byte
-        let lanes = (S::HAS_SHUFFLE && bits <= SHUFFLED && self.output.len() >= FEW)
-            .then(|| Lanes::new(first * bits % 8, bits));
+        let lanes =
+            (S::HAS_SHUFFLE && !is_byte_aligned && bits <= SHUFFLED && self.output.len() >= FEW)
+                .then(|| Lanes::new(first * bits % 8, bits));
         for output in self.output.chunks_mut(STEP) {
             let Some(words) = words.get_mut(..output.len()) else {
                 break;

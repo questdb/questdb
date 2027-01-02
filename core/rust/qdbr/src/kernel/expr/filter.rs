@@ -60,8 +60,8 @@ use crate::kernel::simd::{dispatch, first_rows, RowList, Simd, SimdTask, Tier, W
 use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::mem::{align_of, size_of};
-use std::simd::cmp::SimdPartialOrd;
-use std::simd::{mask8x64, u8x64, Select, Simd as StdSimd};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::{mask8x64, simd_swizzle, u8x64, Select, Simd as StdSimd};
 use std::slice;
 use std::time::Instant;
 
@@ -1941,17 +1941,47 @@ fn flush_mask(
     }
     let [left, _] = merged;
     let target = left.dense::<u8>(rows)?;
-    let (chunks, tail) = target.as_chunks_mut::<64>();
-    for (w, chunk) in chunks.iter_mut().enumerate() {
-        *chunk = booleans(mask_words[w]);
-    }
-    if !tail.is_empty() {
-        let word = mask_words[chunks.len()] & first_rows(tail.len());
-        tail.copy_from_slice(&booleans(word)[..tail.len()]);
-    }
+    dispatch(evaluator.tier(), WriteMaskBooleans { mask_words, target });
     *sel = SelId::All;
     *kept = Kept::Merged(0);
     Ok(())
+}
+
+struct WriteMaskBooleans<'a> {
+    mask_words: &'a [u64; MAX_MASK_WORDS],
+    target: &'a mut [u8],
+}
+
+impl SimdTask for WriteMaskBooleans<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let Self { mask_words, target } = self;
+        let (chunks, tail) = target.as_chunks_mut::<64>();
+        for (w, chunk) in chunks.iter_mut().enumerate() {
+            *chunk = booleans(mask_words[w]);
+        }
+        if !tail.is_empty() {
+            let word = mask_words[chunks.len()] & first_rows(tail.len());
+            tail.copy_from_slice(&booleans(word)[..tail.len()]);
+        }
+    }
+}
+
+/// Extracts the 8-bit `VARCHAR_NULL` bitmask from 8 consecutive 16-byte VARCHAR aux entries.
+///
+/// # Safety
+/// `p` points to at least `8 * 16 = 128` readable bytes.
+#[inline(always)]
+unsafe fn varchar_null_mask_8(p: *const u8) -> u64 {
+    // SAFETY: caller guarantees 128 readable bytes at `p`.
+    let lo = unsafe { (p as *const StdSimd<u64, 8>).read_unaligned() };
+    let hi = unsafe { (p.add(64) as *const StdSimd<u64, 8>).read_unaligned() };
+    let headers = simd_swizzle!(lo, hi, [0, 2, 4, 6, 8, 10, 12, 14]);
+    (headers & StdSimd::splat(VARCHAR_NULL as u32 as u64))
+        .simd_ne(StdSimd::splat(0))
+        .to_bitmask()
 }
 
 /// Evaluates `op` directly over `0..rows` into 64-row bitmask `mask_words` (ANDing with existing
@@ -2226,9 +2256,8 @@ impl SimdTask for DirectDenseTask<'_> {
                         }
                         let base = aux.add(w * WORD * 16);
                         let mut bits = 0u64;
-                        for k in 0..WORD {
-                            let header = *(base.add(k * 16) as *const u32);
-                            bits |= u64::from((header & VARCHAR_NULL as u32) != 0) << k;
+                        for g in 0..8 {
+                            bits |= varchar_null_mask_8(base.add(g * 128)) << (g * 8);
                         }
                         if is_negated {
                             bits = !bits;
@@ -2248,10 +2277,16 @@ impl SimdTask for DirectDenseTask<'_> {
                     if rem > 0 {
                         let base = aux.add(full * WORD * 16);
                         let mut bits = 0u64;
-                        for k in 0..rem {
+                        let groups = rem / 8;
+                        for g in 0..groups {
+                            bits |= varchar_null_mask_8(base.add(g * 128)) << (g * 8);
+                        }
+                        for k in (groups * 8)..rem {
                             let header = *(base.add(k * 16) as *const u32);
-                            let is_null = (header & VARCHAR_NULL as u32) != 0;
-                            bits |= u64::from(is_null != is_negated) << k;
+                            bits |= u64::from((header & VARCHAR_NULL as u32) != 0) << k;
+                        }
+                        if is_negated {
+                            bits = (!bits) & first_rows(rem);
                         }
                         if has_mask {
                             if need_own_count {
@@ -2388,4 +2423,102 @@ unsafe fn eval_direct_sparse_copy(op: DirectOp, src: &[u32], dst: &mut AcVec<u32
     // SAFETY: `dst` had capacity >= `src.len() >= out` and `0..out` were initialized.
     unsafe { dst.set_len(out) };
     out
+}
+
+#[cfg(test)]
+mod direct_varchar_null_tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn direct_varchar_null_simd_matches_scalar_across_tiers() {
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for rows in [0usize, 1, 7, 8, 9, 15, 63, 64, 65, 135] {
+                let mut aux = vec![0u8; rows * 16 + 16];
+                let mut is_null = vec![false; rows];
+                for r in 0..rows {
+                    let null = (r % 3 == 0) ^ (r % 11 == 0);
+                    is_null[r] = null;
+                    // Put non-zero upper header bits on every row so we verify only VARCHAR_NULL is tested.
+                    let header: u32 = if null {
+                        0xABCD_0000 | (VARCHAR_NULL as u32)
+                    } else {
+                        0xABCD_0000 & !(VARCHAR_NULL as u32)
+                    };
+                    aux[r * 16..r * 16 + 4].copy_from_slice(&header.to_le_bytes());
+                    aux[r * 16 + 8..r * 16 + 16].copy_from_slice(&(r as u64).to_le_bytes());
+                }
+                for is_negated in [false, true] {
+                    for has_mask in [false, true] {
+                        for need_own_count in [false, true] {
+                            let mut mask_words = [0u64; MAX_MASK_WORDS];
+                            let mut prior = vec![true; rows];
+                            if has_mask {
+                                for r in 0..rows {
+                                    // Clear word 0 completely on rows >= 64 to exercise the zero-slot skip.
+                                    let keep = if rows >= 64 && r < 64 {
+                                        false
+                                    } else {
+                                        r % 2 == 0
+                                    };
+                                    prior[r] = keep;
+                                    if keep {
+                                        mask_words[r / WORD] |= 1u64 << (r % WORD);
+                                    }
+                                }
+                            }
+                            let op = DirectOp::VarcharNull { aux: aux.as_ptr(), is_negated };
+                            // SAFETY: `aux` holds `rows * 16` readable bytes.
+                            let (count, own) = unsafe {
+                                eval_direct_dense(
+                                    tier,
+                                    op,
+                                    rows,
+                                    has_mask,
+                                    need_own_count,
+                                    &mut mask_words,
+                                )
+                            };
+                            let mut expected_count = 0usize;
+                            let mut expected_own = 0usize;
+                            for r in 0..rows {
+                                let matched = is_null[r] != is_negated;
+                                if matched {
+                                    expected_own += 1;
+                                }
+                                let kept = matched && (!has_mask || prior[r]);
+                                if kept {
+                                    expected_count += 1;
+                                }
+                                let bit = (mask_words[r / WORD] >> (r % WORD)) & 1 != 0;
+                                assert_eq!(
+                                    bit,
+                                    kept,
+                                    "isa={} rows={rows} neg={is_negated} has_mask={has_mask} r={r}",
+                                    isa.name()
+                                );
+                            }
+                            assert_eq!(count, expected_count);
+                            if !has_mask || need_own_count {
+                                assert_eq!(own, expected_own);
+                            }
+
+                            // Also verify `WriteMaskBooleans` expands `mask_words` to exact 0/1 bytes.
+                            let mut bools = vec![0xFFu8; rows];
+                            dispatch(
+                                tier,
+                                WriteMaskBooleans { mask_words: &mask_words, target: &mut bools },
+                            );
+                            for r in 0..rows {
+                                let expected_b =
+                                    u8::from((mask_words[r / WORD] >> (r % WORD)) & 1 != 0);
+                                assert_eq!(bools[r], expected_b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

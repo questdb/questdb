@@ -182,6 +182,15 @@ impl Subject<'_> {
             Self::Utf16(..) | Self::Bytes(_) => true,
         }
     }
+
+    /// Like [`Self::is_text`], dispatching on `tier` instead of `Tier::detect()`.
+    #[inline(always)]
+    pub fn is_text_with(&self, tier: Tier) -> bool {
+        match self {
+            Self::Utf8(text, is_ascii) => *is_ascii || utf::is_utf8_with(tier, text),
+            Self::Utf16(..) | Self::Bytes(_) => true,
+        }
+    }
 }
 
 /// A text as an engine reads it, in whose units the engine counts.
@@ -289,7 +298,7 @@ impl Matcher {
                 _ => None,
             };
             if let Some(is_match) = is_match {
-                return Ok(Ok(is_match && subject.is_text()));
+                return Ok(Ok(is_match && subject.is_text_with(self.tier)));
             }
         }
         self.open_and_test(regex, subject)
@@ -298,12 +307,13 @@ impl Matcher {
     /// [`Self::test`] without the table of a small pattern.
     #[inline(never)]
     pub(super) fn open_and_test(&mut self, regex: &Regex, subject: Subject) -> Found<bool> {
+        let tier = self.tier;
         let Some(mut matches) = self.open(regex, subject)? else {
             return Ok(Ok(false));
         };
         Ok(matches
             .test()?
-            .map(|is_match| is_match && subject.is_text()))
+            .map(|is_match| is_match && subject.is_text_with(tier)))
     }
 
     /// Starts to match `subject`, or returns `None` when it is a VARCHAR that
@@ -344,7 +354,7 @@ impl Matcher {
             Subject::Utf8(text, is_ascii) if regex.reads_bytes && (is_ascii || text.is_ascii()) => {
                 Source::Bytes(text)
             }
-            Subject::Utf8(text, _) => match decode(text, units)? {
+            Subject::Utf8(text, _) => match decode(*tier, text, units)? {
                 Some(text) => Source::Units(text),
                 None => return Ok(None),
             },
@@ -533,9 +543,13 @@ fn reserve<U: Claim + Default>(out: &mut AcVec<U>, len: usize) -> KernelResult<&
 }
 
 /// `text`, UTF-8, as UTF-16 in `out`.
-fn decode<'a>(text: &[u8], out: &'a mut AcVec<Unit16>) -> KernelResult<Option<&'a [Unit16]>> {
+fn decode<'a>(
+    tier: Tier,
+    text: &[u8],
+    out: &'a mut AcVec<Unit16>,
+) -> KernelResult<Option<&'a [Unit16]>> {
     let out = reserve(out, text.len())?;
-    Ok(utf::decode(text, out).map(|len| &out[..len]))
+    Ok(utf::decode_with(tier, text, out).map(|len| &out[..len]))
 }
 
 /// `text` as UTF-8 in `out`, and whether it is ASCII, or `None` when a

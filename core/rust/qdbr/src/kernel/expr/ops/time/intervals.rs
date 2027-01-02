@@ -890,7 +890,8 @@ fn keep_lanes(
     kept: &mut AcVec<u32>,
     is_open: impl Fn(Rows, Enable) -> KernelResult<u64>,
 ) -> KernelResult<()> {
-    kept.reserve(sel.len())?;
+    // Reserve `+ LANES` so `simd.write_kept` always has 8 writable `u32` slots at the tail.
+    kept.reserve(sel.len() + LANES)?;
     dispatch(tier, Keep { sel, is_open, kept })
 }
 
@@ -904,16 +905,23 @@ impl<F: Fn(Rows, Enable) -> KernelResult<u64>> SimdTask for Keep<'_, '_, F> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<I: Isa>(self, _: I) -> KernelResult<()> {
+    fn run<I: Isa>(self, simd: I) -> KernelResult<()> {
         let Self { sel, is_open, kept } = self;
         for_lanes(
             sel,
             #[inline(always)]
             |rows, enable| {
-                let mut open = enable.to_bitmask() & is_open(rows, enable)?;
-                while open != 0 {
-                    kept.push(rows.as_array()[open.trailing_zeros() as usize % LANES] as u32)?;
-                    open &= open - 1;
+                let open = (enable.to_bitmask() & is_open(rows, enable)?) as u8;
+                if open != 0 {
+                    let row_arr: [u32; LANES] = rows.cast::<u32>().to_array();
+                    let len = kept.len();
+                    debug_assert!(kept.capacity() - len >= LANES);
+                    // SAFETY: `keep_lanes` reserved `sel.len() + LANES` and at most `sel.len()`
+                    // rows are ever written, so `len..len + LANES` is within allocated capacity.
+                    let written =
+                        unsafe { simd.write_kept(&row_arr, open, kept.as_mut_ptr().add(len)) };
+                    // SAFETY: `write_kept` initialized `written` rows in `len..len + written`.
+                    unsafe { kept.set_len(len + written) };
                 }
                 Ok(())
             },
@@ -1425,4 +1433,82 @@ fn conversion_can_fail(mut source: SqlType, conv: Option<Conversion>) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod keep_lanes_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::simd::Isa as SimdIsa;
+
+    #[test]
+    fn keep_lanes_write_kept_matches_scalar_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for rows in [0usize, 1, 7, 8, 9, 16, 65] {
+                let mut kept = AcVec::new_in(alloc.clone());
+                keep_lanes(
+                    tier,
+                    Sel::All(rows),
+                    &mut kept,
+                    #[inline(always)]
+                    |lanes, _| {
+                        let arr = lanes.to_array();
+                        let mut m = 0u64;
+                        for (i, &r) in arr.iter().enumerate() {
+                            if r % 3 == 0 || r % 7 == 1 {
+                                m |= 1u64 << i;
+                            }
+                        }
+                        Ok(m)
+                    },
+                )
+                .unwrap();
+                let expected: Vec<u32> = (0..rows)
+                    .filter(|&r| r % 3 == 0 || r % 7 == 1)
+                    .map(|r| r as u32)
+                    .collect();
+                assert_eq!(
+                    kept.as_slice(),
+                    expected.as_slice(),
+                    "isa={} Sel::All({rows})",
+                    isa.name()
+                );
+
+                let sparse: Vec<u32> = (0..rows as u32).filter(|&r| r % 2 == 1).collect();
+                let mut kept_sparse = AcVec::new_in(alloc.clone());
+                keep_lanes(
+                    tier,
+                    Sel::Rows(&sparse),
+                    &mut kept_sparse,
+                    #[inline(always)]
+                    |lanes, _| {
+                        let arr = lanes.to_array();
+                        let mut m = 0u64;
+                        for (i, &r) in arr.iter().enumerate() {
+                            if r % 5 == 1 || r % 5 == 3 {
+                                m |= 1u64 << i;
+                            }
+                        }
+                        Ok(m)
+                    },
+                )
+                .unwrap();
+                let exp_sparse: Vec<u32> = sparse
+                    .iter()
+                    .copied()
+                    .filter(|&r| r % 5 == 1 || r % 5 == 3)
+                    .collect();
+                assert_eq!(
+                    kept_sparse.as_slice(),
+                    exp_sparse.as_slice(),
+                    "isa={} Sel::Rows len={}",
+                    isa.name(),
+                    sparse.len()
+                );
+            }
+        }
+    }
 }

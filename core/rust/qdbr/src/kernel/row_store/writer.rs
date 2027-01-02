@@ -35,7 +35,7 @@ use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::columns::{
     scatter, scatter_raw_columns, ColumnReader, FailedCells, MAX_STACK_COLUMNS,
 };
-use crate::kernel::row_store::layout::{Field, RowLayout};
+use crate::kernel::row_store::layout::{Field, RowLayout, MAX_INLINE_TEXT_BYTES};
 use crate::kernel::simd::Tier;
 use alloc_checked::claim::Claim;
 
@@ -135,15 +135,34 @@ impl Kept {
             // SAFETY: forwarded to the caller, in the whole loop.
             unsafe {
                 if field.ty.is_variable() {
+                    let is_inline = layout.uses_inline_text(field.ty);
                     let value = (row as usize + field.offset) as *mut View;
-                    let old = old.map_or(View::NULL, |old| {
+                    let view = value.read_unaligned();
+                    let old_view = old.map_or(View::NULL, |old| {
                         ((old as usize + field.offset) as *const View).read_unaligned()
                     });
-                    let copy = value
-                        .read_unaligned()
-                        .copy_over(field.ty, old, &mut self.texts)?;
-                    value.write_unaligned(copy);
-                    self.garbage += copy.garbage_over(field.ty, old);
+                    let old_bytes = if is_inline && old_view.size(field.ty) <= MAX_INLINE_TEXT_BYTES
+                    {
+                        0
+                    } else {
+                        old_view.size(field.ty)
+                    };
+                    let safe_old =
+                        if old_bytes > 0 && self.texts.owns(old_view.address(), old_bytes) {
+                            old_view
+                        } else {
+                            View::NULL
+                        };
+                    if !is_inline || view.size(field.ty) > MAX_INLINE_TEXT_BYTES {
+                        // Reuse `old_view` in place only when owned by `self.texts` so immutable
+                        // lasting pages are never overwritten, while equal-length replacements
+                        // avoid allocation churn and fragmentation.
+                        let copy = view.copy_over(field.ty, safe_old, &mut self.texts)?;
+                        value.write_unaligned(copy);
+                        self.garbage += copy.garbage_over(field.ty, safe_old);
+                    } else {
+                        self.garbage += safe_old.size(field.ty);
+                    }
                 }
                 if let Some(error) = other.failed.find(from, at as u32) {
                     self.keep_error(to, at as u32, *error)?;
@@ -206,14 +225,20 @@ impl Kept {
                 .fields()
                 .iter()
                 .filter(|field| field.ty.is_variable());
-            fields.map(move |field| ((row as usize + field.offset) as *mut View, field.ty))
+            fields.map(move |field| {
+                (
+                    (row as usize + field.offset) as *mut View,
+                    field.ty,
+                    layout.uses_inline_text(field.ty),
+                )
+            })
         });
         // the place of the chunk of each text that actually lies inside `old`
-        let places = texts.filter_map(|(cell, ty)| {
+        let places = texts.filter_map(|(cell, ty, is_inline)| {
             // SAFETY: the cell is one of a row (caller).
             let view = unsafe { cell.read_unaligned() };
             let size = view.size(ty);
-            if size == 0 {
+            if size == 0 || (is_inline && size <= MAX_INLINE_TEXT_BYTES) {
                 return None;
             }
             let address = view.address();
@@ -327,6 +352,8 @@ pub struct RowWriter {
     reader: ColumnReader,
     /// Whether the rows hold values that it replaces.
     is_replacing: bool,
+    /// Whether short texts are packed inline in row slots rather than stored in an arena.
+    inline_texts: bool,
     tier: Tier,
 }
 
@@ -351,6 +378,7 @@ impl RowWriter {
         Ok(Self {
             reader: ColumnReader::new(first, allocator)?,
             is_replacing: false,
+            inline_texts: layout.uses_inline_text(SqlType::VARCHAR),
             tier: Tier::detect(),
         })
     }
@@ -417,18 +445,43 @@ impl RowWriter {
         // SAFETY: forwarded to the caller, in the whole function.
         unsafe { self.reader.read(desc, column, rows.len(), self.tier) }?;
         let mut garbage = 0;
-        if field.ty.is_variable() && !is_lasting {
-            let arena = texts()?;
-            if self.is_replacing {
-                let old = |row: usize| match rows.get(row) {
-                    Some(&row) => unsafe {
-                        ((row as usize + field.offset) as *const View).read_unaligned()
-                    },
-                    None => View::NULL,
-                };
-                garbage += unsafe { self.reader.replace_texts(old, arena) }?;
-            } else {
-                unsafe { self.reader.keep_texts(arena) }?;
+        if field.ty.is_variable() {
+            let is_inline = self.inline_texts && field.ty.is_text();
+            if !is_lasting {
+                let arena = texts()?;
+                if self.is_replacing {
+                    let old = |row: usize| match rows.get(row) {
+                        Some(&row) => {
+                            // SAFETY: `row` holds a written value of `field`.
+                            let v = unsafe {
+                                ((row as usize + field.offset) as *const View).read_unaligned()
+                            };
+                            if is_inline && v.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+                                View::NULL
+                            } else {
+                                v
+                            }
+                        }
+                        None => View::NULL,
+                    };
+                    garbage += unsafe { self.reader.replace_texts(old, arena) }?;
+                } else {
+                    unsafe { self.reader.keep_texts(arena) }?;
+                }
+            } else if self.is_replacing {
+                let arena = texts()?;
+                for &row in rows {
+                    // SAFETY: `row` holds a written value of `field`.
+                    let old_view =
+                        unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
+                    let old_size = old_view.size(field.ty);
+                    if old_size > 0
+                        && !(is_inline && old_size <= MAX_INLINE_TEXT_BYTES)
+                        && arena.owns(old_view.address(), old_size)
+                    {
+                        garbage += old_size;
+                    }
+                }
             }
         }
         unsafe { scatter(self.reader.vector(), field, rows) }?;
@@ -691,6 +744,89 @@ mod tests {
             assert_eq!(unsafe { view.bytes(SqlType::VARCHAR) }, exp.as_bytes());
         }
         drop((kept, layout));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn take_row_and_retain_guard_inline_texts_and_never_corrupt_lasting_pages() {
+        use crate::kernel::row_store::layout::pack_inline_text;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut layout = RowLayout::new(0, [(SqlType::VARCHAR, None)], &alloc).unwrap();
+        layout.enable_inline_texts();
+        let offset = layout.field(0).unwrap().offset;
+
+        let mut dst_kept = Kept::new(&alloc);
+        let src_kept = Kept::new(&alloc);
+
+        // 1. Inline text in `src` replacing a lasting (immutable) text in `dst`:
+        //    must NOT dereference inline word 1 and must NOT overwrite the lasting buffer.
+        let lasting_buf = b"immutable-lasting-page-buffer-123456".to_vec();
+        let lasting_view = View::of_bytes(SqlType::VARCHAR, &lasting_buf).unwrap();
+        let short_raw = View::of_bytes(SqlType::VARCHAR, b"short12bytes").unwrap();
+        // SAFETY: `short_raw` is 12 bytes and readable.
+        let inline_view = unsafe { pack_inline_text(short_raw, SqlType::VARCHAR) };
+
+        let mut old_row = vec![0u8; layout.stride()];
+        let mut new_row = vec![0u8; layout.stride()];
+        let old_addr = old_row.as_mut_ptr() as u64;
+        let new_addr = new_row.as_mut_ptr() as u64;
+        // SAFETY: row buffers are sized to `layout.stride()`.
+        unsafe {
+            ((old_addr as usize + offset) as *mut View).write_unaligned(lasting_view);
+            ((new_addr as usize + offset) as *mut View).write_unaligned(inline_view);
+            dst_kept
+                .take_row(&layout, &src_kept, new_addr, Some(old_addr), 0, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            lasting_buf.as_slice(),
+            b"immutable-lasting-page-buffer-123456"
+        );
+        // SAFETY: `new_addr` still holds the unchanged inline slot.
+        let taken_inline =
+            unsafe { ((new_addr as usize + offset) as *const View).read_unaligned() };
+        assert_eq!(taken_inline, inline_view);
+
+        // 2. Heap (>12B) text in `src` replacing a lasting text in `dst`:
+        //    must allocate in `dst_kept.texts` without modifying `lasting_buf`.
+        let long_src = b"replacement-longer-than-12".to_vec();
+        let long_view = View::of_bytes(SqlType::VARCHAR, &long_src).unwrap();
+        // SAFETY: `new_addr` and `old_addr` are valid row buffers.
+        unsafe {
+            ((new_addr as usize + offset) as *mut View).write_unaligned(long_view);
+            dst_kept
+                .take_row(&layout, &src_kept, new_addr, Some(old_addr), 0, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            lasting_buf.as_slice(),
+            b"immutable-lasting-page-buffer-123456",
+            "take_row must never overwrite lasting page in place"
+        );
+        // SAFETY: copied into `dst_kept.texts`.
+        let copied = unsafe { ((new_addr as usize + offset) as *const View).read_unaligned() };
+        assert_eq!(
+            unsafe { copied.bytes(SqlType::VARCHAR) },
+            long_src.as_slice()
+        );
+
+        // 3. `retain` with one inline row and one heap row must skip the inline row and retain the heap row.
+        // SAFETY: both rows are valid.
+        unsafe {
+            ((old_addr as usize + offset) as *mut View).write_unaligned(inline_view);
+            dst_kept
+                .retain(&layout, [(old_addr, 0), (new_addr, 1)].into_iter())
+                .unwrap();
+            assert_eq!(
+                ((old_addr as usize + offset) as *const View).read_unaligned(),
+                inline_view
+            );
+            let after = ((new_addr as usize + offset) as *const View).read_unaligned();
+            assert_eq!(after.bytes(SqlType::VARCHAR), long_src.as_slice());
+        }
+        drop((dst_kept, src_kept, layout));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

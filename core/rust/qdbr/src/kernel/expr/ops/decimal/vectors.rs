@@ -341,6 +341,8 @@ impl Form for Pairs {
     #[inline(always)]
     fn of_longs(Longs { value, .. }: Longs) -> Self {
         let high = l2d(value);
+        // For `value` in `[2^63 - 512, 2^63 - 1]`, `high == 2^63` and `d2l(high)` wraps to
+        // `i64::MIN`, so wrapping subtraction `value - d2l(high)` yields exact `value - 2^63`.
         Self { high, low: to_double(value - d2l(high)) }
     }
 
@@ -579,5 +581,41 @@ mod tests {
             }
         }
         assert!(known > 100_000, "{known}");
+    }
+
+    #[test]
+    fn pairs_of_longs_exact_near_i64_bounds() {
+        let mut samples = Vec::new();
+        samples.extend((i64::MAX - 1024)..=i64::MAX);
+        samples.extend(i64::MIN..=(i64::MIN + 1024));
+        samples.extend([
+            0i64,
+            1,
+            -1,
+            (1i64 << 53) - 1,
+            1i64 << 53,
+            (1i64 << 53) + 1,
+            9_223_372_036_854_775_679_i64,
+            9_223_372_036_854_775_625_i64,
+            9_223_372_036_854_775_579_i64,
+        ]);
+        for chunk in samples.chunks(LANES) {
+            let mut arr = [0i64; LANES];
+            arr[..chunk.len()].copy_from_slice(chunk);
+            let pair = Pairs::of_longs(Longs {
+                value: V::from_array(arr),
+                is_null: Lanes64::splat(false),
+            });
+            for lane in 0..chunk.len() {
+                let high = pair.high[lane];
+                let low = pair.low[lane];
+                let exact = (high as i128) + (low as i128);
+                assert_eq!(
+                    exact, arr[lane] as i128,
+                    "value={} high={high} low={low}",
+                    arr[lane]
+                );
+            }
+        }
     }
 }

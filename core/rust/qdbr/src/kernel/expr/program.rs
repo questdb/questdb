@@ -1060,6 +1060,40 @@ impl Builder {
             can_fail_row,
         };
         program.plan(&self.builder_flags, &self.allocator)?;
+        // Prune unreachable fused-away preparations (e.g. intermediate LIKE / MultiContains /
+        // STRPOS / LOWER nodes) before `Program::prepare()` compiles them or drivers allocate
+        // per-kernel scratch structs for them. Preserve `ops::interns` entries because text
+        // readers bypass them at build time while existing callers/tests inspect them.
+        if !program.preparations.is_empty() {
+            let mut reachable =
+                AcVec::with_capacity_in(program.instrs.len(), self.allocator.clone())?;
+            reachable.resize(program.instrs.len(), false)?;
+            for &root in program.roots.iter() {
+                if let Some(flag) = reachable.get_mut(root as usize) {
+                    *flag = true;
+                }
+            }
+            for at in (0..program.instrs.len()).rev() {
+                if reachable[at] {
+                    for &arg in args_of(&program.args, &program.instrs[at]) {
+                        if let Some(flag) = reachable.get_mut(arg as usize) {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            let mut kept = 0usize;
+            for at in 0..program.preparations.len() {
+                let instr = program.preparations[at].instr as usize;
+                if reachable[instr] || ops::interns(&program.instrs[instr].op) {
+                    if kept != at {
+                        program.preparations.swap(kept, at);
+                    }
+                    kept += 1;
+                }
+            }
+            program.preparations.truncate(kept);
+        }
         Ok(program)
     }
 
@@ -1954,5 +1988,46 @@ impl<'a> Reader<'a> {
 
     fn i64(&mut self) -> KernelResult<i64> {
         Ok(i64::from_le_bytes(self.array()?))
+    }
+}
+
+#[cfg(test)]
+mod preparation_pruning_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::layouts::{utf16, Column};
+    use crate::kernel::expr::tests::{state_on, values, Writer};
+
+    #[test]
+    fn fused_like_or_prunes_unreachable_preparations() {
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let mut acc = None;
+        for pat in ["%alpha%", "%beta%", "%gamma%", "%delta%", "%epsilon%"] {
+            let col = w.column(0, SqlType::VARCHAR);
+            let p = w.constant(SqlType::STRING, &utf16(pat));
+            let like = w.call("LIKE", SqlType::BOOLEAN, &[col, p]);
+            acc = Some(match acc {
+                None => like,
+                Some(prev) => w.call("OR", SqlType::BOOLEAN, &[prev, like]),
+            });
+        }
+        w.root(acc.unwrap());
+        let program = Program::parse(&w.bytes(), tas.allocator()).unwrap();
+        assert_eq!(
+            program.preparations().len(),
+            1,
+            "fused 5-arm LIKE OR must keep only the single fused MultiContains preparation"
+        );
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        s.open().unwrap();
+        let col = Column::varchar(&[
+            Some(b"xxalphayy".to_vec()),
+            Some(b"xxepsilonyy".to_vec()),
+            Some(b"nope".to_vec()),
+        ]);
+        // SAFETY: `col` outlives `evaluate`.
+        unsafe { s.evaluate(&[col.desc()], 3) }.unwrap();
+        assert_eq!(values::<u8>(&s.outputs()[0], 3), vec![1, 1, 0]);
     }
 }

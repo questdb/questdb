@@ -431,10 +431,23 @@ fn shared_int_divisor(args: &Args) -> KernelResult<SharedIntDivisor> {
     Ok(SharedIntDivisor::Valid(magnitude, divisor < 0))
 }
 
+/// Classification of the second operand of `DIV_LONG` / `REM_LONG`.
+enum SharedLongDivisor {
+    /// Non-scalar divisor: evaluate lane by lane.
+    PerRow,
+    /// Scalar `0` or `LONG_NULL`: every row produces `LONG_NULL`.
+    ZeroOrNull,
+    /// Scalar non-zero, non-NULL divisor: its magnitude and whether it is negative.
+    Valid(Divisor, bool),
+}
+
 const DIV_LONG: Kernel = Kernel {
     run: |cx, args, out| match shared_divisor(args)? {
+        SharedLongDivisor::ZeroOrNull => out.set_scalar(LONG_NULL),
         // a quotient by a negative divisor is minus that by its magnitude
-        Some((divisor, is_negative)) if (divisor.value as u64).is_power_of_two() => {
+        SharedLongDivisor::Valid(divisor, is_negative)
+            if (divisor.value as u64).is_power_of_two() =>
+        {
             let bits = divisor.value.trailing_zeros();
             by_shared(
                 cx,
@@ -451,50 +464,53 @@ const DIV_LONG: Kernel = Kernel {
                 },
             )
         }
-        Some((divisor, true)) => by_shared(
+        SharedLongDivisor::Valid(divisor, true) => by_shared(
             cx,
             args,
             out,
             #[inline(always)]
             |a| -divisor.div(a),
         ),
-        Some((divisor, false)) => by_shared(
+        SharedLongDivisor::Valid(divisor, false) => by_shared(
             cx,
             args,
             out,
             #[inline(always)]
             |a| divisor.div(a),
         ),
-        None => (DIV_LONG_EACH.run)(cx, args, out),
+        SharedLongDivisor::PerRow => (DIV_LONG_EACH.run)(cx, args, out),
     },
     ..DIV_LONG_EACH
 };
 
 const REM_LONG: Kernel = Kernel {
     run: |cx, args, out| match shared_divisor(args)? {
-        Some((divisor, _)) => by_shared(
+        SharedLongDivisor::ZeroOrNull => out.set_scalar(LONG_NULL),
+        SharedLongDivisor::Valid(divisor, _) => by_shared(
             cx,
             args,
             out,
             #[inline(always)]
             |a| divisor.rem(a),
         ),
-        None => (REM_LONG_EACH.run)(cx, args, out),
+        SharedLongDivisor::PerRow => (REM_LONG_EACH.run)(cx, args, out),
     },
     ..REM_LONG_EACH
 };
 
 /// The magnitude of the second operand, a LONG, and whether it is negative, when
 /// all rows share it and it divides: it is neither 0 nor NULL.
-fn shared_divisor(args: &Args) -> KernelResult<Option<(Divisor, bool)>> {
+fn shared_divisor(args: &Args) -> KernelResult<SharedLongDivisor> {
     let divisor = args.get(1)?;
     if !divisor.is_scalar() {
-        return Ok(None);
+        return Ok(SharedLongDivisor::PerRow);
     }
     let divisor = divisor.first::<i64>()?;
     // the magnitude of NULL is no LONG
-    let magnitude = divisor.checked_abs().and_then(Divisor::new);
-    Ok(magnitude.map(|magnitude| (magnitude, divisor < 0)))
+    let Some(magnitude) = divisor.checked_abs().and_then(Divisor::new) else {
+        return Ok(SharedLongDivisor::ZeroOrNull);
+    };
+    Ok(SharedLongDivisor::Valid(magnitude, divisor < 0))
 }
 
 /// `f` of the first operand, a LONG, or NULL where that is.
@@ -1500,6 +1516,47 @@ mod tests {
                     let got = values::<i16>(&out.outputs()[0], len);
                     let exp: Vec<i16> = shorts.iter().copied().map(expected_fn).collect();
                     assert_eq!(got, exp, "{name} {op} len={len}");
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn div_and_rem_long_scalar_zero_or_null_fast_paths_to_scalar_null() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::output::Values;
+        use crate::kernel::expr::state::Options;
+        use crate::kernel::expr::tests::{fixed, state_on, tiers, values, Writer};
+
+        let tas = TestAllocatorState::new();
+        let data: Vec<i64> = vec![LONG_NULL, -100, -1, 0, 1, 100, i64::MAX];
+        for tier in tiers() {
+            let name = tier.isa().name();
+            for op in ["DIV_LONG", "REM_LONG"] {
+                for divisor in [0i64, LONG_NULL] {
+                    let mut w = Writer::default();
+                    let c0 = w.column(0, SqlType::LONG);
+                    let d = w.constant(SqlType::LONG, &divisor.to_le_bytes());
+                    let r = w.call(op, SqlType::LONG, &[c0, d]);
+                    w.root(r);
+                    let mut st = state_on(&w, tier, &tas);
+                    st.open().unwrap();
+                    let cols = [fixed(SqlType::LONG, &data)];
+                    let mut out = Values::new(&tas.allocator());
+                    // SAFETY: `cols` points into `data`.
+                    let done = unsafe {
+                        st.evaluate_into(&mut out, &cols, data.len(), Options::default())
+                    }
+                    .unwrap();
+                    assert_eq!(done, data.len());
+                    let out_vec = &out.outputs()[0];
+                    assert_eq!(out_vec.rows, 1, "{name} {op} divisor={divisor}");
+                    assert_eq!(
+                        values::<i64>(out_vec, data.len()),
+                        vec![LONG_NULL; data.len()],
+                        "{name} {op} divisor={divisor}"
+                    );
                 }
             }
         }

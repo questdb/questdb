@@ -252,10 +252,55 @@ pub fn finish_hashes<const N: usize>(hashes: Simd<u64, N>) -> Simd<u64, N> {
 
 #[inline(always)]
 fn mix_halves_of<const N: usize>(words: Simd<u64, N>, low: u32, high: u32) -> Simd<u64, N> {
-    let half = Simd::splat(32);
-    let a = (words & Simd::splat(u32::MAX as u64)) * Simd::splat(low as u64);
-    let b = (words >> half) * Simd::splat(high as u64);
-    a ^ ((b << half) | (b >> half))
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+
+        let src = words.to_array();
+        let mut dst = [0u64; N];
+        let mut i = 0usize;
+        // Process 4 lanes at a time with NEON 32x32->64 `vmull_n_u32`/`vmull_high_n_u32` and
+        // `vrev64q_u32`, avoiding scalarized 64-bit multiplies on AArch64.
+        while i + 4 <= N {
+            // SAFETY: `i + 4 <= N` guarantees 4 readable `u64`s at `src[i..]` and 4 writable
+            // `u64`s at `dst[i..]`; all NEON intrinsics are baseline on AArch64.
+            unsafe {
+                let k = vld2q_u32(src.as_ptr().add(i) as *const u32);
+                let a01 = vmull_n_u32(vget_low_u32(k.0), low);
+                let a23 = vmull_high_n_u32(k.0, low);
+                let b01 = vmull_n_u32(vget_low_u32(k.1), high);
+                let b23 = vmull_high_n_u32(k.1, high);
+                let rb01 = vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(b01)));
+                let rb23 = vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(b23)));
+                vst1q_u64(dst.as_mut_ptr().add(i), veorq_u64(a01, rb01));
+                vst1q_u64(dst.as_mut_ptr().add(i + 2), veorq_u64(a23, rb23));
+            }
+            i += 4;
+        }
+        while i + 2 <= N {
+            // SAFETY: `i + 2 <= N` guarantees 2 readable/writable `u64`s.
+            unsafe {
+                let k = vld2_u32(src.as_ptr().add(i) as *const u32);
+                let a = vmull_n_u32(k.0, low);
+                let b = vmull_n_u32(k.1, high);
+                let rb = vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(b)));
+                vst1q_u64(dst.as_mut_ptr().add(i), veorq_u64(a, rb));
+            }
+            i += 2;
+        }
+        while i < N {
+            dst[i] = mix_halves(src[i], low, high);
+            i += 1;
+        }
+        Simd::from_array(dst)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let half = Simd::splat(32);
+        let a = (words & Simd::splat(u32::MAX as u64)) * Simd::splat(low as u64);
+        let b = (words >> half) * Simd::splat(high as u64);
+        a ^ ((b << half) | (b >> half))
+    }
 }
 
 /// [`hash_word`] of 8 words: with AVX2 33 instructions, 17 with AVX-512, 79 with SSE2 and 44
@@ -597,5 +642,53 @@ pub(crate) mod tests {
             let other = hash_lanes_seeded(&words, seeds[5]);
             assert_ne!(lanes, other);
         }
+    }
+
+    #[test]
+    fn fold_words_and_finish_hashes_match_scalar_across_widths() {
+        let samples = [
+            0u64,
+            1,
+            u64::MAX,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            0x8000_0000_0000_0000,
+            0x0000_0000_FFFF_FFFF,
+            0xFFFF_FFFF_0000_0000,
+        ];
+        let initial = [
+            COLUMNS_SEED,
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0xDDDD_EEEE_FFFF_0000,
+            1,
+            u64::MAX,
+            0,
+        ];
+
+        macro_rules! check_width {
+            ($n:literal) => {{
+                let h = Simd::<u64, $n>::from_slice(&initial[..$n]);
+                let w = Simd::<u64, $n>::from_slice(&samples[..$n]);
+                let folded = fold_words(h, w).to_array();
+                let finished = finish_hashes(Simd::from_array(folded)).to_array();
+                for i in 0..$n {
+                    let exp_fold = fold_word(initial[i], samples[i]);
+                    assert_eq!(folded[i], exp_fold, "fold width={} lane={i}", $n);
+                    assert_eq!(
+                        finished[i],
+                        finish_columns(exp_fold),
+                        "finish width={} lane={i}",
+                        $n
+                    );
+                }
+            }};
+        }
+
+        check_width!(1);
+        check_width!(2);
+        check_width!(4);
+        check_width!(8);
     }
 }

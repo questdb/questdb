@@ -501,11 +501,12 @@ impl Reader {
         let needed = size
             .checked_mul(5)
             .ok_or_else(|| KernelError::invalid("json parser memory charge overflow"))?;
+        let document = AcVec::with_capacity_in(size, self.allocator.clone())?;
         if needed > self.charged {
             self.allocator.charge_tracked(needed - self.charged)?;
             self.charged = needed;
         }
-        self.document = AcVec::with_capacity_in(size, self.allocator.clone())?;
+        self.document = document;
         Ok(())
     }
 }
@@ -677,5 +678,57 @@ mod for_stub {
         pub fn tag(&self) -> u8 {
             self.ty as u8
         }
+    }
+
+    #[test]
+    fn grow_does_not_leak_charge_on_oom() {
+        use crate::allocator::TestAllocatorState;
+
+        unsafe extern "C" fn create(_: Unread, _: Unread) -> *mut RawParser {
+            null_mut()
+        }
+        unsafe extern "C" fn destroy(_: Unread, _: Unread, _: *mut RawParser) {}
+        #[allow(clippy::too_many_arguments)]
+        unsafe extern "C" fn extract_array(
+            _: Unread,
+            _: Unread,
+            _: *mut RawParser,
+            _: *const u8,
+            _: usize,
+            _: usize,
+            _: u8,
+            _: *mut Outcome,
+            _: *mut Field,
+            _: *mut Cell,
+            _: i64,
+            _: i64,
+            _: *mut ByteSink,
+            _: *mut i64,
+        ) -> i32 {
+            0
+        }
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let api = JsonApi::with_arrays(create, destroy, extract_array);
+        let mut reader = Reader::new(api, &alloc);
+
+        // Allow allocating the document buffer (LEAST_ROOM) only, or fail on it; in either case
+        // `self.charged` and `tracker_used` must remain consistent on OOM.
+        tas.set_tracker_limit(LEAST_ROOM / 2);
+        let err = reader.grow(LEAST_ROOM).unwrap_err();
+        assert!(err.is_out_of_memory());
+        assert_eq!(reader.charged, 0);
+        assert_eq!(tas.tracker_used(), 0);
+
+        // Allow document allocation (`LEAST_ROOM`) but fail `charge_tracked` (`5 * LEAST_ROOM`).
+        tas.set_tracker_limit(LEAST_ROOM * 2);
+        let err = reader.grow(LEAST_ROOM).unwrap_err();
+        assert!(err.is_out_of_memory());
+        assert_eq!(reader.charged, 0);
+        assert_eq!(tas.tracker_used(), 0);
+
+        drop((reader, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

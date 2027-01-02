@@ -692,6 +692,7 @@ impl Values {
             if total_rows == 1 && kept_rows == 0 {
                 output.rows = 0;
                 output.data_size = 0;
+                buffer.is_lasting = false;
                 self.desc.written = self.desc.written.saturating_sub(elem_width as u64);
             }
             return true;
@@ -1855,7 +1856,7 @@ mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::kernel::expr::state::Options;
-    use crate::kernel::expr::tests::{state_on, tiers, Writer};
+    use crate::kernel::expr::tests::{fixed, state_on, tiers, Writer};
     use crate::kernel::expr::types::SqlType;
 
     #[test]
@@ -1982,6 +1983,27 @@ mod tests {
             assert!(values.compact_fixed_in_place(0, 8, &words, 129, 65, tier));
             assert_eq!(values.outputs()[0].rows, 1);
             assert_eq!(values.desc().written, written_before);
+
+            // 1-row batch compacted to 0 rows clears `buffer.is_lasting`.
+            let mut w1 = Writer::default();
+            let c0 = w1.column(0, SqlType::LONG);
+            let one = w1.long(1);
+            let add = w1.call("ADD_LONG", SqlType::LONG, &[c0, one]);
+            w1.root(add);
+            let mut st1 = state_on(&w1, tier, &tas);
+            st1.open().unwrap();
+            let mut values1 = Values::new(&allocator);
+            let col_data = [42i64];
+            // SAFETY: `col_data` outlives `evaluate_into`.
+            let done1 = unsafe {
+                st1.evaluate_into(&mut values1, &[fixed(SqlType::LONG, &col_data)], 1, opts)
+            }
+            .unwrap();
+            assert_eq!(done1, 1);
+            values1.buffers[0].is_lasting = true;
+            assert!(values1.compact_fixed_in_place(0, 8, &[0u64], 1, 0, tier));
+            assert_eq!(values1.outputs()[0].rows, 0);
+            assert!(!values1.buffers[0].is_lasting);
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

@@ -45,7 +45,7 @@ use crate::kernel::expr::ops::blocks::{self, Cell, Words};
 use crate::kernel::expr::ops::conditional::chosen_mode;
 use crate::kernel::expr::ops::decimal::operand::{Cells, Class, Stored};
 use crate::kernel::expr::ops::decimal::wide::I256;
-use crate::kernel::expr::ops::kernels::{map1, V};
+use crate::kernel::expr::ops::kernels::{map1, splat, V};
 use crate::kernel::expr::ops::membership::{filled, words, Word};
 use crate::kernel::expr::ops::sets::{DoubleMap, TextMap, WideMap, WordMap, MAX_LISTED};
 use crate::kernel::expr::ops::text::{kernels as text, text_arg};
@@ -58,6 +58,8 @@ use crate::kernel::expr::registry::{Args, Conversion, Cx, Mode, Op, Scope};
 use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::expr::vector::{Value, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+use std::simd::cmp::SimdPartialEq;
+use std::simd::Select;
 
 pub(super) const FAMILY: Family = Family::new(resolve);
 
@@ -104,7 +106,7 @@ fn switch_key(
     }
     let mut ty = cx.arg_type(raw, 0)?;
     let prepare: PrepareFn = match ty.tag() {
-        tag::BOOLEAN => prepare_words::<u8>,
+        tag::BOOLEAN => prepare_booleans,
         tag::BYTE | tag::GEOBYTE => prepare_words::<i8>,
         tag::SHORT | tag::GEOSHORT => prepare_words::<i16>,
         tag::CHAR => prepare_words::<u16>,
@@ -145,6 +147,51 @@ fn switch_key(
         prepare,
         SetupArgs::from(1),
     ))))
+}
+
+/// The key of a BOOLEAN, where `== 1` is true and every other byte is false.
+struct BooleanSwitch {
+    on_false: i32,
+    on_true: i32,
+}
+
+fn prepare_booleans(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
+    let whens = whens::<u8>(cx, args)?;
+    let on_false = whens
+        .iter()
+        .position(|&v| v != 1)
+        .map_or(-1, |at| at as i32);
+    let on_true = whens
+        .iter()
+        .position(|&v| v == 1)
+        .map_or(-1, |at| at as i32);
+    Ok(Prepared::new(
+        BooleanSwitch { on_false, on_true },
+        cx.allocator,
+    )?)
+}
+
+impl PreparedKernel for BooleanSwitch {
+    type Scratch = ();
+
+    fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<()> {
+        Ok(())
+    }
+
+    fn run(&self, cx: &mut Cx, args: &Args, _: &mut (), out: &mut Vector) -> KernelResult<()> {
+        let (on_false, on_true) = (self.on_false, self.on_true);
+        map1(
+            cx,
+            args.get(0)?,
+            out,
+            #[inline(always)]
+            move |keys: V<u8>| {
+                keys.simd_eq(splat(1))
+                    .cast::<i32>()
+                    .select(splat(on_true), splat(on_false))
+            },
+        )
+    }
 }
 
 /// The key of an integer type.
@@ -342,5 +389,34 @@ impl<E: Encoding> PreparedKernel for TextSwitch<E> {
             // encoding the program converted the key to.
             |views| unsafe { arms.get(views) },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::{fixed, state_on, values, Writer};
+    use crate::kernel::simd::Tier;
+
+    #[test]
+    fn boolean_switch_treats_only_one_as_true() {
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let col = w.column(0, SqlType::BOOLEAN);
+        let when_true = w.constant(SqlType::BOOLEAN, &[1u8]);
+        let when_false = w.constant(SqlType::BOOLEAN, &[0u8]);
+        let key = w.call("SWITCH_KEY", SqlType::INT, &[col, when_true, when_false]);
+        w.root(key);
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        s.open().unwrap();
+        // Non-canonical bytes `2` and `255` must be treated as false (arm 1), only `1` as true (arm 0).
+        let input = [0u8, 1, 2, 255];
+        // SAFETY: `input` outlives `evaluate`.
+        unsafe { s.evaluate(&[fixed(SqlType::BOOLEAN, &input)], input.len()) }.unwrap();
+        assert_eq!(
+            values::<i32>(&s.outputs()[0], input.len()),
+            vec![1, 0, 1, 1]
+        );
     }
 }

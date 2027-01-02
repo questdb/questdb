@@ -1418,6 +1418,17 @@ impl Evaluator {
         };
         if stage == 0 {
             let mark = self.selections.depth();
+            if self.sel(frame.sel, rows)?.is_empty() {
+                self.merge(
+                    frame,
+                    (None, frame.sel),
+                    std::iter::empty(),
+                    ty,
+                    rows,
+                    memory,
+                )?;
+                return Ok(true);
+            }
             self.stack.push(Frame { stage: 1, mark, ..frame })?;
             if arms == 0 {
                 return Ok(false);
@@ -1436,33 +1447,46 @@ impl Evaluator {
                 self.selections
                     .split(self.tier, remaining(k), rows, memory.vector(condition)?)?;
             self.then(frame, (2 * k + 2) as u16)?;
-            self.operand(arg_at(args, 2 * k + 1)?, SelId::Pool(hit))?;
+            if !self.sel(SelId::Pool(hit), rows)?.is_empty() {
+                self.operand(arg_at(args, 2 * k + 1)?, SelId::Pool(hit))?;
+            }
             return Ok(false);
         }
         if stage.is_multiple_of(2) && k < arms {
             // value k evaluated
             let next = k + 1;
-            if next < arms {
-                self.then(frame, (2 * next + 1) as u16)?;
-                self.operand(arg_at(args, 2 * next)?, remaining(next))?;
-                return Ok(false);
-            }
-            if has_else {
-                self.then(frame, (2 * arms + 1) as u16)?;
-                self.operand(arg_at(args, 2 * arms)?, remaining(arms))?;
-                return Ok(false);
+            let rem = remaining(next);
+            if !self.sel(rem, rows)?.is_empty() {
+                if next < arms {
+                    self.then(frame, (2 * next + 1) as u16)?;
+                    self.operand(arg_at(args, 2 * next)?, rem)?;
+                    return Ok(false);
+                }
+                if has_else {
+                    self.then(frame, (2 * arms + 1) as u16)?;
+                    self.operand(arg_at(args, 2 * arms)?, rem)?;
+                    return Ok(false);
+                }
             }
         }
-        let rest = if has_else {
+        let evaluated_arms = ((self.selections.depth() - frame.mark) / 2) as usize;
+        let rest = if has_else && evaluated_arms == arms {
             Some(arg_at(args, 2 * arms)?)
         } else {
             None
         };
-        let hits = (0..arms).map(|k| {
+        let hits = (0..evaluated_arms).map(|k| {
             let hit = SelId::Pool(frame.mark + 2 * k as u32);
             (arg_at(args, 2 * k + 1), hit)
         });
-        self.merge(frame, (rest, remaining(arms)), hits, ty, rows, memory)?;
+        self.merge(
+            frame,
+            (rest, remaining(evaluated_arms)),
+            hits,
+            ty,
+            rows,
+            memory,
+        )?;
         self.selections.truncate(frame.mark);
         Ok(true)
     }
@@ -1632,9 +1656,20 @@ impl Evaluator {
         }
         if stage == 0 {
             let mark = self.selections.depth();
-            self.stack.push(Frame { stage: 1, mark, ..frame })?;
-            self.operand(arg_at(args, 0)?, frame.sel)?;
-            return Ok(false);
+            if !self.sel(frame.sel, rows)?.is_empty() {
+                self.stack.push(Frame { stage: 1, mark, ..frame })?;
+                self.operand(arg_at(args, 0)?, frame.sel)?;
+                return Ok(false);
+            }
+            let (_, out) = split_at(&mut memory.registers.vectors, frame.instr)?;
+            if matches!(ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
+                out.clear_compact();
+                if out.is_compactable() {
+                    out.force_compact();
+                }
+            }
+            out.dense_bytes(rows)?;
+            return Ok(true);
         }
         let k = stage - 1;
         if k + 1 < n {
@@ -1646,22 +1681,25 @@ impl Evaluator {
             let (_, absent) =
                 self.selections
                     .split_present(self.tier, remaining(k), rows, value, ty)?;
-            self.then(frame, (stage + 1) as u16)?;
-            self.operand(arg_at(args, k + 1)?, SelId::Pool(absent))?;
-            return Ok(false);
+            if !self.sel(SelId::Pool(absent), rows)?.is_empty() {
+                self.then(frame, (stage + 1) as u16)?;
+                self.operand(arg_at(args, k + 1)?, SelId::Pool(absent))?;
+                return Ok(false);
+            }
         }
         // merge: the last value where no other is present, then each other
+        let splits = ((self.selections.depth() - frame.mark) / 2) as usize;
         let (before, out) = split_at(&mut memory.registers.vectors, frame.instr)?;
-        let last = vector(before, arg_at(args, n - 1)?)?;
-        let rest = self.sel(remaining(n - 1), rows)?;
+        let rest = self.sel(remaining(splits), rows)?;
         if matches!(ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
             out.clear_compact();
             let mut is_all_compact = out.is_compactable();
             if is_all_compact && !rest.is_empty() {
+                let last = vector(before, arg_at(args, n - 1)?)?;
                 is_all_compact &= rows::is_compact_decimal_source(last, ty)?;
             }
             if is_all_compact {
-                for k in 0..n - 1 {
+                for k in 0..splits {
                     let present = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
                     if !present.is_empty() {
                         let v = vector(before, arg_at(args, k)?)?;
@@ -1677,9 +1715,10 @@ impl Evaluator {
             }
             out.dense_bytes(rows)?;
             if !rest.is_empty() {
+                let last = vector(before, arg_at(args, n - 1)?)?;
                 rows::scatter_decimal(self.tier, out, ty, last, rest)?;
             }
-            for k in 0..n - 1 {
+            for k in 0..splits {
                 let present = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
                 if !present.is_empty() {
                     let value = vector(before, arg_at(args, k)?)?;
@@ -1691,18 +1730,23 @@ impl Evaluator {
         }
         let width = out.width();
         out.dense_bytes(rows)?;
-        rows::scatter(self.tier, out, width, last, rest)?;
-        if n > 2 {
-            match ty.tag() {
-                tag::FLOAT => rows::nullify_infinite::<f32>(self.tier, out, rest, f32::NAN)?,
-                tag::DOUBLE => rows::nullify_infinite::<f64>(self.tier, out, rest, f64::NAN)?,
-                _ => {}
+        if !rest.is_empty() {
+            let last = vector(before, arg_at(args, n - 1)?)?;
+            rows::scatter(self.tier, out, width, last, rest)?;
+            if n > 2 {
+                match ty.tag() {
+                    tag::FLOAT => rows::nullify_infinite::<f32>(self.tier, out, rest, f32::NAN)?,
+                    tag::DOUBLE => rows::nullify_infinite::<f64>(self.tier, out, rest, f64::NAN)?,
+                    _ => {}
+                }
             }
         }
-        for k in 0..n - 1 {
+        for k in 0..splits {
             let present = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
-            let value = vector(before, arg_at(args, k)?)?;
-            rows::scatter(self.tier, out, width, value, present)?;
+            if !present.is_empty() {
+                let value = vector(before, arg_at(args, k)?)?;
+                rows::scatter(self.tier, out, width, value, present)?;
+            }
         }
         self.selections.truncate(frame.mark);
         Ok(true)
@@ -2272,4 +2316,124 @@ pub(super) fn arg_at(args: &[u16], index: usize) -> KernelResult<u16> {
     args.get(index)
         .copied()
         .ok_or_else(|| KernelError::invalid(format!("no argument {index}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::{fixed, state_on, values, Writer};
+
+    #[test]
+    fn coalesce_skips_empty_scalar_intern_arm_without_crashing() {
+        use crate::kernel::expr::tests::layouts::{utf16, Column};
+
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let a = w.column(0, SqlType::STRING);
+        let a_sym = w.call("CAST", SqlType::SYMBOL, &[a]);
+        let fallback_str = w.constant(SqlType::STRING, &utf16("z"));
+        let fallback_sym = w.call("CAST", SqlType::SYMBOL, &[fallback_str]);
+        let coal = w.call("COALESCE", SqlType::SYMBOL, &[a_sym, fallback_sym]);
+        w.root(coal);
+
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        s.open().unwrap();
+        // All rows present in `a` -> fallback scalar INTERN arm receives 0 rows.
+        let col = Column::strings(&[
+            Some(utf16("alpha")),
+            Some(utf16("beta")),
+            Some(utf16("alpha")),
+        ]);
+        // SAFETY: `col` outlives `evaluate`.
+        unsafe { s.evaluate(&[col.desc()], 3) }.unwrap();
+        assert!(s.errors().is_empty());
+        let keys = values::<i32>(&s.outputs()[0], 3);
+        assert_eq!(keys[0], keys[2]);
+        assert_ne!(keys[0], keys[1]);
+        assert!(keys[0] >= 0 && keys[1] >= 0);
+    }
+
+    #[test]
+    fn case_and_coalesce_skip_empty_branch_evaluation() {
+        let tas = TestAllocatorState::new();
+        // CASE WHEN cond THEN x ELSE CAST(bad_char AS LONG) END, where cond is all true.
+        let mut w = Writer::default();
+        let cond = w.column(0, SqlType::BOOLEAN);
+        let x = w.column(1, SqlType::LONG);
+        let bad = w.column(2, SqlType::CHAR);
+        let bad_long = w.call("CAST", SqlType::LONG, &[bad]);
+        let case = w.call("CASE", SqlType::LONG, &[cond, x, bad_long]);
+        w.root(case);
+
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        s.open().unwrap();
+        let conds = [1u8, 1, 1, 1];
+        let xs = [10i64, 20, 30, 40];
+        let bad_chars = [b'!' as u16; 4];
+        // SAFETY: column arrays outlive `evaluate`.
+        unsafe {
+            s.evaluate(
+                &[
+                    fixed(SqlType::BOOLEAN, &conds),
+                    fixed(SqlType::LONG, &xs),
+                    fixed(SqlType::CHAR, &bad_chars),
+                ],
+                4,
+            )
+        }
+        .unwrap();
+        assert!(s.errors().is_empty());
+        assert_eq!(values::<i64>(&s.outputs()[0], 4), vec![10, 20, 30, 40]);
+
+        // Also test CASE when arm 0 has 0 hits and arm 1 catches all rows -> ELSE skipped.
+        let mut w2 = Writer::default();
+        let c0 = w2.column(0, SqlType::BOOLEAN);
+        let c1 = w2.column(1, SqlType::BOOLEAN);
+        let bad_a = w2.column(2, SqlType::CHAR);
+        let bad_long_a = w2.call("CAST", SqlType::LONG, &[bad_a]);
+        let bad_b = w2.column(2, SqlType::CHAR);
+        let bad_long_b = w2.call("CAST", SqlType::LONG, &[bad_b]);
+        let v1 = w2.long(99);
+        let case2 = w2.call("CASE", SqlType::LONG, &[c0, bad_long_a, c1, v1, bad_long_b]);
+        w2.root(case2);
+        let mut s2 = state_on(&w2, Tier::detect(), &tas);
+        s2.open().unwrap();
+        let falses = [0u8; 4];
+        let trues = [1u8; 4];
+        // SAFETY: column arrays outlive `evaluate`.
+        unsafe {
+            s2.evaluate(
+                &[
+                    fixed(SqlType::BOOLEAN, &falses),
+                    fixed(SqlType::BOOLEAN, &trues),
+                    fixed(SqlType::CHAR, &bad_chars),
+                ],
+                4,
+            )
+        }
+        .unwrap();
+        assert!(s2.errors().is_empty());
+        assert_eq!(values::<i64>(&s2.outputs()[0], 4), vec![99, 99, 99, 99]);
+
+        // Also test COALESCE when arm 0 has no NULLs -> arm 1 skipped.
+        let mut w3 = Writer::default();
+        let x3 = w3.column(0, SqlType::LONG);
+        let bad3 = w3.column(1, SqlType::CHAR);
+        let bad_long3 = w3.call("CAST", SqlType::LONG, &[bad3]);
+        let coal = w3.call("COALESCE", SqlType::LONG, &[x3, bad_long3]);
+        w3.root(coal);
+        let mut s3 = state_on(&w3, Tier::detect(), &tas);
+        s3.open().unwrap();
+        // SAFETY: column arrays outlive `evaluate`.
+        unsafe {
+            s3.evaluate(
+                &[fixed(SqlType::LONG, &xs), fixed(SqlType::CHAR, &bad_chars)],
+                4,
+            )
+        }
+        .unwrap();
+        assert!(s3.errors().is_empty());
+        assert_eq!(values::<i64>(&s3.outputs()[0], 4), vec![10, 20, 30, 40]);
+    }
 }

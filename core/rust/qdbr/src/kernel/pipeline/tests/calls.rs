@@ -112,7 +112,7 @@ fn a_filter_and_a_join_run_through_the_entry_points() {
         key: 0,
         less: Some(1),
         build: 0,
-        columns: vec![0, 7, 10, -1],
+        columns: vec![0, 7, 8, -1],
     };
     let mut expected = vec![];
     let plan = [Plan::Filter(0, 1), Plan::Probe(join.clone())];

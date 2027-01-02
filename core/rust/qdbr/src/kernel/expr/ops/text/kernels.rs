@@ -247,6 +247,85 @@ pub fn map1<R: Lane, F: Fn(&Views) -> V<R> + Copy>(
     )
 }
 
+/// Maps [`LANES`] pairs of operands to a vector of results while inspecting the active SIMD tier.
+pub trait ViewMap2<A: Value, B: Value, R: Lane>: Copy {
+    fn apply<S: Isa>(self, simd: S, a: &[A; LANES], b: &[B; LANES]) -> V<R>;
+}
+
+/// Applies `f`, which cannot fail, to two operands of the selected rows with access to the active
+/// SIMD tier.
+pub fn map2_simd<A, B, R, F>(
+    cx: &Cx,
+    a: &Vector,
+    b: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()>
+where
+    A: Value,
+    B: Value,
+    R: Lane,
+    F: ViewMap2<A, B, R>,
+{
+    let (a, b) = (Operand::of(cx, a)?, Operand::of(cx, b)?);
+    dispatch(
+        cx.tier,
+        Map2Simd { cx, out, a: &a, b: &b, f, result: PhantomData },
+    )
+}
+
+struct Map2Simd<'a, 'c, A, B, R, F> {
+    cx: &'a Cx<'c>,
+    out: &'a mut Vector,
+    a: &'a Operand<'a, A>,
+    b: &'a Operand<'a, B>,
+    f: F,
+    result: PhantomData<R>,
+}
+
+impl<A, B, R, F> SimdTask for Map2Simd<'_, '_, A, B, R, F>
+where
+    A: Value,
+    B: Value,
+    R: Lane,
+    F: ViewMap2<A, B, R>,
+{
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+        let Self { cx, out, a, b, f, .. } = self;
+        if let (Operand::Shared(a), Operand::Shared(b)) = (a, b) {
+            return out.set_scalar(f.apply(simd, a, b).as_array()[0]);
+        }
+        let ys = out.dense::<R>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                let (chunks, tail) = ys.as_chunks_mut::<LANES>();
+                for (chunk, y) in chunks.iter_mut().enumerate() {
+                    if let (Some(a), Some(b)) = (a.chunk(chunk), b.chunk(chunk)) {
+                        *y = f.apply(simd, a, b).to_array();
+                    }
+                }
+                if !tail.is_empty() {
+                    let from = rows - tail.len();
+                    let y = f.apply(simd, &a.pick(from..rows), &b.pick(from..rows));
+                    y.store_select(tail, Mask::splat(true));
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(LANES) {
+                    let rows = chunk.iter().map(|&row| row as usize);
+                    let y = f.apply(simd, &a.pick(rows.clone()), &b.pick(rows));
+                    let (rows, enable) = lanes(chunk);
+                    scatter(y, ys, rows, enable);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Applies `f`, which cannot fail, to the views, or other values, of the
 /// selected rows.
 pub fn map2<A, B, R, F>(cx: &Cx, a: &Vector, b: &Vector, out: &mut Vector, f: F) -> KernelResult<()>
@@ -308,6 +387,72 @@ where
                     let y = f(&a.pick(rows.clone()), &b.pick(rows));
                     let (rows, enable) = lanes(chunk);
                     scatter(y, ys, rows, enable);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Maps [`LANES`] views to [`LANES`] output views while inspecting the active SIMD tier.
+pub trait ViewsMap1: Copy {
+    fn apply<S: Isa>(self, simd: S, views: &Views) -> Views;
+}
+
+/// Applies `f`, which cannot fail, to [`LANES`] views at a time with access to the active SIMD
+/// tier, producing [`LANES`] output views directly without arena overhead.
+pub fn map_views1_simd<F: ViewsMap1>(
+    cx: &Cx,
+    a: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    let a = Operand::<View>::of(cx, a)?;
+    dispatch(cx.tier, MapViews1Simd { cx, out, a: &a, f })
+}
+
+struct MapViews1Simd<'a, 'c, F> {
+    cx: &'a Cx<'c>,
+    out: &'a mut Vector,
+    a: &'a Operand<'a, View>,
+    f: F,
+}
+
+impl<F: ViewsMap1> SimdTask for MapViews1Simd<'_, '_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+        let Self { cx, out, a, f } = self;
+        if let Operand::Shared(a) = a {
+            let mut sa = [View::NULL; LANES];
+            sa[0] = a[0];
+            return out.set_scalar(f.apply(simd, &sa)[0]);
+        }
+        let ys = out.dense::<View>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                let (chunks, tail) = ys.as_chunks_mut::<LANES>();
+                for (chunk, y) in chunks.iter_mut().enumerate() {
+                    if let Some(a) = a.chunk(chunk) {
+                        *y = f.apply(simd, a);
+                    }
+                }
+                if !tail.is_empty() {
+                    let from = rows - tail.len();
+                    let y = f.apply(simd, &a.pick_or(from..rows, View::NULL));
+                    tail.copy_from_slice(&y[..tail.len()]);
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(LANES) {
+                    let rows = chunk.iter().map(|&row| row as usize);
+                    let y = f.apply(simd, &a.pick_or(rows, View::NULL));
+                    for (slot, &row) in y.iter().zip(chunk) {
+                        if let Some(dst) = ys.get_mut(row as usize) {
+                            *dst = *slot;
+                        }
+                    }
                 }
             }
         }

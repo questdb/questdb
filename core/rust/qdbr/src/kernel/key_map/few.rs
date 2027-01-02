@@ -116,6 +116,9 @@ impl FewKeys {
     /// Writes the number of the key of each row to `numbers`. Returns false when some row has
     /// another code than those known: the numbers are of no use then.
     pub fn find(&mut self, codes: &KeyCodes, numbers: &mut [u32]) -> bool {
+        if self.is_off {
+            return false;
+        }
         let is_known = !self.known.is_empty()
             && self.format == *codes.format()
             && match self.format.words() {
@@ -267,4 +270,54 @@ fn factors(seed: usize) -> Factors {
     let first = mix((2 * seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let second = mix((2 * seed as u64 + 2).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     [first | 1 << 63 | 1, second | 1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::key_columns::{KeyPart, KeyShape};
+
+    #[test]
+    fn find_returns_false_after_turning_off() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let shape = KeyShape::new(
+            &[KeyPart { ty: SqlType::LONG, is_null_equal: true }],
+            &alloc,
+        )
+        .unwrap();
+        let mut codes = KeyCodes::new(&alloc);
+        let mut few = FewKeys::new(&alloc);
+
+        // Learn enough distinct keys to exceed `MAX_CODES` and set `is_off = true`.
+        let keys: Vec<i64> = (0..(MAX_CODES + 4) as i64).collect();
+        let nums: Vec<u32> = (0..keys.len() as u32).collect();
+        let desc = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: keys.as_ptr() as u64,
+            data_size: (keys.len() * size_of::<i64>()) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        // SAFETY: `keys` outlives `codes.read`.
+        assert!(unsafe { codes.read(&shape, &[desc], &[0], keys.len()) }.unwrap());
+        few.learn(&codes, &nums).unwrap();
+        assert!(!few.takes_codes());
+
+        // Probing even previously learned keys must return `false` once `is_off` is set.
+        let known_only = [0i64, 1, 2];
+        let desc2 = ColumnDesc {
+            data: known_only.as_ptr() as u64,
+            data_size: std::mem::size_of_val(&known_only) as u64,
+            ..desc
+        };
+        // SAFETY: `known_only` outlives `codes.read`.
+        assert!(unsafe { codes.read(&shape, &[desc2], &[0], known_only.len()) }.unwrap());
+        let mut out = [0u32; 3];
+        assert!(!few.find(&codes, &mut out));
+    }
 }

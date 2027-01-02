@@ -249,8 +249,14 @@ impl SharedTexts {
         left: &mut LeftTexts,
         copy: impl FnOnce(&Arena, &mut Arena) -> KernelResult<()>,
     ) -> KernelResult<()> {
+        left.texts.reserve(1)?;
         let old = mem::replace(self, Self::of(left.next()?));
-        copy(old.arena(), self.arena_mut())?;
+        if let Err(err) = copy(old.arena(), self.arena_mut()) {
+            // Retain `old` unconditionally so any rows not yet rewritten into `self` cannot UAF.
+            // `reserve(1)` above guarantees room without allocating.
+            let _ = left.texts.push(old.texts);
+            return Err(err);
+        }
         left.keep(old)
     }
 
@@ -521,5 +527,28 @@ mod tests {
             drop(holder);
             assert_eq!(tas.rss_mem_used() > 20_000, is_kept, "a limit of {limit:?}");
         }
+    }
+
+    #[test]
+    fn move_on_retains_old_arena_on_copy_error_without_uaf() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut texts = SharedTexts::new(&tas.allocator()).unwrap();
+        let mut left = LeftTexts::new(&tas.allocator());
+        let p0 = add(&mut texts, b"first-row-still-in-old-arena");
+        let p1 = add(&mut texts, b"second-row-still-in-old-arena");
+
+        // Fail inside `copy` after copying the first row; `old` must stay alive in `left`.
+        let err = texts
+            .move_on(&mut left, |_, to| {
+                // SAFETY: `p0` lives in `old`.
+                let _ = to.store(unsafe { &*p0 }, 1)?;
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        // SAFETY: `old` is retained in `left`, so `p1` must still be readable without UAF.
+        assert_eq!(unsafe { &*p1 }, b"second-row-still-in-old-arena");
+        drop((texts, left));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

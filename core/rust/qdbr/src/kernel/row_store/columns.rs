@@ -561,14 +561,23 @@ fn find_4x8_groups(
 pub(crate) unsafe fn scatter(vector: &Vector, field: &Field, rows: &[u64]) -> KernelResult<()> {
     /// # Safety
     /// As for [`scatter`].
-    unsafe fn each<T: Value>(values: &[T], offset: usize, rows: &[u64]) {
+    unsafe fn each<T: Value>(values: &[T], offset: usize, rows: &[u64], is_scalar: bool) {
+        if is_scalar {
+            if let Some(&value) = values.first() {
+                for &row in rows {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { ((row as usize + offset) as *mut T).write_unaligned(value) };
+                }
+            }
+            return;
+        }
         let n = values.len().min(rows.len());
         // SAFETY: forwarded to the caller.
         unsafe { scatter_scattered_slice(&values[..n], offset, &rows[..n]) };
     }
     with_value!(field.width, T => {
         // SAFETY: forwarded to the caller.
-        unsafe { each::<T>(vector.values()?, field.offset, rows) };
+        unsafe { each::<T>(vector.values()?, field.offset, rows, vector.is_scalar()) };
         Ok(())
     })
 }
@@ -2197,38 +2206,75 @@ pub(crate) unsafe fn scatter_compact_pair_16(
                         }
                     }
                     [a0] => {
-                        let (p0, s0, w0) = (a0.ptr, a0.shift, a0.width);
-                        for i in 0..n {
-                            let mut k = *pairs.get_unchecked(i);
-                            let v = match w0 {
-                                1 => load_packed_arg::<1>(p0, i) << s0,
-                                2 => load_packed_arg::<2>(p0, i) << s0,
-                                4 => load_packed_arg::<4>(p0, i) << s0,
-                                _ => load_packed_arg::<8>(p0, i) << s0,
-                            };
-                            k[1] |= v;
-                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        #[inline(always)]
+                        unsafe fn run_one<const W0: usize>(
+                            pairs: &[[u64; 2]],
+                            a0: PackedArg,
+                            rows: &[u64],
+                            n: usize,
+                        ) {
+                            let (p0, s0) = (a0.ptr, a0.shift);
+                            for i in 0..n {
+                                // SAFETY: forwarded from caller.
+                                unsafe {
+                                    let mut k = *pairs.get_unchecked(i);
+                                    k[1] |= load_packed_arg::<W0>(p0, i) << s0;
+                                    (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                                }
+                            }
+                        }
+                        match a0.width {
+                            1 => run_one::<1>(pairs, *a0, rows, n),
+                            2 => run_one::<2>(pairs, *a0, rows, n),
+                            4 => run_one::<4>(pairs, *a0, rows, n),
+                            _ => run_one::<8>(pairs, *a0, rows, n),
                         }
                     }
                     [a0, a1] => {
-                        let (p0, s0, w0) = (a0.ptr, a0.shift, a0.width);
-                        let (p1, s1, w1) = (a1.ptr, a1.shift, a1.width);
-                        for i in 0..n {
-                            let mut k = *pairs.get_unchecked(i);
-                            let v0 = match w0 {
-                                1 => load_packed_arg::<1>(p0, i) << s0,
-                                2 => load_packed_arg::<2>(p0, i) << s0,
-                                4 => load_packed_arg::<4>(p0, i) << s0,
-                                _ => load_packed_arg::<8>(p0, i) << s0,
-                            };
-                            let v1 = match w1 {
-                                1 => load_packed_arg::<1>(p1, i) << s1,
-                                2 => load_packed_arg::<2>(p1, i) << s1,
-                                4 => load_packed_arg::<4>(p1, i) << s1,
-                                _ => load_packed_arg::<8>(p1, i) << s1,
-                            };
-                            k[1] |= v0 | v1;
-                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        #[inline(always)]
+                        unsafe fn run_two<const W0: usize, const W1: usize>(
+                            pairs: &[[u64; 2]],
+                            a0: PackedArg,
+                            a1: PackedArg,
+                            rows: &[u64],
+                            n: usize,
+                        ) {
+                            let (p0, s0) = (a0.ptr, a0.shift);
+                            let (p1, s1) = (a1.ptr, a1.shift);
+                            for i in 0..n {
+                                // SAFETY: forwarded from caller.
+                                unsafe {
+                                    let mut k = *pairs.get_unchecked(i);
+                                    let v0 = load_packed_arg::<W0>(p0, i) << s0;
+                                    let v1 = load_packed_arg::<W1>(p1, i) << s1;
+                                    k[1] |= v0 | v1;
+                                    (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                                }
+                            }
+                        }
+                        #[inline(always)]
+                        unsafe fn dispatch_w1<const W0: usize>(
+                            pairs: &[[u64; 2]],
+                            a0: PackedArg,
+                            a1: PackedArg,
+                            rows: &[u64],
+                            n: usize,
+                        ) {
+                            // SAFETY: forwarded from caller.
+                            unsafe {
+                                match a1.width {
+                                    1 => run_two::<W0, 1>(pairs, a0, a1, rows, n),
+                                    2 => run_two::<W0, 2>(pairs, a0, a1, rows, n),
+                                    4 => run_two::<W0, 4>(pairs, a0, a1, rows, n),
+                                    _ => run_two::<W0, 8>(pairs, a0, a1, rows, n),
+                                }
+                            }
+                        }
+                        match a0.width {
+                            1 => dispatch_w1::<1>(pairs, *a0, *a1, rows, n),
+                            2 => dispatch_w1::<2>(pairs, *a0, *a1, rows, n),
+                            4 => dispatch_w1::<4>(pairs, *a0, *a1, rows, n),
+                            _ => dispatch_w1::<8>(pairs, *a0, *a1, rows, n),
                         }
                     }
                     _ => {
@@ -2615,9 +2661,17 @@ impl ColumnReader {
         let mut garbage = 0;
         for (row, view) in views.iter_mut().enumerate() {
             let old = old(row);
-            // SAFETY: forwarded to the caller.
-            *view = unsafe { view.copy_over(self.ty, old, arena) }?;
-            garbage += view.garbage_over(self.ty, old);
+            let old_size = old.size(self.ty);
+            // Only overwrite `old` in place when it is proven to lie inside `arena`, so
+            // immutable lasting pages are never mutated.
+            let safe_old = if old_size > 0 && arena.owns(old.address(), old_size) {
+                old
+            } else {
+                View::NULL
+            };
+            // SAFETY: `safe_old` is either `View::NULL` or a mutable slice owned by `arena`.
+            *view = unsafe { view.copy_over(self.ty, safe_old, arena) }?;
+            garbage += view.garbage_over(self.ty, safe_old);
         }
         Ok(garbage)
     }
@@ -3211,6 +3265,29 @@ mod tests {
             );
         }
         drop((src_vecs, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn scatter_broadcasts_scalar_vector_to_all_rows() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut scalar = OwnedVector::new(size_of::<i64>(), alloc.clone());
+        scalar.with_room(1).unwrap().set_scalar(42i64).unwrap();
+        let field = Field {
+            ty: SqlType::LONG,
+            width: size_of::<i64>(),
+            offset: 0,
+        };
+        let mut storage = [0i64; 5];
+        let rows: Vec<u64> = storage
+            .iter_mut()
+            .map(|slot| std::ptr::from_mut(slot) as u64)
+            .collect();
+        // SAFETY: `rows` point to disjoint `i64` slots in `storage`.
+        unsafe { scatter(scalar.vector_mut(), &field, &rows) }.unwrap();
+        assert_eq!(storage, [42; 5]);
+        drop((scalar, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

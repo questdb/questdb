@@ -341,7 +341,7 @@ fn byte<E: Units>(text: &[E::Unit]) -> Option<i8> {
 fn number_to_text<E: Units>(source: SqlType) -> Option<KernelFn> {
     Some(match source.tag() {
         tag::BOOLEAN => {
-            |cx, args, out| print::<E, u8, 8>(cx, args, out, |value| Some(boolean_text(value != 0)))
+            |cx, args, out| print::<E, u8, 8>(cx, args, out, |value| Some(boolean_text(value == 1)))
         }
         tag::BYTE => {
             |cx, args, out| print::<E, i8, _>(cx, args, out, |value| Some(integer(value as i64)))

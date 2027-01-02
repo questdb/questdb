@@ -64,8 +64,6 @@ pub mod tag {
     pub const DECIMAL64: u8 = 31;
     pub const DECIMAL128: u8 = 32;
     pub const DECIMAL256: u8 = 33;
-    pub const REGCLASS: u8 = 35;
-    pub const REGPROCEDURE: u8 = 36;
     pub const ARRAY_STRING: u8 = 37;
     pub const INTERVAL: u8 = 39;
     pub const VARCHAR_SLICE: u8 = 40;

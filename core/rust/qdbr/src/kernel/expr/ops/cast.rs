@@ -450,7 +450,12 @@ pub(in crate::kernel) fn l2d(value: V<i64>) -> V<f64> {
 #[inline(always)]
 pub(in crate::kernel) fn d2l(value: V<f64>) -> V<i64> {
     if cfg!(target_arch = "aarch64") {
-        return value.cast();
+        let converted = value.cast::<i64>();
+        // On AArch64, `fcvtzs` saturates +2^63 to `i64::MAX`; wrap it to `i64::MIN`
+        // to match x86-64 and the documented contract.
+        return value
+            .simd_eq(splat(i64::MAX as f64))
+            .select(splat(i64::MIN), converted);
     }
     // The unit of a double of this magnitude is 2^32: the low bits of the sum
     // count the units nearest to the value, whose rest has at most 32 bits.
@@ -970,6 +975,9 @@ mod tests {
             for (lane, x) in x.into_iter().enumerate() {
                 if x.abs() < i64::MAX as f64 {
                     assert_eq!(longs[lane], x as i64, "{x}");
+                }
+                if x == i64::MAX as f64 {
+                    assert_eq!(longs[lane], i64::MIN, "{x}");
                 }
                 if x.abs() <= SMALL as f64 || x.is_nan() {
                     assert_eq!(small[lane], x as i64, "{x}");

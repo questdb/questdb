@@ -228,6 +228,12 @@ impl Simd for Avx512 {
     }
 
     #[inline(always)]
+    fn shuffle_256(self, tables: u8x32, indexes: u8x32) -> u8x32 {
+        // SAFETY: register-only AVX2/AVX-512 arithmetic (`vpshufb ymm`).
+        unsafe { _mm256_shuffle_epi8(tables.into(), indexes.into()) }.into()
+    }
+
+    #[inline(always)]
     fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
         // SAFETY: register-only arithmetic.
         unsafe { _mm512_shuffle_epi8(tables.into(), indexes.into()) }.into()
@@ -1221,59 +1227,56 @@ impl Simd for Avx512 {
         // SAFETY: `Avx512` proves AVX-512F; loads stay within `values`.
         unsafe {
             let sent_v = _mm512_set1_epi64(sentinel);
-            if *has_seen_sentinel {
-                let mut i = 0;
-                while i + 8 <= values.len() {
-                    let v = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
-                    if _mm512_cmpeq_epi64_mask(v, sent_v) != 0xFF {
-                        return false;
-                    }
-                    i += 8;
+            let mut i = 0usize;
+            if !*has_seen_sentinel {
+                if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                    return false;
                 }
-                return is_non_decreasing_i64_scalar(
-                    &values[i..],
-                    sentinel,
-                    prev,
-                    has_seen_sentinel,
-                );
-            }
-            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
-                return false;
-            }
-            if *has_seen_sentinel {
-                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
-            }
-            let mut i = 1usize;
-            while i + 8 <= values.len() {
-                let cur = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
-                if _mm512_cmpeq_epi64_mask(cur, sent_v) != 0 {
-                    *prev = Some(values[i - 1]);
-                    if !is_non_decreasing_i64_scalar(
-                        &values[i..i + 8],
-                        sentinel,
-                        prev,
-                        has_seen_sentinel,
-                    ) {
-                        return false;
+                i = 1;
+                if !*has_seen_sentinel {
+                    while i + 8 <= values.len() {
+                        let cur = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
+                        if _mm512_cmpeq_epi64_mask(cur, sent_v) != 0 {
+                            *prev = Some(values[i - 1]);
+                            if !is_non_decreasing_i64_scalar(
+                                &values[i..i + 8],
+                                sentinel,
+                                prev,
+                                has_seen_sentinel,
+                            ) {
+                                return false;
+                            }
+                            i += 8;
+                            if *has_seen_sentinel {
+                                break;
+                            }
+                            continue;
+                        }
+                        let prev_v =
+                            _mm512_loadu_si512(values.as_ptr().add(i - 1) as *const __m512i);
+                        if _mm512_cmplt_epi64_mask(cur, prev_v) != 0 {
+                            return false;
+                        }
+                        i += 8;
                     }
-                    i += 8;
-                    if *has_seen_sentinel {
-                        return self.is_non_decreasing_i64(
+                    if !*has_seen_sentinel {
+                        *prev = Some(values[i - 1]);
+                        return is_non_decreasing_i64_scalar(
                             &values[i..],
                             sentinel,
                             prev,
                             has_seen_sentinel,
                         );
                     }
-                    continue;
                 }
-                let prev_v = _mm512_loadu_si512(values.as_ptr().add(i - 1) as *const __m512i);
-                if _mm512_cmplt_epi64_mask(cur, prev_v) != 0 {
+            }
+            while i + 8 <= values.len() {
+                let v = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
+                if _mm512_cmpeq_epi64_mask(v, sent_v) != 0xFF {
                     return false;
                 }
                 i += 8;
             }
-            *prev = Some(values[i - 1]);
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }

@@ -592,3 +592,66 @@ fn framed_rejects_negative_lengths_below_minus_one() {
         );
     }
 }
+
+#[test]
+fn fast_paths_for_bits_0_8_16_32_64_match_exact_values_across_tiers() {
+    let isas: Vec<_> = Isa::ALL
+        .iter()
+        .copied()
+        .filter(|isa| isa.is_supported())
+        .collect();
+    for bits in [0u8, 8, 16, 32, 64] {
+        for count in [1usize, 7, 8, 9, 63, 64, 265] {
+            let base: u64 = 0x1000_0000_0000_0010;
+            let mask: u64 = if bits == 0 {
+                0
+            } else if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            let deltas: Vec<u64> = (0..count)
+                .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64)) & mask)
+                .collect();
+            let mut block = Vec::new();
+            block.extend_from_slice(&(count as u32).to_le_bytes());
+            block.push(bits);
+            block.extend_from_slice(&base.to_le_bytes());
+            let width_bytes = (bits as usize) / 8;
+            for &d in &deltas {
+                block.extend_from_slice(&d.to_le_bytes()[..width_bytes]);
+            }
+            let expected_all: Vec<u64> = deltas.iter().map(|&d| base.wrapping_add(d)).collect();
+            for &isa in &isas {
+                let tier = Tier::new(isa).unwrap();
+                for direction in DIRECTIONS {
+                    for range in [0..count, (count / 3)..count] {
+                        let mut out = vec![0u64; range.len()];
+                        // SAFETY: `out` has `range.len()` aligned `u64` slots.
+                        unsafe {
+                            read(
+                                tier,
+                                Kind::Packed(8),
+                                &block,
+                                range.clone(),
+                                direction,
+                                out.as_mut_ptr().cast(),
+                            )
+                        }
+                        .unwrap();
+                        let mut expected = expected_all[range.clone()].to_vec();
+                        if direction == Direction::NewestFirst {
+                            expected.reverse();
+                        }
+                        assert_eq!(
+                            out,
+                            expected,
+                            "bits={bits} count={count} range={range:?} dir={direction:?} isa={}",
+                            isa.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

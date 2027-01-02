@@ -238,6 +238,7 @@ impl State {
     }
 
     /// Continues the random sequence from `random`.
+    #[cfg(test)]
     pub fn set_random(&mut self, random: Rnd) {
         self.random.set(random);
     }

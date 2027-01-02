@@ -307,6 +307,9 @@ impl Room {
         chunks: &Chunks,
         allocator: &QdbAllocator,
     ) -> KernelResult<*const Entry> {
+        if !units.len().is_multiple_of(2) {
+            return Err(KernelError::invalid("odd-length UTF-16 symbol text"));
+        }
         let len =
             i32::try_from(units.len() / 2).map_err(|_| KernelError::query("a symbol too long"))?;
         let size = (size_of::<Entry>() + units.len()).next_multiple_of(align_of::<Entry>());
@@ -374,5 +377,23 @@ mod tests {
             first += len;
         }
         assert_eq!(first, (1 << 31) - 1_024);
+    }
+
+    #[test]
+    fn room_write_rejects_odd_length_utf16_bytes() {
+        use crate::allocator::TestAllocatorState;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut chunks = Chunks::new();
+        let mut room = Room::new();
+        let err = room
+            .write(0, 0, &[b'a', 0, b'b'], &chunks, &alloc)
+            .unwrap_err();
+        assert!(err.message().contains("odd-length"), "unexpected: {err}");
+        // Even-length UTF-16 still succeeds.
+        assert!(room.write(0, 0, &[b'a', 0], &chunks, &alloc).is_ok());
+        chunks.free(&alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

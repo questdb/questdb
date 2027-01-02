@@ -51,7 +51,7 @@ use crate::kernel::expr::registry::{
 };
 use crate::kernel::expr::rows::keep_present;
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::expr::view::{Utf16, Utf8, View};
 use alloc_checked::claim::Claim;
 use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
@@ -1166,7 +1166,9 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
                 if let Some(pf) = prefilter {
                     let is_utf8 = E::TYPE.tag() == tag::VARCHAR;
                     let is_passed = match pf {
-                        OwnedRegexPrefilter::Single(needle) => needle.find(units, 0).is_some(),
+                        OwnedRegexPrefilter::Single(needle) => {
+                            needle.find_tier(tier, units, 0).is_some()
+                        }
                         OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact } => {
                             let bytes = E::bytes(units);
                             let is_matched = bytes.len() >= *min_len
@@ -1232,15 +1234,27 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
             };
             let failures = &mut *cx.failures;
             if values.is_scalar() {
-                let value = test(0)?;
-                out.set_scalar(value.unwrap_or(0))?;
-                if value.is_none() {
-                    cx.sel
-                        .try_for_each(|row| failures.fail(row, out_of_steps()))?;
+                let has_live_row = match cx.sel {
+                    Sel::All(rows) => (0..rows).any(|row| !failures.is_failed(row)),
+                    Sel::Rows(rows) => rows.iter().any(|&row| !failures.is_failed(row as usize)),
+                };
+                if !has_live_row {
+                    out.set_scalar(0)?;
+                } else {
+                    let value = test(0)?;
+                    out.set_scalar(value.unwrap_or(0))?;
+                    if value.is_none() {
+                        cx.sel
+                            .try_for_each(|row| failures.fail(row, out_of_steps()))?;
+                    }
                 }
             } else {
                 let results = out.dense::<u8>(cx.rows)?;
                 cx.sel.try_for_each(|row| {
+                    if failures.is_failed(row) {
+                        results[row] = 0;
+                        return Ok(());
+                    }
                     let value = test(row)?;
                     results[row] = value.unwrap_or(0);
                     match value {
@@ -1302,5 +1316,48 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::errors::ErrorKind;
+    use crate::kernel::expr::tests::layouts::{utf16, Column};
+    use crate::kernel::expr::tests::{fixed, state_on, values, Writer};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::simd::Tier;
+
+    #[test]
+    fn match_run_skips_already_failed_rows() {
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let ch = w.column(0, SqlType::CHAR);
+        let num = w.call("CAST", SqlType::LONG, &[ch]);
+        let txt = w.column(1, SqlType::VARCHAR);
+        let combined = w.call("CONCAT", SqlType::STRING, &[num, txt]);
+        let pat = w.constant(SqlType::STRING, &utf16("^[0-9]+ok$"));
+        let imms = [
+            SqlType::STRING.code() as i64,
+            SqlType::STRING.code() as i64,
+            10,
+        ];
+        let matched = w.instr("MATCH", 0, SqlType::BOOLEAN, &[combined, pat], &imms);
+        w.root(matched);
+
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        s.open().unwrap();
+        let chars = [b'!' as u16, b'7' as u16, b'9' as u16];
+        let texts = Column::varchar(&[
+            Some(b"ok".to_vec()),
+            Some(b"ok".to_vec()),
+            Some(b"no".to_vec()),
+        ]);
+        // SAFETY: input buffers outlive `evaluate`.
+        unsafe { s.evaluate(&[fixed(SqlType::CHAR, &chars), texts.desc()], 3) }.unwrap();
+        assert_eq!(s.errors().len(), 1);
+        assert_eq!(s.errors()[0].row, 0);
+        assert_eq!(s.errors()[0].kind, ErrorKind::InconvertibleChar as u16);
+        assert_eq!(values::<u8>(&s.outputs()[0], 3), vec![0, 1, 0]);
     }
 }

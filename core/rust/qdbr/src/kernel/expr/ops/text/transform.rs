@@ -40,7 +40,7 @@ use crate::kernel::expr::ops::text::kernels::{
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::unicode::{is_letter_or_digit, CaseMap, TO_LOWER, TO_UPPER};
 use crate::kernel::expr::ops::text::units::{copy_units, store, Short, Units};
-use crate::kernel::expr::ops::text::utf::{decode, DECODE_SPARE};
+use crate::kernel::expr::ops::text::utf::{decode_on, DECODE_SPARE};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
@@ -289,7 +289,7 @@ impl<const UPPER: bool> RowView for ChangeUtf8<'_, UPPER> {
                     );
                     return (bytes.len(), true);
                 }
-                let Some(len) = decode(bytes, to) else {
+                let Some(len) = decode_on(simd, bytes, to) else {
                     is_malformed = true;
                     return (0, false);
                 };

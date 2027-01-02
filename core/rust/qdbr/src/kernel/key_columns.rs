@@ -266,7 +266,10 @@ impl KeyShape {
     /// The word of an integer key that means NULL, which lies far from the others.
     pub fn sentinel(&self) -> i64 {
         match self.columns.first().map(|column| column.ty.tag()) {
-            Some(tag::INT | tag::SYMBOL) if self.columns.len() == 1 => i32::MIN as i64,
+            Some(tag::INT | tag::SYMBOL | tag::DECIMAL32) if self.columns.len() == 1 => {
+                i32::MIN as i64
+            }
+            Some(tag::IPV4) if self.columns.len() == 1 => 0,
             _ => i64::MIN,
         }
     }
@@ -3421,5 +3424,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn key_shape_sentinel_covers_decimal32_and_ipv4() {
+        use crate::allocator::TestAllocatorState;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let single = |ty| {
+            KeyShape::new(&[KeyPart { ty, is_null_equal: true }], &alloc)
+                .unwrap()
+                .sentinel()
+        };
+        assert_eq!(single(SqlType::INT), i32::MIN as i64);
+        assert_eq!(single(SqlType::SYMBOL), i32::MIN as i64);
+        assert_eq!(single(SqlType::decimal(9, 2)), i32::MIN as i64);
+        assert_eq!(single(SqlType::IPV4), 0);
+        assert_eq!(single(SqlType::LONG), i64::MIN);
+        let pair = KeyShape::new(
+            &[
+                KeyPart { ty: SqlType::IPV4, is_null_equal: true },
+                KeyPart { ty: SqlType::INT, is_null_equal: true },
+            ],
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(pair.sentinel(), i64::MIN);
     }
 }

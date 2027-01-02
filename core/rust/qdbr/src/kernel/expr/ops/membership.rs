@@ -40,7 +40,7 @@
 //!
 //! The equality of a text with one that no row changes is an IN over that one, see
 //! [`text_equality`]. A key that is a column of texts tells most rows apart by what stores
-//! them, see [`load_matches`].
+//! them, see [`load_matches_cached`].
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
@@ -363,6 +363,9 @@ word!(
     ByteSet,
     |elements: AcVec<i8>| Ok(ByteSet::from_bytes(elements.iter().map(|&e| e as u8))),
     |set: &ByteSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         map1_byte!(i8 => u8, cx, keys, out, |k| set.contains_u8(k.cast::<u8>()))
     } => i8
 );
@@ -372,6 +375,9 @@ word!(
     ByteSet,
     |elements: AcVec<u8>| Ok(ByteSet::from_bytes(elements.iter().copied())),
     |set: &ByteSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         map1_byte!(u8 => u8, cx, keys, out, |k| set.contains_u8(k))
     } => u8
 );
@@ -381,6 +387,9 @@ word!(
     ShortSet,
     ShortSet::from_i16,
     |set: &ShortSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         map1_short!(i16 => u8, cx, keys, out, |k| set.contains_u16(k.cast::<u16>()))
     } => i16
 );
@@ -390,6 +399,9 @@ word!(
     ShortSet,
     ShortSet::from_u16,
     |set: &ShortSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         map1_short!(u16 => u8, cx, keys, out, |k| set.contains_u16(k))
     } => u16
 );
@@ -399,6 +411,9 @@ word!(
     IntSet,
     IntSet::new,
     |set: &IntSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         map1_by_width!(i32 => u8, cx, keys, out, |k| set.contains(k))
     } => i32
 );
@@ -408,6 +423,9 @@ word!(
     LongSet,
     LongSet::new,
     |set: &LongSet, cx: &Cx, keys: &Vector, out: &mut Vector| {
+        if set.try_probe_reg_bitset(cx, keys, out)? {
+            return Ok(());
+        }
         run_map1::<i64, u8, _, _, false>(
             cx,
             keys,

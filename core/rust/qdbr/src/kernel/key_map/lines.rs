@@ -29,7 +29,7 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::key_columns::{hash_rows, read_pair, with_word, KeyForm, StoredWord};
 use crate::kernel::key_map::{Chunk, Open, FAR_BYTES};
 use crate::kernel::lists::Excess;
-use crate::kernel::prefetch::prefetch_each;
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{Block, RowArray};
 use crate::kernel::simd::{Simd, SimdTask, Tier, CHUNK};
 use std::marker::PhantomData;
@@ -46,6 +46,8 @@ const LINE_BYTES: usize = size_of::<Line>();
 const MIN_BITS: u32 = 3;
 /// A table forgets its keys one by one when it has more lines than this per key.
 const FEW_KEYS: usize = 8;
+/// Sliding-window prefetch lead distance (fits comfortably within CPU Line Fill Buffers).
+const PREFETCH_DIST: usize = 8;
 
 /// A key as a line holds it: its word, or a pair of words.
 pub(super) trait LineKey: Copy + Eq {
@@ -424,11 +426,22 @@ impl Lines {
             self.reset();
         }
         self.set_bits(bits);
+        let is_far = self.is_far();
         let table = self.table();
         for_each_hash(self.form, rows, tier, |hashes, first| {
-            self.prefetch(hashes);
+            if is_far {
+                for &hash in hashes.iter().take(PREFETCH_DIST) {
+                    prefetch_read(table.line_at(table.first(hash)) as *const u8);
+                }
+            }
             with_key!(self, K => {
-                for (number, &hash) in (first..).zip(hashes) {
+                for (i, &hash) in hashes.iter().enumerate() {
+                    if is_far && i + PREFETCH_DIST < hashes.len() {
+                        prefetch_read(
+                            table.line_at(table.first(hashes[i + PREFETCH_DIST])) as *const u8,
+                        );
+                    }
+                    let number = first + i;
                     // SAFETY: the row is that of a key, and the table is borrowed for this call
                     // alone.
                     unsafe {
@@ -457,17 +470,10 @@ impl Lines {
         self.block.ptr()
     }
 
-    /// Asks for the lines of the keys with `hashes`, unless the table is small.
+    /// Whether the hash table exceeds L2/near-cache size and benefits from software prefetching.
     #[inline(always)]
-    pub fn prefetch(&self, hashes: &[u64]) {
-        if LINE_BYTES << self.bits > FAR_BYTES {
-            let table = self.table();
-            prefetch_each(
-                hashes,
-                #[inline(always)]
-                |hash| table.line_at(table.first(hash)).cast_const(),
-            );
-        }
+    pub(super) fn is_far(&self) -> bool {
+        LINE_BYTES << self.bits > FAR_BYTES
     }
 
     /// Searches, among the keys with `hash`, the one that `is_it` confirms by its number.
@@ -625,11 +631,20 @@ impl<const ADDS: bool> FindInLines<'_, '_, ADDS> {
     fn find<K: LineKey, S: Simd>(self, simd: S) {
         let Self { lines, chunk, open } = self;
         let hashes = chunk.hashes.get(..chunk.tickets.len()).unwrap_or_default();
-        lines.prefetch(hashes);
+        let is_far = lines.is_far();
         let table = lines.table();
         let keys = K::sources(chunk);
-        for ((ticket, &key), &hash) in chunk.tickets.iter_mut().zip(keys).zip(hashes) {
-            *ticket = K::of(key).ticket(simd, table.line(table.first(hash)));
+        let n = chunk.tickets.len().min(keys.len()).min(hashes.len());
+        if is_far {
+            for &hash in &hashes[..PREFETCH_DIST.min(n)] {
+                prefetch_read(table.line_at(table.first(hash)) as *const u8);
+            }
+        }
+        for i in 0..n {
+            if is_far && i + PREFETCH_DIST < n {
+                prefetch_read(table.line_at(table.first(hashes[i + PREFETCH_DIST])) as *const u8);
+            }
+            chunk.tickets[i] = K::of(keys[i]).ticket(simd, table.line(table.first(hashes[i])));
         }
         open.list(simd, chunk.tickets);
         if !ADDS {
@@ -662,8 +677,19 @@ impl FindRest<'_, '_> {
     #[inline(always)]
     fn find<K: LineKey, S: Simd>(self, simd: S) {
         let Self { lines, chunk, open } = self;
+        let is_far = lines.is_far();
         let table = lines.table();
-        for &row in open.rows() {
+        let open_rows = open.rows();
+        if is_far {
+            for &row in open_rows.iter().take(PREFETCH_DIST) {
+                prefetch_read(table.line_at(table.first(chunk.hash(row))) as *const u8);
+            }
+        }
+        for (i, &row) in open_rows.iter().enumerate() {
+            if is_far && i + PREFETCH_DIST < open_rows.len() {
+                let pf_row = open_rows[i + PREFETCH_DIST];
+                prefetch_read(table.line_at(table.first(chunk.hash(pf_row))) as *const u8);
+            }
             let Some(key) = K::of_row(chunk, row) else {
                 break;
             };
@@ -710,6 +736,7 @@ impl AddToLines<'_, '_> {
     fn add<K: LineKey, S: Simd>(self, simd: S) {
         let Self { lines, chunk, open, next: first, new } = self;
         new.len = 0;
+        let is_far = lines.is_far();
         let table = lines.table();
         let rows = chunk.tickets.len();
         // lists of one length take one check of a row
@@ -725,8 +752,21 @@ impl AddToLines<'_, '_> {
             let keys_ptr = keys.as_ptr();
             let hashes_ptr = hashes.as_ptr();
             let new_ptr = new.rows.as_mut_ptr();
+            if is_far {
+                for &row in open_rows.iter().take(PREFETCH_DIST) {
+                    // SAFETY: `max_row < rows` proves `(row as usize) < hashes.len()`.
+                    let pf_hash = unsafe { *hashes_ptr.add(row as usize) };
+                    prefetch_read(table.line_at(table.first(pf_hash)) as *const u8);
+                }
+            }
             let mut new_count = 0usize;
-            for &row in open_rows {
+            for (i, &row) in open_rows.iter().enumerate() {
+                if is_far && i + PREFETCH_DIST < open_rows.len() {
+                    let pf_row = open_rows[i + PREFETCH_DIST] as usize;
+                    // SAFETY: `max_row < rows` proves `pf_row < hashes.len()`.
+                    let pf_hash = unsafe { *hashes_ptr.add(pf_row) };
+                    prefetch_read(table.line_at(table.first(pf_hash)) as *const u8);
+                }
                 let at = row as usize;
                 // SAFETY: `max_row < rows` proves `at < chunk.tickets.len()`, `keys.len()`, and
                 // `hashes.len()`; `new_count < open_rows.len() <= new.rows.len()`.

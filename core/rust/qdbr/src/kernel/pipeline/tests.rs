@@ -113,7 +113,6 @@ impl Plan {
             Plan::Probe(join) => {
                 let mut all = types.to_vec();
                 all.extend(TYPES);
-                all.push(SqlType::BOOLEAN);
                 let of = |&at: &i32| usize::try_from(at).map_or(SqlType::BOOLEAN, |at| all[at]);
                 join.columns.iter().map(of).collect()
             }
@@ -184,10 +183,9 @@ impl Join {
             matches.retain(|other| is_less(&row[less], &other[4]));
         }
         let mark = |is_true: bool| Some(vec![is_true as u8]);
-        let joined = |other: &Row, is_matched: bool| -> Row {
+        let joined = |other: &Row| -> Row {
             let mut all = row.clone();
             all.extend(other.iter().cloned());
-            all.push(mark(is_matched));
             let of = |&at: &i32| usize::try_from(at).map_or(mark(true), |at| all[at].clone());
             self.columns.iter().map(of).collect()
         };
@@ -195,9 +193,9 @@ impl Join {
         Some(match self.kind {
             JoinKind::Semi if matches.is_empty() => vec![],
             JoinKind::Anti if !matches.is_empty() => vec![],
-            JoinKind::Semi | JoinKind::Anti => vec![joined(&none, false)],
-            LEFT if matches.is_empty() => vec![joined(&none, false)],
-            _ => matches.iter().map(|other| joined(other, true)).collect(),
+            JoinKind::Semi | JoinKind::Anti => vec![joined(&none)],
+            LEFT if matches.is_empty() => vec![joined(&none)],
+            _ => matches.iter().map(|other| joined(other)).collect(),
         })
     }
 }
@@ -339,7 +337,6 @@ fn probe(
         output: if is_pairs { &[0, 1, 2, 3, 4] } else { &[] },
         residual: residual.as_ref().map(|columns| &columns[..]),
         extension: Extension::ByKeys,
-        is_marked: is_pairs,
         is_counting: false,
         extremes: None,
         deferred: None,
@@ -518,11 +515,7 @@ fn random_plan(steps: usize, sides: usize, rng: &mut StdRng) -> Vec<Plan> {
                 let kinds = [JoinKind::INNER, LEFT, JoinKind::Semi, JoinKind::Anti];
                 let kind = kinds[rng.random_range(0..4)];
                 let is_pairs = matches!(kind, JoinKind::Pairs { .. });
-                let most = if is_pairs {
-                    count + TYPES.len() + 1
-                } else {
-                    count
-                } as i32;
+                let most = if is_pairs { count + TYPES.len() } else { count } as i32;
                 let mut columns = vec![b as i32];
                 columns.extend((0..rng.random_range(0..8)).map(|_| rng.random_range(-1..most)));
                 let less = rng.random::<bool>().then_some(b);
@@ -727,7 +720,7 @@ fn plan_of_all_steps() -> (Vec<Plan>, Vec<Side>) {
             Pick::Text(1),
             Pick::Column(2),
         ]),
-        Plan::Probe(join(LEFT, &[0, 1, 2, 3, 6, 9, -1])),
+        Plan::Probe(join(LEFT, &[0, 1, 2, 3, 6, 7, -1])),
         Plan::Filter(0, 1),
         Plan::Project(vec![
             Pick::Column(0),

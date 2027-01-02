@@ -260,6 +260,19 @@ pub trait Simd: Bytes {
     /// names one, and a lane of 128 or more becomes 0.
     fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16;
 
+    /// [`Simd::shuffle`] in each of the 2 lanes of 16 bytes.
+    #[inline(always)]
+    fn shuffle_256(self, tables: u8x32, indexes: u8x32) -> u8x32 {
+        let t = tables.to_array();
+        let idx = indexes.to_array();
+        let lo = self.shuffle(u8x16::from_slice(&t[..16]), u8x16::from_slice(&idx[..16]));
+        let hi = self.shuffle(u8x16::from_slice(&t[16..]), u8x16::from_slice(&idx[16..]));
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(lo.as_array());
+        out[16..].copy_from_slice(hi.as_array());
+        u8x32::from_array(out)
+    }
+
     /// [`Simd::shuffle`] in each of the 4 lanes of 16 bytes.
     #[inline(always)]
     fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
@@ -900,6 +913,23 @@ impl Isa {
     pub fn from_name(name: &str) -> Option<Isa> {
         Self::ALL.iter().copied().find(|isa| isa.name() == name)
     }
+
+    /// Maximum bitset size (in bits) supported by register-resident `reg_bitset_*_64` on this ISA.
+    #[inline(always)]
+    pub const fn reg_bitset_max_bits(self) -> usize {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => neon::Neon::REG_BITSET_MAX_BITS,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Sse2 => sse2::Sse2::REG_BITSET_MAX_BITS,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => avx2::Avx2::REG_BITSET_MAX_BITS,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512 => avx512::Avx512::REG_BITSET_MAX_BITS,
+            #[cfg(test)]
+            Isa::Scalar => scalar::Scalar::REG_BITSET_MAX_BITS,
+        }
+    }
 }
 
 /// A tier this CPU supports. Holding one is the proof [`dispatch`] needs to
@@ -949,6 +979,12 @@ impl Tier {
             Isa::Avx2 | Isa::Avx512 => true,
             _ => false,
         }
+    }
+
+    /// Maximum bitset size (in bits) supported by register-resident `reg_bitset_*_64` on this tier.
+    #[inline(always)]
+    pub const fn reg_bitset_max_bits(self) -> usize {
+        self.0.reg_bitset_max_bits()
     }
 }
 

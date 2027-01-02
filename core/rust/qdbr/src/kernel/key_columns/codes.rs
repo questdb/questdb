@@ -132,7 +132,7 @@ impl CodeFormat {
                 return None;
             }
             *part = Part {
-                dictionary: if desc.layout == layout::DICT {
+                dictionary: if desc.layout == layout::DICT || key.ty == SqlType::SYMBOL {
                     desc.symbols
                 } else {
                     0
@@ -316,11 +316,12 @@ impl<'a> Places<'a> {
                 let bits = index.iter().fold(0, |bits, &row| bits | row as u32);
                 *last = LastIndex { address: desc.index, bits };
             }
+            // Cap at `1 << 31` so negative `i32` indices (whose `u32` cast has bit 31 set)
+            // cannot bypass bounds checks on columns with >2^31 physical rows.
+            let limit = physical_rows.min(1 << 31);
             // no row is larger than their bits together
-            let is_inside = (last.bits as u64) < physical_rows
-                || index
-                    .iter()
-                    .all(|&row| ((row as u32) as u64) < physical_rows);
+            let is_inside = (last.bits as u64) < limit
+                || index.iter().all(|&row| ((row as u32) as u64) < limit);
             return is_inside.then_some(Self::Listed(index));
         }
         let first = u64::try_from(desc.identity_start).ok()?;
@@ -529,5 +530,42 @@ mod tests {
             [[u64::MAX, 0xFF_FFFF_FFFF]; 4]
         );
         assert_eq!(read(&[T::BYTE], 8), [[0xFF, 0]; 8]);
+    }
+
+    #[test]
+    fn symbol_records_dictionary_and_negative_index_rejected_on_large_columns() {
+        let tas = TestAllocatorState::new();
+        let shape = KeyShape::new(
+            &[KeyPart { ty: SqlType::SYMBOL, is_null_equal: true }],
+            &tas.allocator(),
+        )
+        .unwrap();
+        let data = [0i32, 1, 2, 3];
+        let col_a = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::SYMBOL.code(),
+            data: data.as_ptr() as u64,
+            data_size: std::mem::size_of_val(&data) as u64,
+            symbols: 0x1000,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let col_b = ColumnDesc { symbols: 0x2000, ..col_a };
+        let fmt_a = CodeFormat::of(&shape, &[col_a], &[0], SHORT_TEXT).unwrap();
+        let fmt_b = CodeFormat::of(&shape, &[col_b], &[0], SHORT_TEXT).unwrap();
+        assert_eq!(fmt_a.parts()[0].dictionary, 0x1000);
+        assert_eq!(fmt_b.parts()[0].dictionary, 0x2000);
+        assert_ne!(fmt_a, fmt_b);
+
+        // Negative i32 index must be rejected even when `physical_rows > 2^31`.
+        let neg_index = [0i32, -1i32, 2i32, 3i32];
+        let desc = ColumnDesc {
+            index: neg_index.as_ptr() as u64,
+            ..ColumnDesc::default()
+        };
+        let mut last = LastIndex { address: 0, bits: 0 };
+        // SAFETY: `neg_index` has 4 readable entries.
+        let places = unsafe { Places::of(&desc, 1u64 << 32, neg_index.len(), &mut last) };
+        assert!(places.is_none());
     }
 }

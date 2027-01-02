@@ -615,7 +615,8 @@ impl Characters {
         let first = simd.shuffle(first, Block::from_array(*front));
         let second = simd.shuffle(second, Block::from_array(*back));
         let middle = 2 * (is_unit as u8).count_ones() as usize;
-        let write = |to: &mut [Unit16; BLOCK]| {
+        let write = #[inline(always)]
+        |to: &mut [Unit16; BLOCK]| {
             let to = to.as_flattened_mut();
             to[..BLOCK].copy_from_slice(first.as_array());
             to[middle..middle + BLOCK].copy_from_slice(second.as_array());
@@ -662,24 +663,84 @@ struct Decode<'a> {
     out: &'a mut [Unit16],
 }
 
+/// Decodes UTF-8 `text` into UTF-16 `out` using an already-dispatched SIMD tier token `simd`,
+/// avoiding per-row `Tier::detect()` and `dispatch()` inside hot `SimdTask` loops.
+#[inline(always)]
+pub fn decode_on<S: Isa>(simd: S, text: &[u8], out: &mut [Unit16]) -> Option<usize> {
+    let (mut reader, mut pos, mut len) = (Reader::default(), 0usize, 0usize);
+    while pos < text.len() {
+        if !reader.is_open {
+            if S::REGISTER_BYTES >= 1024 && pos + 64 <= text.len() {
+                let v = Simd::<u8, 64>::from_slice(&text[pos..pos + 64]);
+                if (v & Simd::splat(0x80)) == Simd::splat(0) {
+                    widen(&text[pos..pos + 64], out.get_mut(len..len + 64)?);
+                    reader.last = splat(0);
+                    pos += 64;
+                    len += 64;
+                    continue;
+                }
+            } else if S::REGISTER_BYTES >= 512 && pos + 32 <= text.len() {
+                let v = Simd::<u8, 32>::from_slice(&text[pos..pos + 32]);
+                if (v & Simd::splat(0x80)) == Simd::splat(0) {
+                    widen(&text[pos..pos + 32], out.get_mut(len..len + 32)?);
+                    reader.last = splat(0);
+                    pos += 32;
+                    len += 32;
+                    continue;
+                }
+            }
+        }
+        let end = (pos + BLOCK).min(text.len());
+        let block = &text[pos..end];
+        let dst = out.get_mut(len..)?;
+        len += match reader.read(simd, block) {
+            Some(characters) => characters.write(simd, block.len(), dst)?,
+            None => {
+                widen(block, dst.get_mut(..block.len())?);
+                block.len()
+            }
+        };
+        pos = end;
+    }
+    reader.is_utf8().then_some(len)
+}
+
+/// Validates UTF-8 `text` using an already-dispatched SIMD tier token `simd`,
+/// avoiding per-row `Tier::detect()` and `dispatch()` inside hot `SimdTask` loops.
+#[inline(always)]
+pub fn is_utf8_on<S: Isa>(simd: S, text: &[u8]) -> bool {
+    let (mut reader, mut pos) = (Reader::default(), 0usize);
+    while pos < text.len() {
+        if !reader.is_open {
+            if S::REGISTER_BYTES >= 1024 && pos + 64 <= text.len() {
+                let v = Simd::<u8, 64>::from_slice(&text[pos..pos + 64]);
+                if (v & Simd::splat(0x80)) == Simd::splat(0) {
+                    reader.last = splat(0);
+                    pos += 64;
+                    continue;
+                }
+            } else if S::REGISTER_BYTES >= 512 && pos + 32 <= text.len() {
+                let v = Simd::<u8, 32>::from_slice(&text[pos..pos + 32]);
+                if (v & Simd::splat(0x80)) == Simd::splat(0) {
+                    reader.last = splat(0);
+                    pos += 32;
+                    continue;
+                }
+            }
+        }
+        let end = (pos + BLOCK).min(text.len());
+        reader.read(simd, &text[pos..end]);
+        pos = end;
+    }
+    reader.is_utf8()
+}
+
 impl SimdTask for Decode<'_> {
     type Output = Option<usize>;
 
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> Option<usize> {
-        let Self { text, out } = self;
-        let (mut reader, mut len) = (Reader::default(), 0);
-        for block in text.chunks(BLOCK) {
-            let out = out.get_mut(len..)?;
-            len += match reader.read(simd, block) {
-                Some(characters) => characters.write(simd, block.len(), out)?,
-                None => {
-                    widen(block, out.get_mut(..block.len())?);
-                    block.len()
-                }
-            };
-        }
-        reader.is_utf8().then_some(len)
+        decode_on(simd, self.text, self.out)
     }
 }
 
@@ -690,12 +751,20 @@ impl SimdTask for IsUtf8<'_> {
 
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> bool {
-        let mut reader = Reader::default();
-        for block in self.0.chunks(BLOCK) {
-            reader.read(simd, block);
-        }
-        reader.is_utf8()
+        is_utf8_on(simd, self.0)
     }
+}
+
+/// Writes `text` as UTF-16 into `out`, dispatching on `tier` without `Tier::detect()`.
+#[inline]
+pub fn decode_with(tier: Tier, text: &[u8], out: &mut [Unit16]) -> Option<usize> {
+    dispatch(tier, Decode { text, out })
+}
+
+/// Whether `text` is UTF-8, dispatching on `tier` without `Tier::detect()`.
+#[inline]
+pub fn is_utf8_with(tier: Tier, text: &[u8]) -> bool {
+    dispatch(tier, IsUtf8(text))
 }
 
 /// Writes `text` as UTF-16 into `out`, which holds a unit per byte of it, and
@@ -703,12 +772,12 @@ impl SimdTask for IsUtf8<'_> {
 /// `Utf8s.utf8ToUtf16` reads it. It writes faster into [`DECODE_SPARE`] units
 /// more, which then hold anything.
 pub fn decode(text: &[u8], out: &mut [Unit16]) -> Option<usize> {
-    dispatch(Tier::detect(), Decode { text, out })
+    decode_with(Tier::detect(), text, out)
 }
 
 /// Whether `text` is UTF-8, as [`decode`] reads it.
 pub fn is_utf8(text: &[u8]) -> bool {
-    dispatch(Tier::detect(), IsUtf8(text))
+    is_utf8_with(Tier::detect(), text)
 }
 
 /// The units of `text`, valid UTF-8, in UTF-16: a character takes one, and
@@ -1191,6 +1260,93 @@ mod tests {
                 let expected = sub.encode_utf16().count();
                 let got = dispatch(tier, Utf16LenTask(sub.as_bytes()));
                 assert_eq!(got, expected, "isa={} end={end}", isa.name());
+            }
+        }
+    }
+
+    #[test]
+    fn decode_on_and_is_utf8_on_match_std_across_tiers_and_wide_boundaries() {
+        use crate::kernel::simd::Isa as SimdIsa;
+
+        struct CheckUtf<'a> {
+            bytes: &'a [u8],
+            out: &'a mut [Unit16],
+        }
+
+        impl SimdTask for CheckUtf<'_> {
+            type Output = (bool, Option<usize>);
+
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> (bool, Option<usize>) {
+                (
+                    is_utf8_on(simd, self.bytes),
+                    decode_on(simd, self.bytes, self.out),
+                )
+            }
+        }
+
+        let samples: Vec<Vec<u8>> = vec![
+            // Pure ASCII across 16/32/64/128-byte fast-path boundaries
+            b"a".repeat(15),
+            b"b".repeat(16),
+            b"c".repeat(31),
+            b"d".repeat(32),
+            b"e".repeat(63),
+            b"f".repeat(64),
+            b"g".repeat(65),
+            b"h".repeat(128),
+            b"i".repeat(140),
+            // ASCII prefix > 64 bytes followed by 2/3/4-byte UTF-8 and ASCII suffix > 64 bytes
+            format!(
+                "{}\u{00e9}\u{20ac}\u{1f600}{}",
+                "A".repeat(64),
+                "Z".repeat(65)
+            )
+            .into_bytes(),
+            format!("{}\u{00e9}{}", "x".repeat(31), "y".repeat(33)).into_bytes(),
+            format!("{}\u{1f600}{}", "0".repeat(63), "9".repeat(64)).into_bytes(),
+            // Invalid UTF-8 right after 32/64-byte ASCII prefix
+            [b"a".repeat(32), vec![0xFF], b"b".repeat(32)].concat(),
+            [b"a".repeat(64), vec![0xC2], b"b".repeat(64)].concat(),
+            [b"a".repeat(63), vec![0xE0, 0x80, 0x80], b"b".repeat(10)].concat(),
+            [b"a".repeat(128), vec![0xF4, 0x90, 0x80, 0x80]].concat(),
+        ];
+
+        let mut out = vec![[0u8; 2]; 256 + DECODE_SPARE];
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for sample in &samples {
+                let expected = std::str::from_utf8(sample)
+                    .ok()
+                    .map(|s| s.encode_utf16().map(u16::to_le_bytes).collect::<Vec<_>>());
+                let (valid, decoded_len) =
+                    dispatch(tier, CheckUtf { bytes: sample, out: &mut out });
+                assert_eq!(
+                    valid,
+                    expected.is_some(),
+                    "isa={} len={}",
+                    isa.name(),
+                    sample.len()
+                );
+                match (&expected, decoded_len) {
+                    (Some(exp), Some(len)) => {
+                        assert_eq!(
+                            &out[..len],
+                            exp.as_slice(),
+                            "isa={} len={}",
+                            isa.name(),
+                            sample.len()
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!(
+                        "decode_on mismatch for isa={} len={}: expected {:?}, got {:?}",
+                        isa.name(),
+                        sample.len(),
+                        expected.as_ref().map(Vec::len),
+                        decoded_len
+                    ),
+                }
             }
         }
     }

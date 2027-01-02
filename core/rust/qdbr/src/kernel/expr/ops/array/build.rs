@@ -268,7 +268,7 @@ fn literal(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         if args.ty(index)?.tag() == tag::BOOLEAN {
             let values = arg.per_row::<u8>(rows)?;
             for (at, entry) in words.chunks_exact_mut(stride_words).enumerate() {
-                entry[slot] = (values.at(sel.row(at)) as f64).to_bits();
+                entry[slot] = ((values.at(sel.row(at)) == 1) as u8 as f64).to_bits();
             }
         } else {
             let values = arg.per_row::<f64>(rows)?;

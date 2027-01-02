@@ -27,11 +27,14 @@
 use crate::allocator::QdbAllocator;
 use crate::kernel::error::KernelResult;
 use crate::kernel::key_columns::{with_word, KeyForm, StoredWord};
-use crate::kernel::key_map::{Chunk, Open, NO_NUMBER};
+use crate::kernel::key_map::{Chunk, Open};
 use crate::kernel::lists::Excess;
 use crate::kernel::row_store::{Block, RowArray};
 use crate::kernel::simd::{KeyRange, Simd, SimdTask, CHUNK};
 use std::hint::select_unpredictable;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{i32x8, mask64x8, u32x8, u64x8, Select};
 
 /// The entries of the first array.
 const MIN_LEN: u64 = 1 << 6;
@@ -73,6 +76,10 @@ pub(super) struct Array {
     sentinel: i64,
     /// The arrays that share [`LIMIT_SHARE`].
     count: usize,
+    /// Half-open occupied non-sentinel slot range `[min_touched, max_touched)` inside `0..len`.
+    /// Empty when `min_touched >= max_touched`.
+    min_touched: usize,
+    max_touched: usize,
 }
 
 impl Array {
@@ -83,6 +90,8 @@ impl Array {
             len: 0,
             sentinel,
             count: 1,
+            min_touched: usize::MAX,
+            max_touched: 0,
         }
     }
 
@@ -107,6 +116,24 @@ impl Array {
                 sentinel: self.sentinel,
                 sentinel_ticket: *ptr.add(len + 1),
             }
+        }
+    }
+
+    /// Returns a read-only view trimmed in O(1) to the exact occupied non-sentinel slot range
+    /// `[lo, hi)` using the tracked `(min_touched, max_touched)` bounds.
+    #[inline(always)]
+    pub fn view_trimmed(&self) -> (ArrayView<'_>, usize, usize) {
+        let mut view = self.view();
+        if self.min_touched < self.max_touched && self.max_touched <= view.tickets.len() {
+            let (lo, hi) = (self.min_touched, self.max_touched);
+            debug_assert_ne!(view.tickets[lo], 0);
+            debug_assert_ne!(view.tickets[hi - 1], 0);
+            view.tickets = &view.tickets[lo..hi];
+            view.first = view.first.wrapping_add(lo as i64);
+            (view, lo, hi)
+        } else {
+            view.tickets = &[];
+            (view, 0, 0)
         }
     }
 
@@ -163,6 +190,8 @@ impl Array {
         if is_empty && distance < self.len {
             // every entry is 0
             self.first = first_of(range.min, self.len);
+            self.min_touched = usize::MAX;
+            self.max_touched = 0;
             return Ok(None);
         }
         let len = (distance + 1).next_power_of_two().max(MIN_LEN);
@@ -197,18 +226,29 @@ impl Array {
             first_of(all.min, len)
         };
         let grown = tickets(len, allocator)?;
+        let shift = if has_integers {
+            self.first.wrapping_sub(first) as usize
+        } else {
+            0
+        };
         // SAFETY: the integers of the old array are among those of the new one, and each
         // array has the entry of the sentinel after its integers.
         unsafe {
             let (old, new) = (self.tickets.ptr() as *const u32, grown.ptr() as *mut u32);
             if has_integers {
-                let from = self.first.wrapping_sub(first) as usize;
-                old.copy_to_nonoverlapping(new.add(from), self.len as usize);
+                old.copy_to_nonoverlapping(new.add(shift), self.len as usize);
             }
             if self.tickets.size() > 0 {
                 let sentinel = *old.add(self.len as usize + 1);
                 new.add(len as usize + 1).write(sentinel);
             }
+        }
+        if has_integers && self.min_touched < self.max_touched {
+            self.min_touched += shift;
+            self.max_touched += shift;
+        } else {
+            self.min_touched = usize::MAX;
+            self.max_touched = 0;
         }
         (self.tickets, self.first, self.len) = (grown, first, len);
         Ok(None)
@@ -262,8 +302,13 @@ impl Array {
 
     /// Gives the key `word`, which the array covers, a number.
     fn put(&mut self, word: u64, number: u32) {
+        let place = self.place(word) as usize;
+        if place < self.len as usize {
+            self.min_touched = self.min_touched.min(place);
+            self.max_touched = self.max_touched.max(place + 1);
+        }
         // SAFETY: the entry lies in the array, which is borrowed for this call alone.
-        unsafe { *self.entry(word) = number + 1 };
+        unsafe { *(self.tickets.ptr() as *mut u32).add(place) = number + 1 };
     }
 
     /// Gives the keys of `rows` the numbers of their rows, each of which starts with its
@@ -271,6 +316,8 @@ impl Array {
     /// room below them as above: a map that drops old keys of a rising sequence would
     /// otherwise grow with all that it ever had.
     pub fn put_all(&mut self, form: KeyForm, rows: &RowArray) {
+        self.min_touched = usize::MAX;
+        self.max_touched = 0;
         let range = self.range_of(form, rows);
         if !range.is_empty() {
             let free = self.len - 1 - range.distance();
@@ -304,6 +351,8 @@ impl Array {
                 unsafe { *self.entry(W::read(rows.row(number)).word()) = 0 };
             }
         });
+        self.min_touched = usize::MAX;
+        self.max_touched = 0;
     }
 
     /// Forgets all keys, for those of another execution.
@@ -311,6 +360,8 @@ impl Array {
         if excess.takes(self.tickets.size()) {
             self.tickets.free();
             self.len = 0;
+            self.min_touched = usize::MAX;
+            self.max_touched = 0;
         } else {
             self.reset();
         }
@@ -320,6 +371,8 @@ impl Array {
     pub fn reset(&mut self) {
         // SAFETY: the block has this size.
         unsafe { self.tickets.ptr().write_bytes(0, self.tickets.size()) };
+        self.min_touched = usize::MAX;
+        self.max_touched = 0;
     }
 }
 
@@ -423,22 +476,35 @@ impl SimdTask for FindReach<'_> {
     fn run<S: Simd>(self, _simd: S) -> Reach {
         let Self { array, words } = self;
         let (first, sentinel) = (array.first as u64, array.sentinel as u64);
-        // the length is a power of 2: a place outside has a bit that no place inside has
-        let mut places = 0;
-        for word in words {
-            places |= word.wrapping_sub(first);
+        // Single fused 8-lane SIMD pass: `array.len` is a power of 2, so any non-sentinel word
+        // outside `[first, first + len)` sets a bit at or above `array.len` in `places`.
+        let (chunks, tail) = words.as_chunks::<8>();
+        let first_v = u64x8::splat(first);
+        let sentinel_v = u64x8::splat(sentinel);
+        let zero_v = u64x8::splat(0);
+        let mut places_v = zero_v;
+        let mut has_null_v = mask64x8::splat(false);
+        for chunk in chunks {
+            let w = u64x8::from_array(*chunk);
+            let is_null = w.simd_eq(sentinel_v);
+            has_null_v |= is_null;
+            let place = w - first_v;
+            places_v |= is_null.select(zero_v, place);
         }
-        if places < array.len && !array.has(array.sentinel) {
-            return Reach::Inside;
-        }
-        // few batches have a NULL, so the others do not pay for the question
-        let mut places = 0;
-        for &word in words {
+        let mut places = places_v.reduce_or();
+        let mut any_null = has_null_v.any();
+        for &word in tail {
+            let is_null = word == sentinel;
+            any_null |= is_null;
             let place = word.wrapping_sub(first);
-            places |= if word == sentinel { 0 } else { place };
+            places |= select_unpredictable(is_null, 0, place);
         }
         if places < array.len {
-            Reach::InsideOrNull
+            if any_null {
+                Reach::InsideOrNull
+            } else {
+                Reach::Inside
+            }
         } else {
             Reach::Anywhere
         }
@@ -519,25 +585,43 @@ impl SimdTask for FindIntegers<'_> {
         // bits finds no number there, as no key is that one.
         let first = array.first as i32;
         let entries = array.tickets.ptr() as *const u32;
-        let mut places = 0u32;
-        for &integer in integers {
+        let (int_chunks, int_tail) = integers.as_chunks::<8>();
+        let first_v = u32x8::splat(first as u32);
+        let mut places_v = u32x8::splat(0);
+        for chunk in int_chunks {
+            let v = i32x8::from_array(*chunk).cast::<u32>() - first_v;
+            places_v |= v;
+        }
+        let mut places = places_v.reduce_or();
+        for &integer in int_tail {
             places |= integer.wrapping_sub(first) as u32;
         }
         let sentinel = i32::try_from(array.sentinel).ok();
         let has_sentinel_in_range =
             sentinel.is_some_and(|s| (s.wrapping_sub(first) as u32 as u64) < array.len);
+        let mut missing = 0u32;
         if (places as u64) < array.len && !has_sentinel_in_range {
             for (number, &integer) in numbers.iter_mut().zip(integers) {
                 let place = integer.wrapping_sub(first) as u32;
                 // SAFETY: the length is a power of 2, and no place has a bit from there on.
-                *number = unsafe { *entries.add(place as usize) }.wrapping_sub(1);
+                let ticket = unsafe { *entries.add(place as usize) };
+                missing |= u32::from(ticket == 0);
+                *number = ticket.wrapping_sub(1);
             }
         } else {
             let Some(sentinel) = sentinel else {
                 return false;
             };
-            let mut places = 0u32;
-            for &integer in integers {
+            let sentinel_v = i32x8::splat(sentinel);
+            let zero_v = u32x8::splat(0);
+            let mut places_v = zero_v;
+            for chunk in int_chunks {
+                let raw = i32x8::from_array(*chunk);
+                let place = raw.cast::<u32>() - first_v;
+                places_v |= raw.simd_eq(sentinel_v).select(zero_v, place);
+            }
+            let mut places = places_v.reduce_or();
+            for &integer in int_tail {
                 let place = integer.wrapping_sub(first) as u32;
                 places |= select_unpredictable(integer == sentinel, 0, place);
             }
@@ -549,14 +633,12 @@ impl SimdTask for FindIntegers<'_> {
                 let place = integer.wrapping_sub(first) as u32;
                 let place = select_unpredictable(integer == sentinel, null, place);
                 // SAFETY: as above, and the array has the entry of the sentinel.
-                *number = unsafe { *entries.add(place as usize) }.wrapping_sub(1);
+                let ticket = unsafe { *entries.add(place as usize) };
+                missing |= u32::from(ticket == 0);
+                *number = ticket.wrapping_sub(1);
             }
         }
-        let mut is_missing = false;
-        for &number in numbers.iter() {
-            is_missing |= number == NO_NUMBER;
-        }
-        !is_missing
+        missing == 0
     }
 }
 
@@ -621,5 +703,148 @@ impl SimdTask for FindIntegersAny<'_> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::simd::{dispatch, Isa, Tier};
+
+    fn linear_trim(array: &Array) -> (usize, usize, i64) {
+        let view = array.view();
+        if let Some(lo) = view.tickets.iter().position(|&t| t != 0) {
+            let hi = view.tickets.iter().rposition(|&t| t != 0).unwrap_or(lo) + 1;
+            (lo, hi, view.first.wrapping_add(lo as i64))
+        } else {
+            (0, 0, view.first)
+        }
+    }
+
+    #[test]
+    fn find_reach_fused_simd_matches_all_cases_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        // Test both sentinel outside range (`i64::MIN`) and sentinel inside range (`0`, like IPV4).
+        for sentinel in [i64::MIN, 0i64] {
+            let mut array = Array::new(sentinel, &alloc);
+            let range = KeyRange { min: -16, max: 16, has_sentinel: false };
+            assert_eq!(
+                array
+                    .cover(range, true, 0, 1000, KeyForm::Word32, &alloc)
+                    .unwrap(),
+                None
+            );
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else { continue };
+                for len in [1usize, 7, 8, 9, 17, 33] {
+                    // All inside, none sentinel
+                    let inside: Vec<u64> = (0..len)
+                        .map(|i| {
+                            let v = (i as i64 % 15) + 1;
+                            v as u64
+                        })
+                        .collect();
+                    assert_eq!(
+                        dispatch(tier, FindReach { array: &array, words: &inside }),
+                        Reach::Inside,
+                        "isa={} sentinel={sentinel} len={len}",
+                        isa.name()
+                    );
+
+                    // Inside plus sentinel in last position (tests both vector and scalar tail)
+                    let mut with_null = inside.clone();
+                    with_null[len - 1] = sentinel as u64;
+                    assert_eq!(
+                        dispatch(tier, FindReach { array: &array, words: &with_null }),
+                        Reach::InsideOrNull,
+                        "isa={} sentinel={sentinel} len={len}",
+                        isa.name()
+                    );
+
+                    // Outside range
+                    let mut outside = inside.clone();
+                    outside[len / 2] = 10_000u64;
+                    assert_eq!(
+                        dispatch(tier, FindReach { array: &array, words: &outside }),
+                        Reach::Anywhere,
+                        "isa={} sentinel={sentinel} len={len}",
+                        isa.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_view_trimmed_tracks_exact_bounds_in_o1_across_growth_and_resets() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut array = Array::new(i64::MIN, &alloc);
+
+        // Empty array
+        let (v, lo, hi) = array.view_trimmed();
+        assert!(v.tickets.is_empty());
+        assert_eq!((lo, hi), (0, 0));
+
+        // Cover [100, 120] and insert sentinel only -> trimmed tickets still empty
+        let r1 = KeyRange { min: 100, max: 120, has_sentinel: true };
+        assert_eq!(
+            array
+                .cover(r1, true, 0, 1000, KeyForm::Word32, &alloc)
+                .unwrap(),
+            None
+        );
+        array.put(i64::MIN as u64, 0);
+        let (v, lo, hi) = array.view_trimmed();
+        assert!(v.tickets.is_empty());
+        assert_eq!(v.sentinel_ticket, 1);
+        assert_eq!((lo, hi), (0, 0));
+
+        // Insert keys 105 and 115
+        array.put(105u64, 1);
+        array.put(115u64, 2);
+        let (v, lo, hi) = array.view_trimmed();
+        assert_eq!((lo, hi, v.first), linear_trim(&array));
+        assert_eq!(v.tickets.len(), 11);
+        assert_eq!(v.tickets[0], 2);
+        assert_eq!(v.tickets[10], 3);
+
+        // Grow to the left (key 10 < first) -> min_touched/max_touched must shift cleanly
+        let r_left = KeyRange { min: 10, max: 10, has_sentinel: false };
+        assert_eq!(
+            array
+                .cover(r_left, false, 3, 10_000, KeyForm::Word32, &alloc)
+                .unwrap(),
+            None
+        );
+        let (v, lo, hi) = array.view_trimmed();
+        assert_eq!((lo, hi, v.first), linear_trim(&array));
+        array.put(10u64, 3);
+        let (v, lo, hi) = array.view_trimmed();
+        assert_eq!((lo, hi, v.first), linear_trim(&array));
+        assert_eq!(v.first, 10);
+        assert_eq!(v.tickets.len(), 106);
+
+        // Grow to the right (key 500)
+        let r_right = KeyRange { min: 500, max: 500, has_sentinel: false };
+        assert_eq!(
+            array
+                .cover(r_right, false, 4, 100_000, KeyForm::Word32, &alloc)
+                .unwrap(),
+            None
+        );
+        array.put(500u64, 4);
+        let (v, lo, hi) = array.view_trimmed();
+        assert_eq!((lo, hi, v.first), linear_trim(&array));
+        assert_eq!(v.first, 10);
+        assert_eq!(v.tickets.len(), 491);
+
+        // Reset clears tracked bounds
+        array.reset();
+        let (v, lo, hi) = array.view_trimmed();
+        assert!(v.tickets.is_empty());
+        assert_eq!((lo, hi), (0, 0));
     }
 }

@@ -56,6 +56,8 @@ use crate::kernel::key_rows::symbols::Symbols;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::ops::Range;
 use std::ptr;
+use std::simd::num::SimdUint;
+use std::simd::u64x8;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use symbols::{list_symbols, MAX_COMPARED};
@@ -269,6 +271,11 @@ impl KeyRows {
         keys: &[i32],
         bits: &[u64],
     ) -> KernelResult<()> {
+        if !keys.iter().all(|&k| k >= 0) {
+            return Err(KernelError::invalid(
+                "symbol index keys must be non-negative",
+            ));
+        }
         if values.is_null() {
             let rows = span.rows.clone();
             self.of_marks(span)?;
@@ -601,15 +608,106 @@ impl SimdTask for Copy<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, _: S) {
+        let n = self.output.len().min(self.rows.len());
+        let first = u64x8::splat(self.first);
         match self.direction {
             Direction::OldestFirst => {
-                for (output, row) in self.output.iter_mut().zip(self.rows) {
-                    *output = row.load(Ordering::Relaxed).wrapping_sub(self.first) as u32;
+                let (out_chunks, out_tail) = self.output[..n].as_chunks_mut::<8>();
+                let (row_chunks, row_tail) = self.rows[..n].as_chunks::<8>();
+                for (dst, src) in out_chunks.iter_mut().zip(row_chunks) {
+                    let vals = u64x8::from_array([
+                        src[0].load(Ordering::Relaxed),
+                        src[1].load(Ordering::Relaxed),
+                        src[2].load(Ordering::Relaxed),
+                        src[3].load(Ordering::Relaxed),
+                        src[4].load(Ordering::Relaxed),
+                        src[5].load(Ordering::Relaxed),
+                        src[6].load(Ordering::Relaxed),
+                        src[7].load(Ordering::Relaxed),
+                    ]);
+                    *dst = (vals - first).cast::<u32>().to_array();
+                }
+                for (dst, src) in out_tail.iter_mut().zip(row_tail) {
+                    *dst = src.load(Ordering::Relaxed).wrapping_sub(self.first) as u32;
                 }
             }
             Direction::NewestFirst => {
-                for (output, row) in self.output.iter_mut().zip(self.rows.iter().rev()) {
-                    *output = row.load(Ordering::Relaxed).wrapping_sub(self.first) as u32;
+                let (out_chunks, out_tail) = self.output[..n].as_chunks_mut::<8>();
+                let rows = &self.rows[..n];
+                let mut end = n;
+                for dst in out_chunks {
+                    end -= 8;
+                    let src = &rows[end..end + 8];
+                    let vals = u64x8::from_array([
+                        src[7].load(Ordering::Relaxed),
+                        src[6].load(Ordering::Relaxed),
+                        src[5].load(Ordering::Relaxed),
+                        src[4].load(Ordering::Relaxed),
+                        src[3].load(Ordering::Relaxed),
+                        src[2].load(Ordering::Relaxed),
+                        src[1].load(Ordering::Relaxed),
+                        src[0].load(Ordering::Relaxed),
+                    ]);
+                    *dst = (vals - first).cast::<u32>().to_array();
+                }
+                for (dst, src) in out_tail.iter_mut().zip(rows[..end].iter().rev()) {
+                    *dst = src.load(Ordering::Relaxed).wrapping_sub(self.first) as u32;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod symbol_key_validation_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn of_symbols_rejects_negative_keys() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut kr = KeyRows::new(&alloc);
+        let span = Span {
+            first: 0,
+            rows: 0..4,
+            direction: Direction::OldestFirst,
+        };
+        let vals = [0i32, 1, 2, 3];
+        for bad in [&[-1i32][..], &[0, i32::MIN][..]] {
+            // SAFETY: `vals` has 4 readable entries.
+            let err = unsafe { kr.of_symbols(span.clone(), vals.as_ptr(), bad, &[]) }.unwrap_err();
+            assert!(err.message().contains("non-negative"), "unexpected: {err}");
+        }
+    }
+
+    #[test]
+    fn copy_simd_matches_scalar_both_directions_across_tiers() {
+        use crate::kernel::simd::Isa;
+
+        let first = 1_000_000u64;
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for len in [0usize, 1, 7, 8, 9, 16, 17, 65] {
+                let rows: Vec<AtomicU64> = (0..len)
+                    .map(|i| AtomicU64::new(first + (i as u64) * 3 + 5))
+                    .collect();
+                for direction in [Direction::OldestFirst, Direction::NewestFirst] {
+                    let mut out = vec![0xDEAD_BEEFu32; len];
+                    dispatch(
+                        tier,
+                        Copy { rows: &rows, first, direction, output: &mut out },
+                    );
+                    let mut expected: Vec<u32> = (0..len).map(|i| (i as u32) * 3 + 5).collect();
+                    if direction == Direction::NewestFirst {
+                        expected.reverse();
+                    }
+                    assert_eq!(
+                        out,
+                        expected,
+                        "isa={} len={len} dir={direction:?}",
+                        isa.name()
+                    );
                 }
             }
         }

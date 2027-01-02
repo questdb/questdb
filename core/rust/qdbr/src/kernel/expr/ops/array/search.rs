@@ -321,7 +321,7 @@ fn insertion_point(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<(
                 return Ok(nulls::INT);
             };
             let line = one_dimension(&array, array_at)?;
-            let is_before = flags.is_some_and(|flags| flags.at(row) != 0);
+            let is_before = flags.is_some_and(|flags| flags.at(row) == 1);
             Ok(match search(line, values.at(row), is_before) {
                 Ok(found) => found as i32 + if is_before { 1 } else { 2 },
                 Err(point) => point as i32 + 1,

@@ -157,6 +157,27 @@ impl Arena {
         self.ahead = bytes.clamp(MIN_CHUNK, MAX_CHUNK);
     }
 
+    /// Whether `[address, address + len)` lies entirely within a live chunk owned by this arena.
+    #[inline]
+    pub fn owns(&self, address: u64, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end_addr) = address.checked_add(len as u64) else {
+            return false;
+        };
+        for chunk in self.chunks.iter() {
+            if !chunk.is_empty() {
+                let start = chunk.as_ptr() as u64;
+                let end = start + (chunk.len() * size_of::<u64>()) as u64;
+                if address >= start && end_addr <= end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The non-empty chunks by their `[start, end)` address ranges, each with its number for
     /// [`Arena::free`].
     pub fn chunks(&self) -> KernelResult<AcVec<(u64, u64, usize)>> {

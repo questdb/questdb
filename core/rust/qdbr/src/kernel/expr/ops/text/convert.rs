@@ -30,17 +30,19 @@
 
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::ops::text::kernels::{compute, compute_on, RowView};
 use crate::kernel::expr::ops::text::units::Short;
 use crate::kernel::expr::ops::text::utf::{
-    decode, decode_spelled, encode, encode_spelled, narrow, widen, DECODE_SPARE,
+    decode, decode_on, decode_spelled, encode, encode_spelled, narrow, widen, DECODE_SPARE,
     UTF8_BYTES_PER_UNIT,
 };
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op, Role};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{PerRow, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+use crate::kernel::simd::Simd as Isa;
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::of_conversions(conversion);
 
@@ -58,30 +60,57 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     Some(Op::Kernel(Kernel::new(run, false)))
 }
 
+struct VarcharToString<'a> {
+    texts: PerRow<'a, View>,
+}
+
+impl RowView for VarcharToString<'_> {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, simd: S, row: usize, arena: &mut Arena) -> Result<View, Fault> {
+        let text = self.texts.at(row);
+        if text.is_empty() {
+            return Ok(text);
+        }
+        // SAFETY: `compute_on` asks for selected rows, and the operand is a
+        // VARCHAR.
+        let bytes = unsafe { text.units::<Utf8>() };
+        if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+            return Ok(short.store::<Utf16>(arena)?);
+        }
+        let is_ascii = text.is_ascii() || bytes.is_ascii();
+        Ok(to_utf16_on(simd, bytes, is_ascii, arena)?.unwrap_or(View::NULL))
+    }
+}
+
 /// A VARCHAR as a STRING: NULL when it is no UTF-8.
 fn varchar_to_string(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = args.get(0)?;
     let texts = a.per_row::<View>(cx.rows)?;
-    compute(
-        cx,
-        a.is_scalar(),
-        out,
-        #[inline(always)]
-        |row, arena| {
-            let text = texts.at(row);
-            if text.is_empty() {
-                return Ok(text);
-            }
-            // SAFETY: `compute` asks for selected rows, and the operand is a
-            // VARCHAR.
-            let bytes = unsafe { text.units::<Utf8>() };
-            if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
-                return Ok(short.store::<Utf16>(arena)?);
-            }
-            let is_ascii = text.is_ascii() || bytes.is_ascii();
-            Ok(to_utf16(bytes, is_ascii, arena)?.unwrap_or(View::NULL))
-        },
-    )
+    compute_on(cx, a.is_scalar(), out, VarcharToString { texts })
+}
+
+/// `bytes` as a STRING using an already-dispatched SIMD tier token `simd`,
+/// or `None` when they are no UTF-8.
+#[inline(always)]
+fn to_utf16_on<S: Isa>(
+    simd: S,
+    bytes: &[u8],
+    is_ascii: bool,
+    arena: &mut Arena,
+) -> KernelResult<Option<View>> {
+    let size = (bytes.len() + DECODE_SPARE) * 2;
+    let target = arena.reserve(size, 1)?.as_chunks_mut::<2>().0;
+    let len = if is_ascii {
+        widen(bytes, &mut target[..bytes.len()]);
+        bytes.len()
+    } else {
+        match decode_on(simd, bytes, target) {
+            Some(len) => len,
+            None => return Ok(None),
+        }
+    };
+    let units = arena.commit(len * 2)?.as_chunks::<2>().0;
+    View::text::<Utf16>(units, is_ascii).map(Some)
 }
 
 /// `bytes` as a STRING, or `None` when they are no UTF-8.

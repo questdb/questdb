@@ -37,12 +37,12 @@ use crate::kernel::expr::ops::decimal::text::{DecimalTexts, WIDE_ROOM};
 use crate::kernel::expr::ops::text::format::{float, integer, ipv4, ReadTexts, NUMBER_ROOM};
 use crate::kernel::expr::ops::text::number::boolean_text;
 use crate::kernel::expr::ops::text::units::{copy_units, Ascii, Short, SHORT};
-use crate::kernel::expr::ops::text::utf::{decode, widen};
+use crate::kernel::expr::ops::text::utf::{decode_on, widen};
 use crate::kernel::expr::ops::{conversion, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Scope};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::{Sel, Value, Vector};
+use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 use crate::kernel::expr::view::{Utf16, Utf8, View, MAX_TEXT_LEN};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 
@@ -198,26 +198,68 @@ struct Rows<'a> {
     units: &'a mut [[u8; 2]],
 }
 
+/// Writes one operand's contribution for a row inside [`Append`]'s `SimdTask`.
+trait RowWrite {
+    fn write<S: Isa>(&self, simd: S, row: usize, to: &mut [[u8; 2]]) -> (usize, bool);
+}
+
+impl<F: Fn(usize, &mut [[u8; 2]]) -> (usize, bool)> RowWrite for F {
+    #[inline(always)]
+    fn write<S: Isa>(&self, _: S, row: usize, to: &mut [[u8; 2]]) -> (usize, bool) {
+        self(row, to)
+    }
+}
+
+struct WriteVarchar<'a> {
+    texts: PerRow<'a, View>,
+}
+
+impl RowWrite for WriteVarchar<'_> {
+    #[inline(always)]
+    fn write<S: Isa>(&self, simd: S, row: usize, to: &mut [[u8; 2]]) -> (usize, bool) {
+        let text = self.texts.at(row);
+        // SAFETY: the loop asks for selected rows of a VARCHAR.
+        let bytes = unsafe { text.units::<Utf8>() };
+        if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+            short.write::<Utf16>(to);
+            return (bytes.len(), true);
+        }
+        let Some(to) = to.get_mut(..bytes.len()) else {
+            return (0, true);
+        };
+        if text.is_ascii() || bytes.is_ascii() {
+            widen(bytes, to);
+            return (bytes.len(), true);
+        }
+        // a text that is no UTF-8 is NULL as a STRING
+        (decode_on(simd, bytes, to).unwrap_or(0), false)
+    }
+}
+
 impl Rows<'_> {
     /// Appends to each row the text `write` writes for it into the slice it
     /// gets, which starts at the end of the row's text and holds its room and
     /// [`SHORT`] units at least. `write` returns the units and whether they are
     /// ASCII for certain.
     fn append(self, write: impl Fn(usize, &mut [[u8; 2]]) -> (usize, bool)) -> KernelResult<()> {
+        self.append_on(write)
+    }
+
+    fn append_on(self, write: impl RowWrite) -> KernelResult<()> {
         dispatch(self.tier, Append { rows: self, write })
     }
 }
 
-struct Append<'a, F> {
+struct Append<'a, W> {
     rows: Rows<'a>,
-    write: F,
+    write: W,
 }
 
-impl<F: Fn(usize, &mut [[u8; 2]]) -> (usize, bool)> SimdTask for Append<'_, F> {
+impl<W: RowWrite> SimdTask for Append<'_, W> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
         let Self { rows: Rows { sel, views, units, .. }, write } = self;
         sel.for_each(
             #[inline(always)]
@@ -225,7 +267,7 @@ impl<F: Fn(usize, &mut [[u8; 2]]) -> (usize, bool)> SimdTask for Append<'_, F> {
                 let text = views[row];
                 let end = text.address() as usize + text.len();
                 if let Some(to) = units.get_mut(end..) {
-                    let (len, is_ascii) = write(row, to);
+                    let (len, is_ascii) = write.write(simd, row, to);
                     views[row] = View::from_parts(
                         text.len() + len,
                         text.is_ascii() & is_ascii,
@@ -279,27 +321,7 @@ fn append(rows: Rows, cx: &Cx, args: &Args, index: usize) -> KernelResult<()> {
         }
         tag::VARCHAR => {
             let texts = a.per_row::<View>(cx.rows)?;
-            rows.append(
-                #[inline(always)]
-                |row, to| {
-                    let text = texts.at(row);
-                    // SAFETY: the loop asks for selected rows of a VARCHAR.
-                    let bytes = unsafe { text.units::<Utf8>() };
-                    if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
-                        short.write::<Utf16>(to);
-                        return (bytes.len(), true);
-                    }
-                    let Some(to) = to.get_mut(..bytes.len()) else {
-                        return (0, true);
-                    };
-                    if text.is_ascii() || bytes.is_ascii() {
-                        widen(bytes, to);
-                        return (bytes.len(), true);
-                    }
-                    // a text that is no UTF-8 is NULL as a STRING
-                    (decode(bytes, to).unwrap_or(0), false)
-                },
-            )
+            rows.append_on(WriteVarchar { texts })
         }
         tag::CHAR => {
             let chars = a.per_row::<u16>(cx.rows)?;
@@ -328,7 +350,7 @@ fn append(rows: Rows, cx: &Cx, args: &Args, index: usize) -> KernelResult<()> {
             cx,
             a,
             #[inline(always)]
-            |value: u8| Some(boolean_text(value != 0)),
+            |value: u8| Some(boolean_text(value == 1)),
         ),
         tag::BYTE => append_values(
             rows,

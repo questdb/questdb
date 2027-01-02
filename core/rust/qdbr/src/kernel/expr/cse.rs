@@ -114,6 +114,7 @@ pub struct Cse {
     is_cross_conjunct: AcVec<bool>,
     /// Number of duplicate occurrences eligible to reuse a slot value
     /// (`total_members - slot_count`).
+    #[cfg(test)]
     eliminated: usize,
 }
 
@@ -123,6 +124,7 @@ impl Cse {
             slot_of: AcVec::new_in(allocator.clone()),
             producers: AcVec::new_in(allocator.clone()),
             is_cross_conjunct: AcVec::new_in(allocator),
+            #[cfg(test)]
             eliminated: 0,
         }
     }
@@ -137,6 +139,7 @@ impl Cse {
         self.producers.len()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub fn eliminated_count(&self) -> usize {
         self.eliminated
@@ -253,8 +256,17 @@ fn build_slots(program: &Program, val_ids: &[u32], allocator: &QdbAllocator) -> 
         return Ok(Cse::empty(allocator.clone()));
     }
 
+    #[cfg(test)]
     let eliminated = total_members.saturating_sub(producers.len());
-    Ok(Cse { slot_of, producers, is_cross_conjunct, eliminated })
+    #[cfg(not(test))]
+    let _ = total_members;
+    Ok(Cse {
+        slot_of,
+        producers,
+        is_cross_conjunct,
+        #[cfg(test)]
+        eliminated,
+    })
 }
 
 /// Computes per-instruction purity (packed in [`IMPURE_BIT`]) and canonical value

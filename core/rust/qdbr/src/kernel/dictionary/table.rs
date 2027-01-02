@@ -88,6 +88,8 @@ pub struct Table {
     next: AtomicPtr<Table>,
     /// The blocks threads took to move them.
     taken: AtomicUsize,
+    /// The blocks that finished moving to `next`.
+    moved: AtomicUsize,
 }
 
 /// The slots of a table for the loops over many texts, which keep this in registers: they
@@ -112,6 +114,7 @@ impl Table {
                 bits,
                 next: AtomicPtr::new(null_mut()),
                 taken: AtomicUsize::new(0),
+                moved: AtomicUsize::new(0),
             },
             allocator.clone(),
         )?;
@@ -260,7 +263,7 @@ impl Table {
             let block = self.taken.fetch_add(1, Ordering::Relaxed);
             if block < blocks {
                 self.move_block(block, next);
-                return false;
+                return self.moved.load(Ordering::Acquire) == blocks;
             }
         }
         for block in 0..blocks {
@@ -296,7 +299,9 @@ impl Table {
                 next.copy(*hash, *word);
             }
         }
-        self.has_moved(block).store(1, Ordering::Release);
+        if self.has_moved(block).swap(1, Ordering::AcqRel) == 0 {
+            self.moved.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Freezes a slot unless it has an entry, and returns what it holds from now on.

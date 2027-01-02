@@ -37,7 +37,7 @@ use std::mem::transmute;
 use std::simd::num::{SimdFloat, SimdInt};
 use std::simd::{
     f32x16, f64x8, i16x32, i16x8, i32x16, i32x4, i64x8, mask32x16, mask64x8, u16x32, u32x16, u64x8,
-    u8x16, u8x64, Mask,
+    u8x16, u8x32, u8x64, Mask,
 };
 
 #[derive(Clone, Copy)]
@@ -247,6 +247,19 @@ impl Simd for Neon {
             }
         }
         values
+    }
+
+    #[inline(always)]
+    fn shuffle_256(self, tables: u8x32, indexes: u8x32) -> u8x32 {
+        // SAFETY: 32 bytes are two registers of any bits; register-only NEON arithmetic.
+        unsafe {
+            let tables: [uint8x16_t; 2] = transmute(tables);
+            let indexes: [uint8x16_t; 2] = transmute(indexes);
+            transmute([
+                vqtbl1q_u8(tables[0], indexes[0]),
+                vqtbl1q_u8(tables[1], indexes[1]),
+            ])
+        }
     }
 
     #[inline(always)]
@@ -1018,71 +1031,67 @@ impl Simd for Neon {
         // SAFETY: NEON is mandatory on AArch64; loads stay within `values`.
         unsafe {
             let sent_v = vdupq_n_s64(sentinel);
-            if *has_seen_sentinel {
-                let mut i = 0;
-                while i + 4 <= values.len() {
-                    let v0 = vld1q_s64(values.as_ptr().add(i));
-                    let v1 = vld1q_s64(values.as_ptr().add(i + 2));
-                    let all_sent = vandq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
-                    if vminvq_u32(vreinterpretq_u32_u64(all_sent)) != u32::MAX {
-                        return false;
-                    }
-                    i += 4;
+            let mut i = 0usize;
+            if !*has_seen_sentinel {
+                if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                    return false;
                 }
-                return is_non_decreasing_i64_scalar(
-                    &values[i..],
-                    sentinel,
-                    prev,
-                    has_seen_sentinel,
-                );
-            }
-            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
-                return false;
-            }
-            let mut i = 1usize;
-            if *has_seen_sentinel {
-                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
-            }
-            let mut last = prev.unwrap_or(i64::MIN);
-            let mut last_v = vdupq_n_s64(last);
-            while i + 4 <= values.len() {
-                let v0 = vld1q_s64(values.as_ptr().add(i));
-                let v1 = vld1q_s64(values.as_ptr().add(i + 2));
-                let has_sent = vorrq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
-                if vmaxvq_u32(vreinterpretq_u32_u64(has_sent)) != 0 {
-                    *prev = Some(last);
-                    if !is_non_decreasing_i64_scalar(
-                        &values[i..i + 4],
-                        sentinel,
-                        prev,
-                        has_seen_sentinel,
-                    ) {
-                        return false;
+                i = 1;
+                if !*has_seen_sentinel {
+                    let mut last = prev.unwrap_or(i64::MIN);
+                    let mut last_v = vdupq_n_s64(last);
+                    while i + 4 <= values.len() {
+                        let v0 = vld1q_s64(values.as_ptr().add(i));
+                        let v1 = vld1q_s64(values.as_ptr().add(i + 2));
+                        let has_sent = vorrq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
+                        if vmaxvq_u32(vreinterpretq_u32_u64(has_sent)) != 0 {
+                            *prev = Some(last);
+                            if !is_non_decreasing_i64_scalar(
+                                &values[i..i + 4],
+                                sentinel,
+                                prev,
+                                has_seen_sentinel,
+                            ) {
+                                return false;
+                            }
+                            i += 4;
+                            if *has_seen_sentinel {
+                                break;
+                            }
+                            last = prev.unwrap_or(i64::MIN);
+                            last_v = vdupq_n_s64(last);
+                            continue;
+                        }
+                        let p0 = vextq_s64::<1>(last_v, v0);
+                        let p1 = vextq_s64::<1>(v0, v1);
+                        let fell = vorrq_u64(vcgtq_s64(p0, v0), vcgtq_s64(p1, v1));
+                        if vmaxvq_u32(vreinterpretq_u32_u64(fell)) != 0 {
+                            return false;
+                        }
+                        last_v = v1;
+                        last = vgetq_lane_s64::<1>(v1);
+                        i += 4;
                     }
-                    i += 4;
-                    if *has_seen_sentinel {
-                        return self.is_non_decreasing_i64(
+                    if !*has_seen_sentinel {
+                        *prev = Some(last);
+                        return is_non_decreasing_i64_scalar(
                             &values[i..],
                             sentinel,
                             prev,
                             has_seen_sentinel,
                         );
                     }
-                    last = prev.unwrap_or(i64::MIN);
-                    last_v = vdupq_n_s64(last);
-                    continue;
                 }
-                let p0 = vextq_s64::<1>(last_v, v0);
-                let p1 = vextq_s64::<1>(v0, v1);
-                let fell = vorrq_u64(vcgtq_s64(p0, v0), vcgtq_s64(p1, v1));
-                if vmaxvq_u32(vreinterpretq_u32_u64(fell)) != 0 {
+            }
+            while i + 4 <= values.len() {
+                let v0 = vld1q_s64(values.as_ptr().add(i));
+                let v1 = vld1q_s64(values.as_ptr().add(i + 2));
+                let all_sent = vandq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
+                if vminvq_u32(vreinterpretq_u32_u64(all_sent)) != u32::MAX {
                     return false;
                 }
-                last_v = v1;
-                last = vgetq_lane_s64::<1>(v1);
                 i += 4;
             }
-            *prev = Some(last);
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }

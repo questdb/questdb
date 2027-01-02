@@ -38,8 +38,15 @@ use crate::kernel::held::{make, size, values_at, Held};
 use crate::kernel::key_rows::{elias_fano, list_symbols, KeyRows, Span};
 use crate::kernel::simd::{Tier, WORD};
 use std::ptr;
+use std::sync::OnceLock;
 
 const CONTEXT: &str = "native index read";
+
+#[inline(always)]
+fn cached_tier() -> Tier {
+    static TIER: OnceLock<Tier> = OnceLock::new();
+    *TIER.get_or_init(Tier::detect)
+}
 
 /// What Java holds: the rows, and at the address of the handle the span that Java writes for them.
 #[repr(C)]
@@ -290,7 +297,7 @@ pub extern "C" fn qdb_key_rows_list_symbols(
             return Err(KernelError::invalid("symbol key range overflows"));
         }
         let output = slice_at_mut(output, count, "output")?;
-        let (next, listed) = list_symbols(Tier::detect(), keys, first, from, output);
+        let (next, listed) = list_symbols(cached_tier(), keys, first, from, output);
         Ok((next as i64) << 32 | listed as i64)
     };
     call(CONTEXT, run)
@@ -303,7 +310,7 @@ pub extern "C" fn qdb_ef_decode_all(src: *const u8, max_values: i64, dest: *mut 
     // SAFETY: caller passes valid native buffers for the duration of the call.
     let run = || unsafe {
         let max_values = size(max_values, "max values")?;
-        elias_fano::decode_all(Tier::detect(), src, max_values, dest)
+        elias_fano::decode_all(cached_tier(), src, max_values, dest)
     };
     read(CONTEXT, run)
 }
@@ -342,7 +349,7 @@ pub extern "C" fn qdb_ef_decode_chunk(
         let max_words = size(max_words, "max words")?;
         let capacity = size(capacity, "capacity")?;
         let (next_word_idx, decoded_count) = elias_fano::decode_chunk(
-            Tier::detect(),
+            cached_tier(),
             low,
             low_bytes,
             high,

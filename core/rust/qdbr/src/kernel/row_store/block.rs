@@ -701,7 +701,7 @@ impl RowBuffer {
     #[inline(always)]
     pub fn add_nonzero(&mut self, stride: usize) -> KernelResult<*mut u8> {
         debug_assert!(stride > 0);
-        if self.next == self.end {
+        if (self.end as usize).wrapping_sub(self.next as usize) < stride {
             self.grow(stride, 1)?;
         }
         let row = self.next;
@@ -726,7 +726,7 @@ impl RowBuffer {
             return Err(KernelError::invalid("row buffer stride must not be zero"));
         }
         while !rows.is_empty() {
-            if self.next == self.end {
+            if (self.end as usize).wrapping_sub(self.next as usize) < stride {
                 self.grow(stride, rows.len())?;
             }
             let room = (self.end as usize - self.next as usize) / stride;
@@ -1782,6 +1782,43 @@ mod tests {
         let mut runs = AcVec::new_in(alloc.clone());
         assert!(buffer.runs(0, &mut runs).is_err());
         drop((runs, buffer));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn add_nonzero_and_add_each_grow_when_remaining_bytes_below_stride() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut buffer = RowBuffer::new(&alloc);
+        // Reserve one 64-byte line, leaving a multiple-of-64 chunk; consume until < 24 bytes remain
+        // using a 40-byte stride, then call `add_nonzero(24)` and `add_each(24, ...)`.
+        let _ = buffer.add_line_64().unwrap();
+        let rem = (buffer.end as usize).wrapping_sub(buffer.next as usize);
+        if rem >= 40 {
+            let consume = rem - 16;
+            let _ = buffer.add_run(1, consume).unwrap();
+        }
+        // Fewer than 24 bytes remain in the active chunk, yet `next != end`.
+        assert!((buffer.end as usize).wrapping_sub(buffer.next as usize) < 24);
+        assert_ne!(buffer.next, buffer.end);
+
+        let ptr = buffer.add_nonzero(24).unwrap();
+        assert!(!ptr.is_null());
+        assert!(buffer.next <= buffer.end);
+
+        // Repeat the < stride tail condition for `add_each`.
+        let rem = (buffer.end as usize).wrapping_sub(buffer.next as usize);
+        if rem >= 24 {
+            let _ = buffer.add_run(1, rem - 8).unwrap();
+        }
+        assert!((buffer.end as usize).wrapping_sub(buffer.next as usize) < 24);
+        assert_ne!(buffer.next, buffer.end);
+        let mut addrs = [0u64; 4];
+        buffer.add_each(24, &mut addrs).unwrap();
+        assert!(addrs.iter().all(|&a| a != 0));
+        assert!(buffer.next <= buffer.end);
+
+        drop((buffer, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

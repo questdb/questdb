@@ -73,7 +73,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::mem::{size_of, transmute, MaybeUninit};
 use std::simd::num::SimdUint;
-use std::simd::{simd_swizzle, u16x8, u32x4, u32x8, u64x2, u64x8, u8x16, u8x64, u8x8};
+use std::simd::{simd_swizzle, u16x8, u32x8, u64x4, u64x8, u8x16, u8x32, u8x64, u8x8};
 
 /// Leading 4-byte sentinel identifying an Elias-Fano encoded posting list (`0x8000_0000`).
 pub const EF_FORMAT_SENTINEL: i32 = i32::MIN;
@@ -1292,16 +1292,22 @@ impl LowFlusher for FlushBitsLe7 {
         };
         let shift_l = u64x8::splat(bits_l as u64);
         let mask32 = u32x8::splat(self.mask);
+        let idx32: u8x32 = simd_swizzle!(
+            self.idx_lo,
+            self.idx_hi,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]
+        );
         let mut i = 0usize;
         // SAFETY: for `g < safe_groups`, `base_byte + g * L + 8 <= low_bytes`.
         unsafe {
             let mut p = low.add(base_byte);
             for _ in 0..safe_groups {
                 let word = p.cast::<u64>().read_unaligned();
-                let bytes: u8x16 = transmute(u64x2::from_array([word, 0]));
-                let lo32: u32x4 = transmute(simd.shuffle(bytes, self.idx_lo));
-                let hi32: u32x4 = transmute(simd.shuffle(bytes, self.idx_hi));
-                let raw32: u32x8 = simd_swizzle!(lo32, hi32, [0, 1, 2, 3, 4, 5, 6, 7]);
+                let tables: u8x32 = transmute(u64x4::from_array([word, 0, word, 0]));
+                let raw32: u32x8 = transmute(simd.shuffle_256(tables, idx32));
                 let low32 = (raw32 >> self.shifts) & mask32;
                 let highs = high_tile.add(i).cast::<u64x8>().read();
                 let merged = (highs << shift_l) | low32.cast::<u64>();
@@ -1354,15 +1360,29 @@ impl LowFlusher for FlushBits9To15 {
         };
         let shift_l = u64x8::splat(bits_l as u64);
         let mask32 = u32x8::splat(self.mask);
+        let idx32: u8x32 = simd_swizzle!(
+            self.idx_lo,
+            self.idx_hi,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]
+        );
         let mut i = 0usize;
         // SAFETY: for `g < safe_groups`, `base_byte + g * L + 16 <= low_bytes`.
         unsafe {
             let mut p = low.add(base_byte);
             for _ in 0..safe_groups {
                 let bytes = p.cast::<u8x16>().read_unaligned();
-                let lo32: u32x4 = transmute(simd.shuffle(bytes, self.idx_lo));
-                let hi32: u32x4 = transmute(simd.shuffle(bytes, self.idx_hi));
-                let raw32: u32x8 = simd_swizzle!(lo32, hi32, [0, 1, 2, 3, 4, 5, 6, 7]);
+                let tables: u8x32 = simd_swizzle!(
+                    bytes,
+                    bytes,
+                    [
+                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+                    ]
+                );
+                let raw32: u32x8 = transmute(simd.shuffle_256(tables, idx32));
                 let low32 = (raw32 >> self.shifts) & mask32;
                 let highs = high_tile.add(i).cast::<u64x8>().read();
                 let merged = (highs << shift_l) | low32.cast::<u64>();
@@ -1417,6 +1437,14 @@ impl LowFlusher for FlushBits17To25 {
         };
         let shift_l = u64x8::splat(bits_l as u64);
         let mask32 = u32x8::splat(self.mask);
+        let idx32: u8x32 = simd_swizzle!(
+            self.idx_lo,
+            self.idx_hi,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]
+        );
         let mid_byte = self.mid_byte;
         let mut i = 0usize;
         // SAFETY: for `g < safe_groups`, `base_byte + g * L + mid_byte + 16 <= low_bytes`.
@@ -1425,9 +1453,15 @@ impl LowFlusher for FlushBits17To25 {
             for _ in 0..safe_groups {
                 let bytes_lo = p.cast::<u8x16>().read_unaligned();
                 let bytes_hi = p.add(mid_byte).cast::<u8x16>().read_unaligned();
-                let lo32: u32x4 = transmute(simd.shuffle(bytes_lo, self.idx_lo));
-                let hi32: u32x4 = transmute(simd.shuffle(bytes_hi, self.idx_hi));
-                let raw32: u32x8 = simd_swizzle!(lo32, hi32, [0, 1, 2, 3, 4, 5, 6, 7]);
+                let tables: u8x32 = simd_swizzle!(
+                    bytes_lo,
+                    bytes_hi,
+                    [
+                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+                    ]
+                );
+                let raw32: u32x8 = transmute(simd.shuffle_256(tables, idx32));
                 let low32 = (raw32 >> self.shifts) & mask32;
                 let highs = high_tile.add(i).cast::<u64x8>().read();
                 let merged = (highs << shift_l) | low32.cast::<u64>();
@@ -2617,5 +2651,20 @@ mod tests {
             ),
             FAILED
         );
+    }
+
+    #[test]
+    fn shuffle_256_flushers_match_oracle_for_all_widths_1_to_25_across_tiers() {
+        for bits_l in 1u32..=25 {
+            let mask = (1u64 << bits_l) - 1;
+            let mut cur = 0u64;
+            let mut values = Vec::with_capacity(531);
+            for i in 0u64..531 {
+                let delta = ((i.wrapping_mul(2_654_435_761) >> 7) & mask).max(1);
+                cur = cur.saturating_add(delta);
+                values.push(cur);
+            }
+            assert_decode_all_matches_every_tier(&values, bits_l);
+        }
     }
 }

@@ -60,9 +60,9 @@ use crate::kernel::expr::prepared::{
 use crate::kernel::expr::program::{flags, Context, Program, RawInstr};
 use crate::kernel::expr::registry::{self, declared_type, Args, Conversion, Cx, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::{Vector, MAX_WIDTH};
+use crate::kernel::expr::vector::{PerRow, Sel, Vector, MAX_WIDTH};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, LEN_MASK};
-use crate::kernel::simd::Simd as Isa;
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
 use regex_automata::{MatchKind, Span as RegexSpan};
 use std::marker::PhantomData;
@@ -727,34 +727,85 @@ impl PreparedKernel for MultiContainsMatch {
         _: &mut DictBitCache,
         out: &mut Vector,
     ) -> KernelResult<()> {
+        struct MultiContainsTask<'a> {
+            needles: &'a [Needle<Utf8>],
+            prefilter: Option<&'a MultiPrefilter>,
+            min_len: usize,
+            views: PerRow<'a, View>,
+            is_scalar: bool,
+            rows: usize,
+            sel: Sel<'a>,
+            out: &'a mut Vector,
+        }
+
+        impl SimdTask for MultiContainsTask<'_> {
+            type Output = KernelResult<()>;
+
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+                let Self {
+                    needles,
+                    prefilter,
+                    min_len,
+                    views,
+                    is_scalar,
+                    rows,
+                    sel,
+                    out,
+                } = self;
+                let test = #[inline(always)]
+                |row: usize| -> u8 {
+                    let view = views.at(row);
+                    if view.is_null() {
+                        return 0;
+                    }
+                    // SAFETY: argument 0 is VARCHAR.
+                    let bytes = unsafe { view.units::<Utf8>() };
+                    if bytes.len() < min_len {
+                        return 0;
+                    }
+                    if let Some(pf) = prefilter {
+                        if pf
+                            .find(bytes, RegexSpan { start: 0, end: bytes.len() })
+                            .is_none()
+                        {
+                            return 0;
+                        }
+                    }
+                    for n in needles {
+                        if n.find_on(simd, bytes, 0).is_some() {
+                            return 1;
+                        }
+                    }
+                    0
+                };
+                if is_scalar {
+                    return out.set_scalar(test(0));
+                }
+                let out_slice = out.dense::<u8>(rows)?;
+                sel.for_each(
+                    #[inline(always)]
+                    |row| out_slice[row] = test(row),
+                );
+                Ok(())
+            }
+        }
+
         let values = args.get(0)?;
         let views = values.per_row::<View>(cx.rows)?;
-        let test = |row: usize| -> u8 {
-            let view = views.at(row);
-            if view.is_null() {
-                return 0;
-            }
-            // SAFETY: argument 0 is VARCHAR.
-            let bytes = unsafe { view.units::<Utf8>() };
-            if bytes.len() < self.min_len {
-                return 0;
-            }
-            if let Some(pf) = &self.prefilter {
-                if pf
-                    .find(bytes, RegexSpan { start: 0, end: bytes.len() })
-                    .is_none()
-                {
-                    return 0;
-                }
-            }
-            self.needles.iter().any(|n| n.find(bytes, 0).is_some()) as u8
-        };
-        if values.is_scalar() {
-            return out.set_scalar(test(0));
-        }
-        let out_slice = out.dense::<u8>(cx.rows)?;
-        cx.sel.for_each(|row| out_slice[row] = test(row));
-        Ok(())
+        dispatch(
+            cx.tier,
+            MultiContainsTask {
+                needles: &self.needles,
+                prefilter: self.prefilter.as_ref(),
+                min_len: self.min_len,
+                views,
+                is_scalar: values.is_scalar(),
+                rows: cx.rows,
+                sel: cx.sel,
+                out,
+            },
+        )
     }
 
     unsafe fn run_on(

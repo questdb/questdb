@@ -821,7 +821,8 @@ fn to_double(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let power = vectors::power(scale);
     let null = f64::from_bits(nulls::DOUBLE_BITS);
     let fuses = vectors::fuses(cx.tier);
-    in_class!(args.get(0)?.width(), T => {
+    let width = args.get(0)?.width();
+    in_class!(width, T => {
         let by_row = {
             #[inline(always)]
             move |[a]: [T; 1]| {
@@ -835,7 +836,7 @@ fn to_double(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         if power.is_nan() {
             return compute_rows::<T, f64, 1>(cx, [a], out, by_row);
         }
-        if a.width() <= 8 && fuses {
+        if width <= 8 && scale <= 18 && fuses {
             return compute_all::<i64, f64, 1>(
                 cx,
                 [a],
@@ -906,4 +907,65 @@ fn to_float(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             by_row,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::{fixed, state_on, values, Writer};
+    use crate::kernel::simd::Tier;
+
+    #[test]
+    fn decimal128_near_i64_max_casts_to_exact_double() {
+        let tas = TestAllocatorState::new();
+        let cases: &[(i128, u32, u32, &str)] = &[
+            (9_223_372_036_854_775_679, 19, 1, "922337203685477567.9"),
+            (9_223_372_036_854_775_625, 19, 4, "922337203685477.5625"),
+            (9_223_372_036_854_775_579, 19, 18, "9.223372036854775579"),
+            (1, 20, 19, "0.0000000000000000001"),
+        ];
+        for &(unscaled, precision, scale, text) in cases {
+            let expected: f64 = text.parse().unwrap();
+            assert_eq!(
+                double_of(I256::of_i128(unscaled), scale).to_bits(),
+                expected.to_bits(),
+                "{text}"
+            );
+            let ty = SqlType::decimal(precision, scale);
+            let words: [u64; 2] = [(unscaled >> 64) as u64, unscaled as u64];
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&words[0].to_ne_bytes());
+            raw[8..].copy_from_slice(&words[1].to_ne_bytes());
+
+            // 1. Scalar constant DECIMAL128 -> DOUBLE (used to hit `a.width() <= 8`!).
+            let mut w_scalar = Writer::default();
+            let c = w_scalar.constant(ty, &raw);
+            let cast = w_scalar.call("CAST", SqlType::DOUBLE, &[c]);
+            w_scalar.root(cast);
+            let mut s = state_on(&w_scalar, Tier::detect(), &tas);
+            s.open().unwrap();
+            // SAFETY: no column inputs.
+            unsafe { s.evaluate(&[], 4) }.unwrap();
+            let out = values::<f64>(&s.outputs()[0], 4);
+            for &v in &out {
+                assert_eq!(v.to_bits(), expected.to_bits(), "scalar {text}: got {v}");
+            }
+
+            // 2. Dense column DECIMAL128 -> DOUBLE.
+            let mut w_col = Writer::default();
+            let col = w_col.column(0, ty);
+            let cast = w_col.call("CAST", SqlType::DOUBLE, &[col]);
+            w_col.root(cast);
+            let mut s = state_on(&w_col, Tier::detect(), &tas);
+            s.open().unwrap();
+            let col_data = [words; 8];
+            // SAFETY: `col_data` outlives `evaluate`.
+            unsafe { s.evaluate(&[fixed(ty, &col_data)], col_data.len()) }.unwrap();
+            let out = values::<f64>(&s.outputs()[0], col_data.len());
+            for &v in &out {
+                assert_eq!(v.to_bits(), expected.to_bits(), "dense {text}: got {v}");
+            }
+        }
+    }
 }

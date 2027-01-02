@@ -41,14 +41,17 @@ use crate::kernel::expr::ops::text::kernels::{
     heads, is_ascii, is_null, keys, longer_than, settle, Views,
 };
 use crate::kernel::expr::ops::text::utf::{equal_bytes, equal_encodings};
+use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, KEY_MASK};
 use crate::kernel::hash::hash_var;
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 use std::array::from_fn;
 use std::marker::PhantomData;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::{Mask, Select, Simd};
+use std::simd::{mask8x64, u8x64, Mask, Select, Simd};
 
 /// The lanes of a vector of 64-bit values.
 pub type Lanes = Mask<i64, LANES>;
@@ -287,6 +290,91 @@ impl LongSet {
             Self::Table(set) => set.contains(keys),
         }
     }
+
+    /// Probes a dense `Sel::All` `LONG` key vector using register-resident `Simd::reg_bitset_u64_64`
+    /// when `self` is a `Bitmap` fitting in the active tier's bitset registers.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to the general path.
+    pub fn try_probe_reg_bitset(
+        &self,
+        cx: &Cx,
+        keys: &Vector,
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        let Self::Bitmap { min, max_diff, words } = self else {
+            return Ok(false);
+        };
+        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+            return Ok(false);
+        }
+        let word_count = (*max_diff as usize >> 6) + 1;
+        if word_count > 16
+            || word_count * 64 > cx.tier.reg_bitset_max_bits()
+            || word_count > words.len()
+        {
+            return Ok(false);
+        }
+        let mut table = [0u64; 16];
+        table[..word_count].copy_from_slice(&words[..word_count]);
+        let src = keys.values::<i64>()?;
+        let dst = out.dense::<u8>(cx.rows)?;
+        let n = src.len().min(dst.len());
+        struct Task<'a> {
+            table: &'a [u64; 16],
+            word_count: usize,
+            min: u64,
+            max_diff: u64,
+            src: &'a [i64],
+            dst: &'a mut [u8],
+        }
+        impl SimdTask for Task<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) {
+                let Self { table, word_count, min, max_diff, src, dst } = self;
+                let min_v = Simd::<u64, 8>::splat(min);
+                let max_v = Simd::<u64, 8>::splat(max_diff);
+                let (src_chunks, src_tail) = src.as_chunks::<64>();
+                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<64>();
+                for (chunk, out_chunk) in src_chunks.iter().zip(dst_chunks) {
+                    let mut d = [Simd::<u64, 8>::splat(0); 8];
+                    let mut valid_mask = 0u64;
+                    for g in 0..8 {
+                        let diff = Simd::<i64, 8>::from_slice(&chunk[g * 8..(g + 1) * 8])
+                            .cast::<u64>()
+                            - min_v;
+                        valid_mask |= diff.simd_le(max_v).to_bitmask() << (g * 8);
+                        d[g] = diff;
+                    }
+                    let hits = if valid_mask == 0 {
+                        0u64
+                    } else {
+                        simd.reg_bitset_u64_64(table, word_count, &d, valid_mask)
+                    };
+                    *out_chunk = mask8x64::from_bitmask(hits)
+                        .select(u8x64::splat(1), u8x64::splat(0))
+                        .to_array();
+                }
+                for (&k, o) in src_tail.iter().zip(dst_tail) {
+                    let diff = (k as u64).wrapping_sub(min);
+                    *o = (diff <= max_diff
+                        && ((table[(diff >> 6) as usize] >> (diff & 63)) & 1) != 0)
+                        as u8;
+                }
+            }
+        }
+        dispatch(
+            cx.tier,
+            Task {
+                table: &table,
+                word_count,
+                min: *min as u64,
+                max_diff: *max_diff,
+                src: &src[..n],
+                dst: &mut dst[..n],
+            },
+        );
+        Ok(true)
+    }
 }
 
 /// Compact 32-bit membership set for `INT` and `IPV4` (`> MAX_LISTED` elements), avoiding 64-bit
@@ -419,6 +507,93 @@ impl IntSet {
             }
         }
     }
+
+    /// Probes a dense `Sel::All` `INT`/`IPV4` key vector using register-resident
+    /// `Simd::reg_bitset_u32_64` when `self` is a `Bitmap` fitting in the active tier's registers.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to the general path.
+    pub fn try_probe_reg_bitset(
+        &self,
+        cx: &Cx,
+        keys: &Vector,
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        let Self::Bitmap { min, max_diff, words } = self else {
+            return Ok(false);
+        };
+        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+            return Ok(false);
+        }
+        let word_count = (*max_diff as usize >> 6) + 1;
+        if word_count > 16 || word_count * 64 > cx.tier.reg_bitset_max_bits() {
+            return Ok(false);
+        }
+        let mut table = [0u64; 16];
+        for (i, &w) in words.iter().enumerate() {
+            let dst = i >> 1;
+            if dst < word_count {
+                table[dst] |= (w as u64) << ((i & 1) * 32);
+            }
+        }
+        let src = keys.values::<i32>()?;
+        let dst = out.dense::<u8>(cx.rows)?;
+        let n = src.len().min(dst.len());
+        struct Task<'a> {
+            table: &'a [u64; 16],
+            word_count: usize,
+            min: u32,
+            max_diff: u32,
+            src: &'a [i32],
+            dst: &'a mut [u8],
+        }
+        impl SimdTask for Task<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) {
+                let Self { table, word_count, min, max_diff, src, dst } = self;
+                let min_v = Simd::<u32, 16>::splat(min);
+                let max_v = Simd::<u32, 16>::splat(max_diff);
+                let (src_chunks, src_tail) = src.as_chunks::<64>();
+                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<64>();
+                for (chunk, out_chunk) in src_chunks.iter().zip(dst_chunks) {
+                    let mut d = [Simd::<u32, 16>::splat(0); 4];
+                    let mut valid_mask = 0u64;
+                    for g in 0..4 {
+                        let diff = Simd::<i32, 16>::from_slice(&chunk[g * 16..(g + 1) * 16])
+                            .cast::<u32>()
+                            - min_v;
+                        valid_mask |= diff.simd_le(max_v).to_bitmask() << (g * 16);
+                        d[g] = diff;
+                    }
+                    let hits = if valid_mask == 0 {
+                        0u64
+                    } else {
+                        simd.reg_bitset_u32_64(table, word_count, &d, valid_mask)
+                    };
+                    *out_chunk = mask8x64::from_bitmask(hits)
+                        .select(u8x64::splat(1), u8x64::splat(0))
+                        .to_array();
+                }
+                for (&k, o) in src_tail.iter().zip(dst_tail) {
+                    let diff = (k as u32).wrapping_sub(min);
+                    *o = (diff <= max_diff
+                        && ((table[(diff >> 6) as usize] >> (diff & 63)) & 1) != 0)
+                        as u8;
+                }
+            }
+        }
+        dispatch(
+            cx.tier,
+            Task {
+                table: &table,
+                word_count,
+                min: *min as u32,
+                max_diff: *max_diff,
+                src: &src[..n],
+                dst: &mut dst[..n],
+            },
+        );
+        Ok(true)
+    }
 }
 
 /// Full-domain 16-bit membership set for `SHORT` (`i16`) and `CHAR` (`u16`): every possible set
@@ -533,20 +708,105 @@ impl ShortSet {
             }
         }
     }
+
+    /// Probes a dense `Sel::All` `SHORT`/`CHAR` key vector using register-resident
+    /// `Simd::reg_bitset_u16_64` when `self` is a `Bitmap` fitting in the active tier's registers.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to the general path.
+    pub fn try_probe_reg_bitset(
+        &self,
+        cx: &Cx,
+        keys: &Vector,
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        let Self::Bitmap { min, max_diff, words } = self else {
+            return Ok(false);
+        };
+        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+            return Ok(false);
+        }
+        let word_count = (*max_diff as usize >> 6) + 1;
+        if word_count > 16 || word_count * 64 > cx.tier.reg_bitset_max_bits() {
+            return Ok(false);
+        }
+        let mut table = [0u64; 16];
+        for (i, &w) in words.iter().enumerate() {
+            let dst = i >> 2;
+            if dst < word_count {
+                table[dst] |= (w as u64) << ((i & 3) * 16);
+            }
+        }
+        let src = keys.values::<u16>()?;
+        let dst = out.dense::<u8>(cx.rows)?;
+        let n = src.len().min(dst.len());
+        struct Task<'a> {
+            table: &'a [u64; 16],
+            word_count: usize,
+            min: u16,
+            max_diff: u16,
+            src: &'a [u16],
+            dst: &'a mut [u8],
+        }
+        impl SimdTask for Task<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) {
+                let Self { table, word_count, min, max_diff, src, dst } = self;
+                let min_v = Simd::<u16, 32>::splat(min);
+                let max_v = Simd::<u16, 32>::splat(max_diff);
+                let (src_chunks, src_tail) = src.as_chunks::<64>();
+                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<64>();
+                for (chunk, out_chunk) in src_chunks.iter().zip(dst_chunks) {
+                    let d0 = Simd::<u16, 32>::from_slice(&chunk[..32]) - min_v;
+                    let d1 = Simd::<u16, 32>::from_slice(&chunk[32..]) - min_v;
+                    let valid_mask =
+                        d0.simd_le(max_v).to_bitmask() | (d1.simd_le(max_v).to_bitmask() << 32);
+                    let hits = if valid_mask == 0 {
+                        0u64
+                    } else {
+                        simd.reg_bitset_u16_64(table, word_count, &[d0, d1], valid_mask)
+                    };
+                    *out_chunk = mask8x64::from_bitmask(hits)
+                        .select(u8x64::splat(1), u8x64::splat(0))
+                        .to_array();
+                }
+                for (&k, o) in src_tail.iter().zip(dst_tail) {
+                    let diff = k.wrapping_sub(min);
+                    *o = (diff <= max_diff
+                        && ((table[(diff >> 6) as usize] >> (diff & 63)) & 1) != 0)
+                        as u8;
+                }
+            }
+        }
+        dispatch(
+            cx.tier,
+            Task {
+                table: &table,
+                word_count,
+                min: *min,
+                max_diff: *max_diff,
+                src: &src[..n],
+                dst: &mut dst[..n],
+            },
+        );
+        Ok(true)
+    }
 }
 
 /// Full-domain 8-bit membership lookup table for `BYTE` (`i8`) and `u8` (zero heap allocation).
 pub struct ByteSet {
     table: [u8; 256],
+    words: [u64; 16],
 }
 
 impl ByteSet {
     pub fn from_bytes(bytes: impl Iterator<Item = u8>) -> Self {
         let mut table = [0u8; 256];
+        let mut words = [0u64; 16];
         for b in bytes {
             table[b as usize] = 1;
+            words[(b >> 6) as usize] |= 1u64 << (b & 63);
         }
-        Self { table }
+        Self { table, words }
     }
 
     #[inline(always)]
@@ -555,6 +815,57 @@ impl ByteSet {
             #[inline(always)]
             |lane| self.table[keys.as_array()[lane] as usize],
         ))
+    }
+
+    /// Probes a dense `Sel::All` `BYTE`/`u8` key vector using register-resident
+    /// `Simd::reg_bitset_u8_64` when the active tier supports 256-bit register bitsets.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to the general path.
+    pub fn try_probe_reg_bitset(
+        &self,
+        cx: &Cx,
+        keys: &Vector,
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) || cx.tier.reg_bitset_max_bits() < 256
+        {
+            return Ok(false);
+        }
+        let src = keys.values::<u8>()?;
+        let dst = out.dense::<u8>(cx.rows)?;
+        let n = src.len().min(dst.len());
+        struct Task<'a> {
+            set: &'a ByteSet,
+            src: &'a [u8],
+            dst: &'a mut [u8],
+        }
+        impl SimdTask for Task<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) {
+                let Self { set, src, dst } = self;
+                let (src_chunks, src_tail) = src.as_chunks::<64>();
+                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<64>();
+                for (chunk, out_chunk) in src_chunks.iter().zip(dst_chunks) {
+                    let hits = simd.reg_bitset_u8_64(
+                        &set.words,
+                        4,
+                        Simd::<u8, 64>::from_array(*chunk),
+                        u64::MAX,
+                    );
+                    *out_chunk = mask8x64::from_bitmask(hits)
+                        .select(u8x64::splat(1), u8x64::splat(0))
+                        .to_array();
+                }
+                for (&b, o) in src_tail.iter().zip(dst_tail) {
+                    *o = set.table[b as usize];
+                }
+            }
+        }
+        dispatch(
+            cx.tier,
+            Task { set: self, src: &src[..n], dst: &mut dst[..n] },
+        );
+        Ok(true)
     }
 }
 
@@ -891,7 +1202,10 @@ impl DoubleMap {
             .select(splat(ABSENT), splat(self.null));
         if self.is_sorted {
             let (found, at) = search(&self.keys, keys);
-            let numbers = gather(&self.values, at, Mask::splat(true));
+            if !found.any() {
+                return number;
+            }
+            let numbers = gather(&self.values, at, found.cast::<isize>());
             return found.cast::<i32>().select(numbers, number);
         }
         for (&key, &value) in self.keys.iter().zip(self.values.iter()).rev() {
@@ -1586,5 +1900,187 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reg_bitset_probes_and_double_map_match_oracle_across_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::vector::OwnedVector;
+        use crate::kernel::simd::{Isa as SimdIsa, Tier};
+        use std::collections::HashSet;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // DoubleMap::get with sorted keys (hits, misses below min, misses above max, NaN)
+        let mut d_elems = AcVec::new_in(alloc.clone());
+        for i in 0..32 {
+            d_elems.push((i as f64) * 2.5 - 20.0).unwrap();
+        }
+        let dmap = DoubleMap::new(d_elems).unwrap();
+        assert!(dmap.is_sorted);
+        let probe_vals: [f64; LANES] = [
+            -1000.0,
+            -20.0,
+            -17.5,
+            0.0,
+            57.5,
+            1000.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        let got = dmap.get(V::from_array(probe_vals)).to_array();
+        assert_eq!(got, [ABSENT, 0, 1, 8, 31, ABSENT, ABSENT, ABSENT]);
+        // All-miss batch past max (tests `!found.any()` and out-of-range `at == len`)
+        let all_high = dmap.get(V::splat(1e9)).to_array();
+        assert_eq!(all_high, [ABSENT; LANES]);
+
+        // ByteSet, ShortSet, IntSet, LongSet reg_bitset_64 probes across every tier
+        let byte_elems: Vec<u8> = (0u8..=255).filter(|&b| b % 7 == 0 || b == 255).collect();
+        let byte_set = ByteSet::from_bytes(byte_elems.iter().copied());
+        let byte_oracle: HashSet<u8> = byte_elems.iter().copied().collect();
+
+        let short_elems: Vec<i16> = (-120i16..=320).step_by(9).collect();
+        let mut sv = AcVec::new_in(alloc.clone());
+        for &e in &short_elems {
+            sv.push(e).unwrap();
+        }
+        let short_set = ShortSet::from_i16(sv).unwrap();
+        let short_oracle: HashSet<i16> = short_elems.iter().copied().collect();
+
+        let int_elems: Vec<i32> = (10_000..=10_500).step_by(11).collect();
+        let mut iv = AcVec::new_in(alloc.clone());
+        for &e in &int_elems {
+            iv.push(e).unwrap();
+        }
+        let int_set = IntSet::new(iv).unwrap();
+        let int_oracle: HashSet<i32> = int_elems.iter().copied().collect();
+
+        let long_elems: Vec<i64> = (-500i64..=400).step_by(13).collect();
+        let mut lv = AcVec::new_in(alloc.clone());
+        for &e in &long_elems {
+            lv.push(e).unwrap();
+        }
+        let long_set = LongSet::new(lv).unwrap();
+        let long_oracle: HashSet<i64> = long_elems.iter().copied().collect();
+
+        let mut failures = Failures::new(alloc.clone());
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for rows in [1usize, 63, 64, 65, 135] {
+                let cx = Cx {
+                    tier,
+                    rows,
+                    sel: Sel::All(rows),
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                // ByteSet
+                let mut kvec = OwnedVector::new(1, alloc.clone());
+                let mut ovec = OwnedVector::new(1, alloc.clone());
+                {
+                    let dst = kvec.with_room(rows).unwrap().dense::<u8>(rows).unwrap();
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = (i.wrapping_mul(37)) as u8;
+                    }
+                }
+                let handled = byte_set
+                    .try_probe_reg_bitset(&cx, kvec.vector_mut(), ovec.with_room(rows).unwrap())
+                    .unwrap();
+                assert_eq!(handled, tier.reg_bitset_max_bits() >= 256);
+                if handled {
+                    let ks = kvec.vector_mut().values::<u8>().unwrap();
+                    let os = ovec.vector_mut().values::<u8>().unwrap();
+                    for i in 0..rows {
+                        assert_eq!(os[i] != 0, byte_oracle.contains(&ks[i]));
+                    }
+                }
+
+                // ShortSet (with in-range and out-of-range keys, including i16::MIN/MAX)
+                let mut sk = OwnedVector::new(2, alloc.clone());
+                let mut so = OwnedVector::new(1, alloc.clone());
+                {
+                    let dst = sk.with_room(rows).unwrap().dense::<i16>(rows).unwrap();
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = match i % 5 {
+                            0 => i16::MIN,
+                            1 => i16::MAX,
+                            2 => -120 + (i as i16 * 3) % 460,
+                            3 => 10_000,
+                            _ => -121,
+                        };
+                    }
+                }
+                let handled = short_set
+                    .try_probe_reg_bitset(&cx, sk.vector_mut(), so.with_room(rows).unwrap())
+                    .unwrap();
+                if handled {
+                    let ks = sk.vector_mut().values::<i16>().unwrap();
+                    let os = so.vector_mut().values::<u8>().unwrap();
+                    for i in 0..rows {
+                        assert_eq!(os[i] != 0, short_oracle.contains(&ks[i]));
+                    }
+                }
+
+                // IntSet
+                let mut ik = OwnedVector::new(4, alloc.clone());
+                let mut io = OwnedVector::new(1, alloc.clone());
+                {
+                    let dst = ik.with_room(rows).unwrap().dense::<i32>(rows).unwrap();
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = match i % 5 {
+                            0 => i32::MIN,
+                            1 => i32::MAX,
+                            2 => 10_000 + (i as i32 * 7) % 520,
+                            3 => 9_999,
+                            _ => 10_501,
+                        };
+                    }
+                }
+                let handled = int_set
+                    .try_probe_reg_bitset(&cx, ik.vector_mut(), io.with_room(rows).unwrap())
+                    .unwrap();
+                if handled {
+                    let ks = ik.vector_mut().values::<i32>().unwrap();
+                    let os = io.vector_mut().values::<u8>().unwrap();
+                    for i in 0..rows {
+                        assert_eq!(os[i] != 0, int_oracle.contains(&ks[i]));
+                    }
+                }
+
+                // LongSet
+                let mut lk = OwnedVector::new(8, alloc.clone());
+                let mut lo = OwnedVector::new(1, alloc.clone());
+                {
+                    let dst = lk.with_room(rows).unwrap().dense::<i64>(rows).unwrap();
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = match i % 5 {
+                            0 => i64::MIN,
+                            1 => i64::MAX,
+                            2 => -500 + (i as i64 * 13) % 920,
+                            3 => -501,
+                            _ => 401,
+                        };
+                    }
+                }
+                let handled = long_set
+                    .try_probe_reg_bitset(&cx, lk.vector_mut(), lo.with_room(rows).unwrap())
+                    .unwrap();
+                if handled {
+                    let ks = lk.vector_mut().values::<i64>().unwrap();
+                    let os = lo.vector_mut().values::<u8>().unwrap();
+                    for i in 0..rows {
+                        assert_eq!(os[i] != 0, long_oracle.contains(&ks[i]));
+                    }
+                }
+            }
+        }
+        drop((dmap, short_set, int_set, long_set, failures, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

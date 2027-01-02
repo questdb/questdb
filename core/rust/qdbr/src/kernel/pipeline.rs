@@ -1217,6 +1217,22 @@ impl Input {
         wanted: usize,
         output: &mut RowBatch,
     ) -> KernelResult<Progress> {
+        fn pass_through(
+            taken: &mut usize,
+            rest: &mut AcVec<ColumnDesc>,
+            columns: &[ColumnDesc],
+            rows: usize,
+            output: &mut RowBatch,
+        ) -> KernelResult<Progress> {
+            let (slice_cols, count) = take(taken, rest, columns, rows, BATCH_ROWS)?;
+            output.clear();
+            for column in slice_cols {
+                output.add(*column)?;
+            }
+            output.end(count, None)?;
+            Ok(Progress::NeedsInput)
+        }
+
         filter.validate_probe_inputs(columns, key_columns, rows)?;
         match filter.state() {
             FilterState::Unbuilt => {
@@ -1234,14 +1250,7 @@ impl Input {
                 }
             }
             FilterState::Bypassed => {
-                let (slice_cols, count) =
-                    take(&mut self.taken, &mut self.rest, columns, rows, BATCH_ROWS)?;
-                output.clear();
-                for column in slice_cols {
-                    output.add(*column)?;
-                }
-                output.end(count, None)?;
-                return Ok(Progress::NeedsInput);
+                return pass_through(&mut self.taken, &mut self.rest, columns, rows, output);
             }
             FilterState::Ready | FilterState::MinMaxOnly => {}
         }
@@ -1249,12 +1258,23 @@ impl Input {
         let first = self.taken;
         let numbers = first_physical(columns, rows);
         let room = rows.saturating_sub(first).min(BATCH_ROWS);
-        self.selected.resize(room.max(self.selected.len()), 0)?;
+        if self
+            .selected
+            .resize(room.max(self.selected.len()), 0)
+            .is_err()
+        {
+            return pass_through(&mut self.taken, &mut self.rest, columns, rows, output);
+        }
         let enough = wanted.clamp(1, ENOUGH_ROWS);
         let allocator = self.rest.allocator().clone();
         let rf_scratch = match &mut self.rf_scratch {
             Some(s) => s,
-            none => none.insert(Box::try_new_in(ProbeScratch::new(&allocator), allocator)?),
+            none => match Box::try_new_in(ProbeScratch::new(&allocator), allocator) {
+                Ok(scratch) => none.insert(scratch),
+                Err(_) => {
+                    return pass_through(&mut self.taken, &mut self.rest, columns, rows, output);
+                }
+            },
         };
 
         let mut count = 0usize;
@@ -1270,9 +1290,24 @@ impl Input {
                 .get_mut(count..count + slice_len)
                 .unwrap_or_default();
             // SAFETY: forwarded to the caller.
-            let passed = unsafe {
+            let passed = match unsafe {
                 filter.probe_batch(piece_cols, key_columns, slice_len, None, dst, rf_scratch)
-            }?;
+            } {
+                Ok(passed) => passed,
+                Err(err) if err.is_out_of_memory() => {
+                    if count == 0 {
+                        return pass_through(
+                            &mut self.taken,
+                            &mut self.rest,
+                            columns,
+                            rows,
+                            output,
+                        );
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             self.taken = at + slice_len;
             shift(
                 dst.get_mut(..passed).unwrap_or_default(),
@@ -1552,5 +1587,60 @@ mod unread_tests {
             err.is_err(),
             "expression evaluation must reject layout::UNREAD"
         );
+    }
+
+    #[test]
+    fn dynamic_filter_degrades_to_passthrough_on_oom() {
+        use crate::kernel::runtime_filter::{RuntimeFilterKeySpec, RuntimeFilterSpec};
+        use crate::kernel::simd::KeyRange;
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let spec = RuntimeFilterSpec::new(
+            &[RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal: true }],
+            &alloc,
+        )
+        .unwrap();
+        let rf = RuntimeFilter::new(spec, &alloc);
+        rf.begin_join_build_with_budget(
+            10,
+            Some(KeyRange { min: 100, max: 200, has_sentinel: false }),
+            0,
+        );
+        assert_eq!(rf.state(), FilterState::MinMaxOnly);
+
+        let vals = [1i64, 2, 3, 4];
+        let desc = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: vals.as_ptr() as u64,
+            data_size: std::mem::size_of_val(&vals) as u64,
+            identity_start: 0,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let mut pipe = Pipeline::new(&alloc);
+        let mut out = RowBatch::new(&alloc);
+        // Pre-warm output column vector and pipeline step state so pass-through allocates 0 bytes.
+        out.add(desc).unwrap();
+        out.clear();
+        // SAFETY: `vals` outlives `pipe` calls.
+        unsafe {
+            pipe.begin(&[desc], vals.len(), 1, Sizing { bytes: 0, is_first: true })
+                .unwrap();
+        }
+        // Cap query tracker at current usage so `selected` / `ProbeScratch` allocation fails OOM.
+        tas.set_tracker_limit(tas.tracker_used());
+        // SAFETY: `vals` and `rf` outlive `next`.
+        let prog = unsafe {
+            pipe.next(
+                &mut |_| Ok(Step::DynamicFilter { filter: &rf, key_columns: &[0] }),
+                Use { lifetime: Lifetime::Batch, rows: usize::MAX },
+                &mut out,
+            )
+        }
+        .expect("OOM during dynamic filter probe must degrade to pass-through");
+        assert_eq!(prog, Progress::NeedsInput);
+        assert_eq!(out.rows(), vals.len());
     }
 }

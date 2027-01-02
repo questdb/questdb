@@ -474,6 +474,7 @@ pub unsafe fn load_nulls(
 ///
 /// # Safety
 /// As for [`load`].
+#[cfg(test)]
 pub unsafe fn load_matches<E: Encoding>(
     desc: &ColumnDesc,
     column: u32,
@@ -486,8 +487,9 @@ pub unsafe fn load_matches<E: Encoding>(
     unsafe { load_matches_cached(desc, column, cx, set, is_negated, None, out) }
 }
 
-/// As [`load_matches`], caching a per-`dict_id` passing-code bitmask in `cache` for
-/// [`layout::DICT`] columns.
+/// Writes to `out` for each selected row whether the value of a column of texts of the
+/// encoding `E` is in `set`, or if `is_negated` whether it is not, caching a per-`dict_id`
+/// passing-code bitmask in `cache` for [`layout::DICT`] columns.
 ///
 /// # Safety
 /// As for [`load`].
@@ -1393,40 +1395,9 @@ impl<E: SearchEncoding> Clone for RegexPrefilter<'_, E> {
 impl<E: SearchEncoding> Copy for RegexPrefilter<'_, E> {}
 
 /// Evaluates a regex predicate directly against column `desc`, optionally pre-filtering batches
-/// with a single contiguous SIMD scan for `required` over `VARCHAR`, `STRING`, and contiguous
-/// `VARCHAR_SLICE` data buffers, and caching evaluated dictionary codes per `dict_id` in `cache`
-/// for [`layout::DICT`] columns.
-///
-/// # Safety
-/// As for [`load`].
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
-    desc: &ColumnDesc,
-    column: u32,
-    cx: &mut Cx,
-    required: Option<&SearchNeedle<E>>,
-    cache: Option<&mut DictRegexCache>,
-    out: &mut Vector,
-    verify: impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
-    on_out_of_steps: impl Fn() -> crate::kernel::expr::errors::RowError,
-) -> KernelResult<()> {
-    // SAFETY: forwarded to the caller.
-    unsafe {
-        load_regex_matches_prefiltered::<E, NEGATED>(
-            desc,
-            column,
-            cx,
-            required.map(RegexPrefilter::Single),
-            cache,
-            out,
-            verify,
-            on_out_of_steps,
-        )
-    }
-}
-
-/// As [`load_regex_matches_cached`], accepting a generalized [`RegexPrefilter`] (single literal,
-/// multi-needle Teddy alternation, or character-class run).
+/// with a generalized [`RegexPrefilter`] (single literal, multi-needle Teddy alternation, or
+/// character-class run) and caching evaluated dictionary codes per `dict_id` in `cache` for
+/// [`layout::DICT`] columns.
 ///
 /// # Safety
 /// As for [`load`].
@@ -2585,7 +2556,7 @@ fn first_word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// What [`load_matches`] looks for, and where.
+/// What [`load_matches_cached`] looks for, and where.
 struct Matching<'a, E> {
     desc: &'a ColumnDesc,
     column: u32,
@@ -6429,7 +6400,7 @@ fn test_regex_prefilter_utf8<E: SearchEncoding>(
     match prefilter {
         None => PrefilterDecision::Verify,
         Some(RegexPrefilter::Single(needle)) => {
-            if needle.find(units, 0).is_some() {
+            if needle.find_tier(tier, units, 0).is_some() {
                 PrefilterDecision::Verify
             } else {
                 PrefilterDecision::Miss
@@ -6489,7 +6460,7 @@ fn test_regex_prefilter_utf16<E: SearchEncoding>(
     match prefilter {
         None => PrefilterDecision::Verify,
         Some(RegexPrefilter::Single(needle)) => {
-            if needle.find(units, 0).is_some() {
+            if needle.find_tier(tier, units, 0).is_some() {
                 PrefilterDecision::Verify
             } else {
                 PrefilterDecision::Miss
@@ -9349,14 +9320,51 @@ impl SimdTask for DictLookupBits<'_, '_> {
     type Output = bool;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> bool {
+    fn run<S: Simd>(self, simd: S) -> bool {
+        use std::simd::{mask8x64, u8x64, Simd as StdSimd};
+
         let Self { dict, sel, words, target } = self;
         let limit = splat(dict.dict_len);
+        let word_count = ((dict.dict_len as usize) >> 6) + 1;
+        let use_reg_bitset = S::REG_BITSET_MAX_BITS > 0
+            && word_count <= 16
+            && word_count * 64 <= S::REG_BITSET_MAX_BITS
+            && word_count <= words.len();
         match (sel, &dict.mapping) {
             (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
                 let codes = dict.codes_slice(start as usize, rows);
-                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
-                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                let n = codes.len().min(target.len());
+                let (mut codes_rem, mut out_rem) = (&codes[..n], &mut target[..n]);
+                if use_reg_bitset && n >= 64 {
+                    let mut table = [0u64; 16];
+                    table[..word_count].copy_from_slice(&words[..word_count]);
+                    let limit16 = StdSimd::<u32, 16>::splat(dict.dict_len);
+                    let one16 = StdSimd::<i32, 16>::splat(1);
+                    let (code_blocks, c_tail) = codes_rem.as_chunks::<64>();
+                    let (out_blocks, o_tail) = out_rem.as_chunks_mut::<64>();
+                    for (block, out) in code_blocks.iter().zip(out_blocks) {
+                        let mut d = [StdSimd::<u32, 16>::splat(0); 4];
+                        let mut ok = true;
+                        for g in 0..4 {
+                            let chunk =
+                                StdSimd::<i32, 16>::from_slice(&block[g * 16..(g + 1) * 16]);
+                            let slots = (chunk + one16).cast::<u32>();
+                            ok &= slots.simd_le(limit16).all();
+                            d[g] = slots;
+                        }
+                        if !ok {
+                            return false;
+                        }
+                        let hits = simd.reg_bitset_u32_64(&table, word_count, &d, u64::MAX);
+                        *out = mask8x64::from_bitmask(hits)
+                            .select(u8x64::splat(1), u8x64::splat(0))
+                            .to_array();
+                    }
+                    codes_rem = c_tail;
+                    out_rem = o_tail;
+                }
+                let (code_chunks, code_tail) = codes_rem.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = out_rem.as_chunks_mut::<LANES>();
                 for (chunk, out) in code_chunks.iter().zip(out_chunks) {
                     let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
                     if !slots.simd_le(limit).all() {
@@ -9377,8 +9385,40 @@ impl SimdTask for DictLookupBits<'_, '_> {
                 true
             }
             (Sel::All(_), &Mapping::Index(index)) => {
-                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
-                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                let n = index.len().min(target.len());
+                let (mut idx_rem, mut out_rem) = (&index[..n], &mut target[..n]);
+                if use_reg_bitset && n >= 64 {
+                    let mut table = [0u64; 16];
+                    table[..word_count].copy_from_slice(&words[..word_count]);
+                    let limit16 = StdSimd::<u32, 16>::splat(dict.dict_len);
+                    let one16 = StdSimd::<i32, 16>::splat(1);
+                    let (idx_blocks, i_tail) = idx_rem.as_chunks::<64>();
+                    let (out_blocks, o_tail) = out_rem.as_chunks_mut::<64>();
+                    for (block, out) in idx_blocks.iter().zip(out_blocks) {
+                        let mut d = [StdSimd::<u32, 16>::splat(0); 4];
+                        let mut ok = true;
+                        for g in 0..4 {
+                            let mut c = [0i32; 16];
+                            for lane in 0..16 {
+                                c[lane] = dict.code_at_physical(block[g * 16 + lane] as usize);
+                            }
+                            let slots = (StdSimd::<i32, 16>::from_array(c) + one16).cast::<u32>();
+                            ok &= slots.simd_le(limit16).all();
+                            d[g] = slots;
+                        }
+                        if !ok {
+                            return false;
+                        }
+                        let hits = simd.reg_bitset_u32_64(&table, word_count, &d, u64::MAX);
+                        *out = mask8x64::from_bitmask(hits)
+                            .select(u8x64::splat(1), u8x64::splat(0))
+                            .to_array();
+                    }
+                    idx_rem = i_tail;
+                    out_rem = o_tail;
+                }
+                let (idx_chunks, idx_tail) = idx_rem.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = out_rem.as_chunks_mut::<LANES>();
                 for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
                     let mut c = [0i32; LANES];
                     for lane in 0..LANES {
@@ -12592,5 +12632,118 @@ mod tests {
             values::<u8>(&st_like.outputs()[0], total_rows),
             rev_expected.as_slice()
         );
+    }
+
+    #[test]
+    fn dict_lookup_bits_reg_bitset_matches_scalar_across_tiers() {
+        use crate::kernel::expr::tests::tiers;
+
+        for tier in tiers() {
+            for dict_len in [1u32, 63, 64, 255, 256, 512, 1023, 1500] {
+                let word_count = ((dict_len as usize) >> 6) + 1;
+                let mut words = vec![0u64; word_count];
+                for slot in 0..=dict_len {
+                    if slot % 3 == 0 || slot == dict_len {
+                        words[(slot >> 6) as usize] |= 1u64 << (slot & 63);
+                    }
+                }
+                for rows in [0usize, 1, 63, 64, 65, 135] {
+                    let codes: Vec<i32> = (0..rows)
+                        .map(|r| {
+                            if r % 11 == 0 {
+                                -1
+                            } else {
+                                ((r * 17) as u32 % dict_len) as i32
+                            }
+                        })
+                        .collect();
+                    let expected: Vec<u8> = codes
+                        .iter()
+                        .map(|&c| {
+                            let s = c.wrapping_add(1) as u32;
+                            ((words[(s >> 6) as usize] >> (s & 63)) & 1) as u8
+                        })
+                        .collect();
+
+                    // Run mapping
+                    let dict_run = DictInput {
+                        codes_base: codes.as_ptr() as u64,
+                        codes_len: codes.len(),
+                        aux: 0,
+                        dict_len,
+                        dict_id: 1,
+                        aux_size: 0,
+                        entry_size: 16,
+                        mapping: Mapping::Run { start: 0, step: 1 },
+                    };
+                    let mut out = vec![0xAAu8; rows];
+                    let ok = dispatch(
+                        tier,
+                        DictLookupBits {
+                            dict: &dict_run,
+                            sel: Sel::All(rows),
+                            words: &words,
+                            target: &mut out,
+                        },
+                    );
+                    assert!(ok, "tier={tier:?} dict_len={dict_len} rows={rows}");
+                    assert_eq!(out, expected);
+
+                    // Index mapping (reversed order)
+                    let idx: Vec<i32> = (0..rows as i32).rev().collect();
+                    let dict_idx = DictInput { mapping: Mapping::Index(&idx), ..dict_run };
+                    let mut out_idx = vec![0xAAu8; rows];
+                    let ok_idx = dispatch(
+                        tier,
+                        DictLookupBits {
+                            dict: &dict_idx,
+                            sel: Sel::All(rows),
+                            words: &words,
+                            target: &mut out_idx,
+                        },
+                    );
+                    assert!(ok_idx);
+                    let exp_idx: Vec<u8> = expected.iter().copied().rev().collect();
+                    assert_eq!(out_idx, exp_idx);
+
+                    // Out-of-bounds code must return false cleanly
+                    if rows > 0 {
+                        let mut bad = codes.clone();
+                        bad[rows / 2] = dict_len as i32;
+                        let dict_bad = DictInput {
+                            codes_base: bad.as_ptr() as u64,
+                            mapping: Mapping::Run { start: 0, step: 1 },
+                            ..dict_run
+                        };
+                        assert!(!dispatch(
+                            tier,
+                            DictLookupBits {
+                                dict: &dict_bad,
+                                sel: Sel::All(rows),
+                                words: &words,
+                                target: &mut out,
+                            },
+                        ));
+
+                        let mut neg = codes.clone();
+                        neg[rows - 1] = -2;
+                        let dict_neg = DictInput {
+                            codes_base: neg.as_ptr() as u64,
+                            mapping: Mapping::Run { start: 0, step: 1 },
+                            ..dict_run
+                        };
+                        assert!(!dispatch(
+                            tier,
+                            DictLookupBits {
+                                dict: &dict_neg,
+                                sel: Sel::All(rows),
+                                words: &words,
+                                target: &mut out,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
     }
 }

@@ -622,11 +622,12 @@ impl KeyMap {
     }
 
     /// Writes the number of each of `integers` to `numbers` as [`KeyMap::number`] does, but without
-    /// their words. Returns false when it does not have all of them in an array, or when it expects
-    /// new ones, as the last batch brought some.
+    /// their words. Returns false when it does not have all of them in an array, or when the last
+    /// batch added many new keys (`> 8`), avoiding the coupon-collector cliff where occasional new
+    /// keys disable the fast path for the entire following batch.
     pub fn find_integers(&self, integers: &[i32], numbers: &mut [u32]) -> bool {
         match &self.index {
-            Index::Array(array) if self.added.is_empty() && self.form == KeyForm::Word32 => {
+            Index::Array(array) if self.added.len() <= 8 && self.form == KeyForm::Word32 => {
                 dispatch(self.tier, FindIntegers { array, integers, numbers })
             }
             _ => false,
@@ -939,28 +940,12 @@ impl KeyMap {
         }
     }
 
-    /// Returns a read-only view of the backing dense integer [`Array`] trimmed to its exact
-    /// occupied non-sentinel key range along with its `(lo, hi)` offsets into the raw ticket
+    /// Returns a read-only view of the backing dense integer [`Array`] trimmed in O(1) to its
+    /// exact occupied non-sentinel key range along with its `(lo, hi)` offsets into the raw ticket
     /// array, or `None` when the map uses hash lines.
     pub(crate) fn array_view_trimmed(&self) -> Option<(ArrayView<'_>, usize, usize)> {
         match &self.index {
-            Index::Array(array) => {
-                let mut view = array.view();
-                let (lo, hi) = if !view.tickets.is_empty() {
-                    if let Some(lo) = view.tickets.iter().position(|&t| t != 0) {
-                        let hi = view.tickets.iter().rposition(|&t| t != 0).unwrap_or(lo) + 1;
-                        view.tickets = &view.tickets[lo..hi];
-                        view.first = view.first.wrapping_add(lo as i64);
-                        (lo, hi)
-                    } else {
-                        view.tickets = &[];
-                        (0, 0)
-                    }
-                } else {
-                    (0, 0)
-                };
-                Some((view, lo, hi))
-            }
+            Index::Array(array) => Some(array.view_trimmed()),
             Index::Lines(_) => None,
         }
     }
@@ -1229,9 +1214,6 @@ impl KeyMap {
             return self.find_chunk::<true>(reach, chunk, open);
         }
         (open.rows, open.len) = (ALL_ROWS, chunk.tickets.len());
-        if let Index::Lines(lines) = &self.index {
-            lines.prefetch(chunk.hashes.get(..open.len).unwrap_or_default());
-        }
     }
 
     /// Finds or adds the keys of the `open` rows. In an index by hash a key passes for the first
@@ -1346,8 +1328,18 @@ impl KeyMap {
             // SAFETY: forwarded to the caller, in both calls.
             return unsafe {
                 if self.keys.len() > self.far_keys {
-                    keys.iter().for_each(|&key| prefetch_read(key as *const u8));
-                    batch.compare_far(&self.layout, self.tier, at, keys, is_equal)
+                    const COMPARE_WINDOW: usize = 8;
+                    for ((at_w, keys_w), eq_w) in at
+                        .chunks(COMPARE_WINDOW)
+                        .zip(keys.chunks(COMPARE_WINDOW))
+                        .zip(is_equal.chunks_mut(COMPARE_WINDOW))
+                    {
+                        for &key in keys_w {
+                            prefetch_read(key as *const u8);
+                        }
+                        batch.compare_far(&self.layout, self.tier, at_w, keys_w, eq_w)?;
+                    }
+                    Ok(())
                 } else {
                     batch.compare(&self.layout, self.tier, at, keys, is_equal)
                 }

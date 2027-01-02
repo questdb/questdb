@@ -2186,3 +2186,48 @@ fn wave4a_query_limit_band_between_base_and_base_max_len() {
         );
     }
 }
+
+#[test]
+fn find_integers_succeeds_after_few_new_keys_and_array_view_trimmed_is_exact() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+    let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+    let mut stored = StoredKeys::new(shape.form(), &allocator);
+
+    // First batch inserts 4 keys (<= 8): `find_integers` must already work without waiting
+    // for a zero-new-key batch (eliminating the coupon-collector cliff).
+    let init = [100i32, 105, 110, 120];
+    let mut out = [0u32; 4];
+    // SAFETY: `init` holds 4 valid `i32` words.
+    unsafe {
+        stored.read(init.as_ptr() as u64, 4, init.len()).unwrap();
+        map.number(&mut stored, &mut out).unwrap();
+    }
+    assert_eq!(map.added().len(), 4);
+    assert!(map.is_array());
+    let mut found = [99u32; 4];
+    assert!(map.find_integers(&[120, 100, 110, 105], &mut found));
+    assert_eq!(found, [3, 0, 2, 1]);
+    // Missing key must still return false.
+    assert!(!map.find_integers(&[100, 105, 110, 121], &mut found));
+
+    // Verify O(1) `array_view_trimmed` matches exact occupied span [100..=120].
+    let (trimmed, lo, hi) = map.array_view_trimmed().unwrap();
+    let raw = map.array_view_raw().unwrap();
+    assert_eq!(trimmed.first, 100);
+    assert_eq!(trimmed.tickets.len(), 21);
+    assert_eq!(hi - lo, 21);
+    assert_eq!(raw.first.wrapping_add(lo as i64), 100);
+
+    // Batch adding 12 new keys (> 8) still disables `find_integers` until growth slows down.
+    let many: Vec<i32> = (200..212).collect();
+    let mut many_out = vec![0u32; many.len()];
+    // SAFETY: `many` holds valid `i32` words.
+    unsafe {
+        stored.read(many.as_ptr() as u64, 4, many.len()).unwrap();
+        map.number(&mut stored, &mut many_out).unwrap();
+    }
+    assert_eq!(map.added().len(), 12);
+    assert!(!map.find_integers(&[100, 200, 211, 120], &mut found));
+}

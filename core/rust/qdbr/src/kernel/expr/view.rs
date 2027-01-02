@@ -384,13 +384,6 @@ impl View {
         (self.head >> 32) as u32
     }
 
-    /// Where those bytes lie in a view at `at`.
-    #[inline(always)]
-    pub fn prefix_at(at: *const Self) -> *const u8 {
-        const { assert!(offset_of!(Self, head) == 0 && cfg!(target_endian = "little")) };
-        at.cast::<u8>().wrapping_add(4)
-    }
-
     /// The type code of an ARRAY value, or 0 for the type of its column.
     #[inline(always)]
     pub fn array_type(self) -> i32 {

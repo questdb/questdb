@@ -196,11 +196,11 @@ impl Simd for Avx2 {
         let equal = unsafe {
             let p = line.as_ptr() as *const __m256i;
             let wanted = _mm256_set1_epi64x(word as i64);
-            let equal = |at: usize| {
-                let equal = _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(at)), wanted);
-                _mm256_movemask_pd(_mm256_castsi256_pd(equal)) as u32
-            };
-            equal(0) | equal(1) << 4
+            let eq0 = _mm256_cmpeq_epi64(_mm256_loadu_si256(p), wanted);
+            let eq1 = _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(1)), wanted);
+            let m0 = _mm256_movemask_pd(_mm256_castsi256_pd(eq0)) as u32;
+            let m1 = _mm256_movemask_pd(_mm256_castsi256_pd(eq1)) as u32;
+            m0 | (m1 << 4)
         };
         // the lanes from 5 on hold numbers
         let at = 10 + (equal | 1 << 5).trailing_zeros() as usize;
@@ -228,9 +228,10 @@ impl Simd for Avx2 {
             let p = line.as_ptr() as *const __m256i;
             let wanted = _mm_loadu_si128(pair.as_ptr() as *const __m128i);
             let wanted = _mm256_broadcastsi128_si256(wanted);
-            let equal = |at: usize| _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(at)), wanted);
+            let eq0 = _mm256_cmpeq_epi64(_mm256_loadu_si256(p), wanted);
+            let eq1 = _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(1)), wanted);
             // the pack takes the lower halves of both first
-            let equal = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(equal(0), equal(1)));
+            let equal = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(eq0, eq1));
             _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32
         };
         number_beside(line, equal)
@@ -299,6 +300,12 @@ impl Simd for Avx2 {
             _mm256_storeu_ps(out as *mut f32, lanes);
             values.add(mask.count_ones() as usize)
         }
+    }
+
+    #[inline(always)]
+    fn shuffle_256(self, tables: u8x32, indexes: u8x32) -> u8x32 {
+        // SAFETY: register-only AVX2 arithmetic (`vpshufb ymm`).
+        unsafe { _mm256_shuffle_epi8(tables.into(), indexes.into()) }.into()
     }
 
     #[inline(always)]
@@ -1033,62 +1040,59 @@ impl Simd for Avx2 {
         // SAFETY: `Avx2` proves AVX2; loads stay within `values`.
         unsafe {
             let sent_v = _mm256_set1_epi64x(sentinel);
-            if *has_seen_sentinel {
-                let mut i = 0;
-                while i + 4 <= values.len() {
-                    let v = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
-                    let eq = _mm256_cmpeq_epi64(v, sent_v);
-                    if _mm256_movemask_pd(_mm256_castsi256_pd(eq)) != 0xF {
-                        return false;
-                    }
-                    i += 4;
+            let mut i = 0usize;
+            if !*has_seen_sentinel {
+                if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                    return false;
                 }
-                return is_non_decreasing_i64_scalar(
-                    &values[i..],
-                    sentinel,
-                    prev,
-                    has_seen_sentinel,
-                );
-            }
-            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
-                return false;
-            }
-            if *has_seen_sentinel {
-                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
-            }
-            let mut i = 1usize;
-            while i + 4 <= values.len() {
-                let cur = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
-                let sent = _mm256_cmpeq_epi64(cur, sent_v);
-                if _mm256_movemask_pd(_mm256_castsi256_pd(sent)) != 0 {
-                    *prev = Some(values[i - 1]);
-                    if !is_non_decreasing_i64_scalar(
-                        &values[i..i + 4],
-                        sentinel,
-                        prev,
-                        has_seen_sentinel,
-                    ) {
-                        return false;
+                i = 1;
+                if !*has_seen_sentinel {
+                    while i + 4 <= values.len() {
+                        let cur = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
+                        let sent = _mm256_cmpeq_epi64(cur, sent_v);
+                        if _mm256_movemask_pd(_mm256_castsi256_pd(sent)) != 0 {
+                            *prev = Some(values[i - 1]);
+                            if !is_non_decreasing_i64_scalar(
+                                &values[i..i + 4],
+                                sentinel,
+                                prev,
+                                has_seen_sentinel,
+                            ) {
+                                return false;
+                            }
+                            i += 4;
+                            if *has_seen_sentinel {
+                                break;
+                            }
+                            continue;
+                        }
+                        let prev_v =
+                            _mm256_loadu_si256(values.as_ptr().add(i - 1) as *const __m256i);
+                        let fell = _mm256_cmpgt_epi64(prev_v, cur);
+                        if _mm256_movemask_pd(_mm256_castsi256_pd(fell)) != 0 {
+                            return false;
+                        }
+                        i += 4;
                     }
-                    i += 4;
-                    if *has_seen_sentinel {
-                        return self.is_non_decreasing_i64(
+                    if !*has_seen_sentinel {
+                        *prev = Some(values[i - 1]);
+                        return is_non_decreasing_i64_scalar(
                             &values[i..],
                             sentinel,
                             prev,
                             has_seen_sentinel,
                         );
                     }
-                    continue;
                 }
-                let prev_v = _mm256_loadu_si256(values.as_ptr().add(i - 1) as *const __m256i);
-                let fell = _mm256_cmpgt_epi64(prev_v, cur);
-                if _mm256_movemask_pd(_mm256_castsi256_pd(fell)) != 0 {
+            }
+            while i + 4 <= values.len() {
+                let v = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
+                let eq = _mm256_cmpeq_epi64(v, sent_v);
+                if _mm256_movemask_pd(_mm256_castsi256_pd(eq)) != 0xF {
                     return false;
                 }
                 i += 4;
             }
-            *prev = Some(values[i - 1]);
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }

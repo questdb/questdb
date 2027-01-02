@@ -154,9 +154,14 @@ fn find<const SIZE: usize, const COUNT: usize, const IS_SMALL: bool>(
                 slots.prefetch(*hash);
             }
         }
-        for (hash, candidate) in hashes.iter().zip(&mut candidates).take(texts.len()) {
-            *candidate = slots.candidate(*hash);
-            prefetch_read(*candidate);
+        for ((text, hash), candidate) in texts.iter().zip(&*hashes).zip(&mut candidates) {
+            if text.is_some() {
+                let entry = slots.candidate(*hash);
+                *candidate = entry;
+                if !std::ptr::eq(entry, &raw const NO_ENTRY) {
+                    prefetch_read(entry);
+                }
+            }
         }
     }
     let mut others = 0;

@@ -180,12 +180,6 @@ fn active_capture_ptr() -> Option<*mut FilterMaskCapture> {
     })
 }
 
-/// Records an empty slice of `rows` rows in any active filter mask capture.
-#[inline(always)]
-pub fn capture_empty(rows: usize) {
-    capture_empty_in_mode(filter_mode(), rows);
-}
-
 #[inline(always)]
 pub(crate) fn capture_empty_in_mode(mode: FilterMode, rows: usize) {
     if let FilterMode::CaptureMask(capture_ptr) = mode {

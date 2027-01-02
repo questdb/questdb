@@ -41,10 +41,13 @@ use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, LANES};
 use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding};
 use crate::kernel::expr::ops::text::find::find;
 use crate::kernel::expr::ops::text::kernels::{
-    heads, is_ascii, is_null, lengths, longer_than, map1, map2, settle, Views,
+    heads, is_ascii, is_null, lengths, longer_than, map1_simd, map2_simd, settle, ViewMap1,
+    ViewMap2, Views,
 };
 use crate::kernel::expr::ops::text::units::Units;
-use crate::kernel::expr::ops::text::utf::{count_chars, equal_bytes, is_utf8, utf16_len};
+use crate::kernel::expr::ops::text::utf::{
+    count_chars, equal_bytes, is_utf8_on, is_utf8_with, utf16_len,
+};
 use crate::kernel::expr::ops::text::{is_null_constant, text_arg};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::prepared::{
@@ -175,14 +178,14 @@ fn is_utf8_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<
 }
 
 /// Whether `text` is one to Java, which reads a VARCHAR that is no UTF-8 as a
-/// NULL STRING.
+/// NULL STRING, using an already-dispatched SIMD tier token.
 ///
 /// # Safety
 /// `text` is a VARCHAR that is not NULL, of a selected row.
 #[inline(always)]
-unsafe fn is_string(text: View) -> bool {
+unsafe fn is_string_on<S: Isa>(simd: S, text: View) -> bool {
     // SAFETY: forwarded to the caller.
-    text.is_ascii() || is_utf8(unsafe { text.units::<Utf8>() })
+    text.is_ascii() || is_utf8_on(simd, unsafe { text.units::<Utf8>() })
 }
 
 /// Prepared `STARTS_WITH(text, constant_or_bind)` kernel with direct-column prefix matching.
@@ -271,27 +274,40 @@ impl<E: Units + crate::kernel::expr::input::PatternEncoding, const AS_STRING: bo
         let Some(prefix) = &self.prefix else {
             return out.set_scalar(0u8);
         };
-        let min_len = splat(prefix.len() as u64);
-        let view_prefix = splat(self.view_prefix);
-        let view_mask = splat(self.view_mask);
-        let is_short = prefix.len() <= E::PREFIX_UNITS;
-        let prefix_bytes = E::bytes(prefix);
-        map1(
-            cx,
-            args.get(0)?,
-            out,
+        struct StartsWithConstMap<'a, E: Units, const AS_STRING: bool> {
+            prefix_len: usize,
+            prefix_bytes: &'a [u8],
+            view_prefix: u64,
+            view_mask: u64,
+            is_short: bool,
+            encoding: PhantomData<E>,
+        }
+
+        impl<E: Units, const AS_STRING: bool> Clone for StartsWithConstMap<'_, E, AS_STRING> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<E: Units, const AS_STRING: bool> Copy for StartsWithConstMap<'_, E, AS_STRING> {}
+
+        impl<E: Units, const AS_STRING: bool> ViewMap1<u8> for StartsWithConstMap<'_, E, AS_STRING> {
             #[inline(always)]
-            |views| {
+            fn apply<S: Isa>(
+                self,
+                simd: S,
+                views: &Views,
+            ) -> crate::kernel::expr::ops::kernels::V<u8> {
                 let h = heads(views);
                 let found = !is_null(h)
-                    & lengths(h).simd_ge(min_len)
-                    & (h & view_mask).simd_eq(view_prefix);
+                    & lengths(h).simd_ge(splat(self.prefix_len as u64))
+                    & (h & splat(self.view_mask)).simd_eq(splat(self.view_prefix));
                 let bits = found.to_bitmask();
                 if bits == 0 {
                     return splat(0u8);
                 }
                 let ascii = is_ascii(h).to_bitmask();
-                let open = if !is_short {
+                let open = if !self.is_short {
                     bits
                 } else if AS_STRING {
                     bits & !ascii
@@ -303,24 +319,37 @@ impl<E: Units + crate::kernel::expr::input::PatternEncoding, const AS_STRING: bo
                     open,
                     #[inline(always)]
                     |lane| {
-                        // SAFETY: `map1` hands over selected rows in encoding `E`.
+                        // SAFETY: `map1_simd` hands over selected rows in encoding `E`.
                         let text = unsafe { views[lane].units::<E>() };
-                        let ok = is_short
+                        let ok = self.is_short
                             || text
-                                .get(..prefix.len())
-                                .is_some_and(|head| equal_bytes(E::bytes(head), prefix_bytes));
+                                .get(..self.prefix_len)
+                                .is_some_and(|head| equal_bytes(E::bytes(head), self.prefix_bytes));
                         if !ok {
                             return false;
                         }
                         if AS_STRING && ascii >> lane & 1 == 0 {
-                            // SAFETY: `AS_STRING` only resolves for `Utf8` VARCHAR columns.
-                            is_utf8(E::bytes(text))
+                            is_utf8_on(simd, E::bytes(text))
                         } else {
                             true
                         }
                     },
                 );
                 boolean(Mask::<i64, _>::from_bitmask(bits & ALL_LANES))
+            }
+        }
+
+        map1_simd(
+            cx,
+            args.get(0)?,
+            out,
+            StartsWithConstMap::<E, AS_STRING> {
+                prefix_len: prefix.len(),
+                prefix_bytes: E::bytes(prefix),
+                view_prefix: self.view_prefix,
+                view_mask: self.view_mask,
+                is_short: prefix.len() <= E::PREFIX_UNITS,
+                encoding: PhantomData,
             },
         )
     }
@@ -338,6 +367,7 @@ impl<E: Units + crate::kernel::expr::input::PatternEncoding, const AS_STRING: bo
             // SAFETY: forwarded to the caller.
             return unsafe { fail_column_errors(desc, column, cx) };
         };
+        let tier = cx.tier;
         let prefix_len = prefix.len();
         let prefix_bytes = E::bytes(prefix);
         // SAFETY: forwarded to the caller.
@@ -353,7 +383,7 @@ impl<E: Units + crate::kernel::expr::input::PatternEncoding, const AS_STRING: bo
                         .is_some_and(|head| equal_bytes(E::bytes(head), prefix_bytes))
                 },
                 #[inline(always)]
-                |text| is_utf8(E::bytes(text)),
+                |text| is_utf8_with(tier, E::bytes(text)),
                 Some(cache),
                 out,
             )
@@ -368,13 +398,24 @@ fn starts_with<E: Units, const AS_STRING: bool>(
     args: &Args,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    map2(
-        cx,
-        args.get(0)?,
-        args.get(1)?,
-        out,
+    struct StartsWithMap<E, const AS_STRING: bool>(PhantomData<E>);
+
+    impl<E, const AS_STRING: bool> Clone for StartsWithMap<E, AS_STRING> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    impl<E, const AS_STRING: bool> Copy for StartsWithMap<E, AS_STRING> {}
+
+    impl<E: Units, const AS_STRING: bool> ViewMap2<View, View, u8> for StartsWithMap<E, AS_STRING> {
         #[inline(always)]
-        |a, b| {
+        fn apply<S: Isa>(
+            self,
+            simd: S,
+            a: &Views,
+            b: &Views,
+        ) -> crate::kernel::expr::ops::kernels::V<u8> {
             let mut lanes = starting_lanes::<E>(a, b);
             if AS_STRING {
                 lanes = settle(
@@ -383,11 +424,19 @@ fn starts_with<E: Units, const AS_STRING: bool>(
                     #[inline(always)]
                     // SAFETY: the texts of these lanes are not NULL, and the
                     // loop hands over the views of selected rows.
-                    |lane| unsafe { is_string(a[lane]) },
+                    |lane| unsafe { is_string_on(simd, a[lane]) },
                 );
             }
             boolean(Mask::<i8, LANES>::from_bitmask(lanes))
-        },
+        }
+    }
+
+    map2_simd(
+        cx,
+        args.get(0)?,
+        args.get(1)?,
+        out,
+        StartsWithMap::<E, AS_STRING>(PhantomData),
     )
 }
 
@@ -459,7 +508,8 @@ struct PositionTask<'a, E, const AS_STRING: bool> {
 }
 
 #[inline(always)]
-fn eval_position_row<E: Counted, const AS_STRING: bool>(
+fn eval_position_row<E: Counted, const AS_STRING: bool, S: Isa>(
+    simd: S,
     texts: PerRow<'_, View>,
     needles: PerRow<'_, View>,
     row: usize,
@@ -471,7 +521,7 @@ fn eval_position_row<E: Counted, const AS_STRING: bool>(
     }
     let needle = needles.at(row);
     // SAFETY: `eval_position_row` runs only for selected rows, whose text is a VARCHAR here.
-    if needle.is_null() || AS_STRING && !unsafe { is_string(text) } {
+    if needle.is_null() || AS_STRING && !unsafe { is_string_on(simd, text) } {
         return nulls::INT;
     }
     if needle.is_empty() {
@@ -487,9 +537,9 @@ impl<E: Counted, const AS_STRING: bool> SimdTask for PositionTask<'_, E, AS_STRI
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
         if self.is_scalar {
-            let value = eval_position_row::<E, AS_STRING>(self.texts, self.needles, 0);
+            let value = eval_position_row::<E, AS_STRING, _>(simd, self.texts, self.needles, 0);
             return self.out.set_scalar(value);
         }
         let values = self.out.dense::<i32>(self.rows)?;
@@ -497,14 +547,14 @@ impl<E: Counted, const AS_STRING: bool> SimdTask for PositionTask<'_, E, AS_STRI
         match self.sel {
             Sel::All(_) => {
                 for (row, slot) in values.iter_mut().enumerate() {
-                    *slot = eval_position_row::<E, AS_STRING>(texts, needles, row);
+                    *slot = eval_position_row::<E, AS_STRING, _>(simd, texts, needles, row);
                 }
             }
             Sel::Rows(selected) => {
                 for &row in selected {
                     let row = row as usize;
                     let slot = values.get_mut(row).ok_or_else(|| row_outside_batch(row))?;
-                    *slot = eval_position_row::<E, AS_STRING>(texts, needles, row);
+                    *slot = eval_position_row::<E, AS_STRING, _>(simd, texts, needles, row);
                 }
             }
         }
@@ -605,27 +655,62 @@ impl<E: SearchEncoding + Units, const AS_STRING: bool> PreparedKernel
         if self.needle.is_none() && !self.is_empty_needle {
             return out.set_scalar(0u8);
         }
+        struct StrposPositiveTask<'a, E: SearchEncoding + Units, const AS_STRING: bool> {
+            needle: Option<&'a Needle<E>>,
+            views: PerRow<'a, View>,
+            is_scalar: bool,
+            rows: usize,
+            sel: Sel<'a>,
+            out: &'a mut Vector,
+        }
+
+        impl<E: SearchEncoding + Units, const AS_STRING: bool> SimdTask
+            for StrposPositiveTask<'_, E, AS_STRING>
+        {
+            type Output = KernelResult<()>;
+
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+                let Self { needle, views, is_scalar, rows, sel, out } = self;
+                let test = #[inline(always)]
+                |row: usize| -> u8 {
+                    let text = views.at(row);
+                    // SAFETY: selected row holds a valid view in encoding `E`.
+                    if text.is_null() || (AS_STRING && !unsafe { is_string_on(simd, text) }) {
+                        return 0;
+                    }
+                    let Some(needle) = needle else {
+                        return 1;
+                    };
+                    // SAFETY: selected non-null view in encoding `E`.
+                    let units = unsafe { text.units::<E>() };
+                    needle.find_on(simd, units, 0).is_some() as u8
+                };
+                if is_scalar {
+                    return out.set_scalar(test(0));
+                }
+                let dst = out.dense::<u8>(rows)?;
+                sel.for_each(
+                    #[inline(always)]
+                    |row| dst[row] = test(row),
+                );
+                Ok(())
+            }
+        }
+
         let texts = args.get(0)?;
         let views = texts.per_row::<View>(cx.rows)?;
-        let test = |row: usize| -> u8 {
-            let text = views.at(row);
-            // SAFETY: selected row holds a valid view in encoding `E`.
-            if text.is_null() || (AS_STRING && !unsafe { is_string(text) }) {
-                return 0;
-            }
-            let Some(needle) = &self.needle else {
-                return 1;
-            };
-            // SAFETY: selected non-null view in encoding `E`.
-            let units = unsafe { text.units::<E>() };
-            needle.find(units, 0).is_some() as u8
-        };
-        if texts.is_scalar() {
-            return out.set_scalar(test(0));
-        }
-        let dst = out.dense::<u8>(cx.rows)?;
-        cx.sel.for_each(|row| dst[row] = test(row));
-        Ok(())
+        dispatch(
+            cx.tier,
+            StrposPositiveTask::<E, AS_STRING> {
+                needle: self.needle.as_ref(),
+                views,
+                is_scalar: texts.is_scalar(),
+                rows: cx.rows,
+                sel: cx.sel,
+                out,
+            },
+        )
     }
 
     unsafe fn run_on(
@@ -641,6 +726,7 @@ impl<E: SearchEncoding + Units, const AS_STRING: bool> PreparedKernel
             // SAFETY: forwarded to the caller.
             return unsafe { fail_column_errors(desc, column, cx) };
         }
+        let tier = cx.tier;
         let Some(needle) = &self.needle else {
             let head = PatternHead::new(0, LEN_MASK as usize, 0, true, 0, 0);
             // SAFETY: forwarded to the caller.
@@ -653,7 +739,7 @@ impl<E: SearchEncoding + Units, const AS_STRING: bool> PreparedKernel
                     #[inline(always)]
                     |_: &[E::Unit], _| true,
                     #[inline(always)]
-                    |text: &[E::Unit]| is_utf8(E::bytes(text)),
+                    |text: &[E::Unit]| is_utf8_with(tier, E::bytes(text)),
                     Some(cache),
                     out,
                 )
@@ -670,7 +756,7 @@ impl<E: SearchEncoding + Units, const AS_STRING: bool> PreparedKernel
                 needle,
                 NeedleContains(needle),
                 #[inline(always)]
-                |text: &[E::Unit]| is_utf8(E::bytes(text)),
+                |text: &[E::Unit]| is_utf8_with(tier, E::bytes(text)),
                 Some(cache),
                 out,
             )

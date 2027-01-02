@@ -647,11 +647,18 @@ fn intern(cx: &mut Cx, args: &Args, keys: &mut Keys, out: &mut Vector) -> Kernel
         (!text.is_null()).then(|| Utf16::bytes(unsafe { text.units::<Utf16>() }))
     };
     if a.is_scalar() {
-        if !cx.sel.is_empty() {
+        let failures = &*cx.failures;
+        let has_live_row = match cx.sel {
+            Sel::All(rows) => (0..rows).any(|row| !failures.is_failed(row)),
+            Sel::Rows(rows) => rows.iter().any(|&row| !failures.is_failed(row as usize)),
+        };
+        if has_live_row {
             out.set_scalar(match text_at(0) {
                 Some(units) => interner.intern(units)?,
                 None => nulls::INT,
             })?;
+        } else {
+            out.set_scalar(nulls::INT)?;
         }
     } else {
         let failures = &*cx.failures;
@@ -743,5 +750,50 @@ mod tests {
         ] {
             assert_eq!(written_long(&units(text)), None, "{text}");
         }
+    }
+
+    #[test]
+    fn scalar_intern_skips_dictionary_insert_when_all_rows_failed() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::symbols::Dictionaries;
+        use crate::kernel::expr::tests::layouts::utf16;
+        use crate::kernel::expr::tests::{fixed, state_on, Writer};
+        use crate::kernel::simd::Tier;
+        use std::sync::Arc;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut w = Writer::default();
+        let bad = w.column(0, SqlType::CHAR);
+        let parsed = w.call("CAST", SqlType::LONG, &[bad]);
+        let zero = w.long(0);
+        let cond = w.call("EQ_LONG", SqlType::BOOLEAN, &[parsed, zero]);
+        let ok_str = w.constant(SqlType::STRING, &utf16("ok"));
+        let ok_sym = w.call("CAST", SqlType::SYMBOL, &[ok_str]);
+        let poison_str = w.constant(SqlType::STRING, &utf16("poison"));
+        let poison_sym = w.call("CAST", SqlType::SYMBOL, &[poison_str]);
+        let case = w.call("CASE", SqlType::SYMBOL, &[cond, ok_sym, poison_sym]);
+        w.root(case);
+
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        let dicts = Arc::try_new_in(
+            Dictionaries::new(s.program(), &alloc).unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        s.share(Arc::clone(&dicts));
+        s.open().unwrap();
+
+        // Every row fails `CAST(CHAR AS LONG)` before the ELSE arm runs scalar `INTERN`.
+        let chars = [b'!' as u16; 3];
+        // SAFETY: `chars` outlives `evaluate`.
+        unsafe { s.evaluate(&[fixed(SqlType::CHAR, &chars)], chars.len()) }.unwrap();
+        assert_eq!(s.errors().len(), 3);
+        let dict = dicts.of_cast(poison_sym).unwrap();
+        assert_eq!(
+            dict.directory().count(),
+            0,
+            "all-failed rows must not pollute shared dictionary"
+        );
     }
 }

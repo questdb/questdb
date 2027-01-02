@@ -596,12 +596,17 @@ impl RowBatch {
 
     /// Makes `rows` those that [`RowBatch::select`] picks.
     pub fn list_rows(&mut self, rows: impl ExactSizeIterator<Item = u32>) -> KernelResult<()> {
-        self.rows_from = 0;
-        self.first_list = self.used_lists;
+        let prev_used = self.used_lists;
         let list = self.add_list(IDENTITY)?;
         list.rows.clear();
-        list.rows.extend(rows)?;
-        self.rows = &list.rows[..];
+        if let Err(err) = list.rows.extend(rows) {
+            self.used_lists = prev_used;
+            return Err(err.into());
+        }
+        let rows_ptr: *const [u32] = &list.rows[..];
+        self.rows_from = 0;
+        self.first_list = prev_used;
+        self.rows = rows_ptr;
         Ok(())
     }
 
@@ -875,9 +880,13 @@ impl RowBatch {
             return Ok(std::ptr::null());
         }
         let first = self.rows_from;
+        let prev_used = self.used_lists;
         let target_vec = &mut self.add_list(mapping)?.rows;
         target_vec.clear();
-        target_vec.reserve(rows_len)?;
+        if let Err(err) = target_vec.reserve(rows_len) {
+            self.used_lists = prev_used;
+            return Err(err.into());
+        }
         // SAFETY: `target_vec` is empty with capacity >= `rows_len`, and `compose_from_uninit`
         // initializes every slot before `set_len(rows_len)`.
         let spare = unsafe {
@@ -899,12 +908,12 @@ impl RowBatch {
     /// The memory of `count` more columns, and the place of the first in the batch.
     fn add_buffers(&mut self, count: usize) -> KernelResult<(&mut [ColumnBuffer], usize)> {
         let (first, column) = (self.used_buffers, self.columns.len());
-        self.used_buffers += count;
+        let target_buffers = first + count;
         if self.buffers.capacity() == 0 {
             // most batches are for one query, which adds its columns at once
             self.buffers = AcVec::with_capacity_in(count, self.buffers.allocator().clone())?;
         }
-        while self.buffers.len() < self.used_buffers {
+        while self.buffers.len() < target_buffers {
             let buffer = ColumnBuffer::new(SqlType::LONG, self.buffers.allocator())?;
             self.buffers.push(buffer)?;
         }
@@ -916,7 +925,8 @@ impl RowBatch {
             // the end of the batch describes it
             self.add(ColumnDesc::default())?;
         }
-        let buffers = self.buffers.get_mut(first..self.used_buffers);
+        self.used_buffers = target_buffers;
+        let buffers = self.buffers.get_mut(first..target_buffers);
         Ok((buffers.unwrap_or_default(), column))
     }
 
@@ -2451,6 +2461,41 @@ mod tests {
         }
 
         drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn list_rows_compose_and_add_buffers_rollback_on_oom() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut batch = RowBatch::new(&alloc);
+
+        // 1. OOM during `list_rows` must roll back `used_lists`.
+        batch.list_rows(0..4u32).unwrap();
+        assert_eq!(batch.used_lists, 1);
+        let used = tas.tracker_used();
+        tas.set_tracker_limit(used + 64);
+        assert!(batch.list_rows(0..4_096u32).is_err());
+        assert_eq!(batch.used_lists, 1);
+
+        // 2. OOM during `compose` must roll back `used_lists`.
+        tas.set_tracker_limit(0);
+        let big_rows: Vec<u32> = (0..1_024u32).collect();
+        // SAFETY: `big_rows` outlives the `compose` call below.
+        unsafe { batch.borrow_rows(&big_rows) };
+        let used = tas.tracker_used();
+        tas.set_tracker_limit(used + 64);
+        let res = unsafe { batch.compose((0, 7, 1)) };
+        assert!(res.is_err());
+        assert_eq!(batch.used_lists, 1);
+
+        // 3. OOM during `add_buffers` must not advance `used_buffers`.
+        tas.set_tracker_limit(used);
+        assert!(batch.add_buffers(32).is_err());
+        assert_eq!(batch.used_buffers, 0);
+
+        tas.set_tracker_limit(0);
+        drop((batch, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

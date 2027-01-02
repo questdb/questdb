@@ -465,3 +465,27 @@ fn the_memory_limit_ends_an_insert_and_leaves_the_dictionary_readable() {
         assert_eq!(tas.tracker_used(), 0);
     }
 }
+
+#[test]
+fn help_move_returns_true_immediately_when_last_block_finishes() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    // 1-block initial table: the very first `help_move` moves block 0 and completes the move.
+    let single = Table::new(FIRST_TABLE_BITS, &allocator).unwrap();
+    let next1 = single.grow(&allocator).unwrap();
+    assert!(single.help_move(next1));
+    // SAFETY: `single` owns its linked `next` chain until freed.
+    unsafe { Table::free(Box::into_raw_with_allocator(single).0, &allocator) };
+
+    // 4-block table: calls 1..=3 return false, call 4 immediately returns true (`moved == blocks`).
+    let four = Table::new(FIRST_TABLE_BITS + 2, &allocator).unwrap();
+    let next4 = four.grow(&allocator).unwrap();
+    assert!(!four.help_move(next4));
+    assert!(!four.help_move(next4));
+    assert!(!four.help_move(next4));
+    assert!(four.help_move(next4));
+    // SAFETY: `four` owns its linked `next` chain until freed.
+    unsafe { Table::free(Box::into_raw_with_allocator(four).0, &allocator) };
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

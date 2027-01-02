@@ -729,9 +729,17 @@ impl<E: SearchEncoding> Needle<E> {
         simd.call(FindNeedle { needle: self, text, from, last, room })
     }
 
-    /// The first place from `from` on where `text` holds the literal.
+    /// The first place from `from` on where `text` holds the literal, compiled for the active
+    /// SIMD tier token `simd` with zero per-call tier detection or dispatch.
+    #[inline(always)]
+    pub fn find_on<S: Isa>(&self, simd: S, text: &[E::Unit], from: usize) -> Option<usize> {
+        self.find_with(simd, text, from)
+    }
+
+    /// The first place from `from` on where `text` holds the literal, dispatching on `tier`
+    /// without `Tier::detect()`.
     #[inline]
-    pub fn find(&self, text: &[E::Unit], from: usize) -> Option<usize> {
+    pub fn find_tier(&self, tier: Tier, text: &[E::Unit], from: usize) -> Option<usize> {
         let last = text.len().checked_sub(self.len())?;
         if from > last {
             return None;
@@ -740,10 +748,13 @@ impl<E: SearchEncoding> Needle<E> {
             return Some(from);
         }
         let room = text.len() - from - self.probes[1];
-        dispatch(
-            Tier::detect(),
-            FindNeedle { needle: self, text, from, last, room },
-        )
+        dispatch(tier, FindNeedle { needle: self, text, from, last, room })
+    }
+
+    /// The first place from `from` on where `text` holds the literal.
+    #[inline]
+    pub fn find(&self, text: &[E::Unit], from: usize) -> Option<usize> {
+        self.find_tier(Tier::detect(), text, from)
     }
 
     /// The first place from `from` on where contiguous batch buffer `text` holds the literal,
@@ -1113,17 +1124,6 @@ impl Needle<Utf8> {
             equals_folded_inline(slice, &self.units, &self.folds)
         } else {
             slice == &self.units[..]
-        }
-    }
-
-    /// Branchless shifted-vector SIMD test on one 16-byte inlined VARCHAR aux entry `[low, high]`
-    /// whose `size` bytes (`<= 15`) sit in `bytes[1..1 + size]`.
-    #[inline(always)]
-    pub fn find_inlined_varchar<S: Isa>(&self, _simd: S, low: u64, high: u64, size: usize) -> bool {
-        if self.has_fold {
-            self.find_inlined_varchar_impl::<true>(low, high, size)
-        } else {
-            self.find_inlined_varchar_impl::<false>(low, high, size)
         }
     }
 

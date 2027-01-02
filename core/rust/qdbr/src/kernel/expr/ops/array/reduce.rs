@@ -239,9 +239,9 @@ fn sum_elems(elements: &[Element]) -> f64 {
 #[inline(always)]
 fn average_elems(elements: &[Element]) -> f64 {
     if SUMS_BY_COLUMNS {
-        let sum = by_columns::<false>(elements);
+        let (sum, count) = by_columns_with_count::<false>(elements);
         if is_finite(sum) {
-            return sum / count_finite_elems(elements) as f64;
+            return sum / count as f64;
         }
     }
     let (chunks, rest) = elements.as_chunks::<LANES>();
@@ -454,9 +454,9 @@ fn sum_in_order(array: &Array) -> KernelResult<f64> {
 fn average(array: &Array) -> KernelResult<f64> {
     if let Some(elements) = array.contiguous().filter(|_| SUMS_BY_COLUMNS) {
         // an infinite element makes the sum infinite or NaN, as it does Java's
-        let sum = by_columns::<false>(elements);
+        let (sum, count) = by_columns_with_count::<false>(elements);
         if is_finite(sum) {
-            return Ok(sum / count_finite(array)? as f64);
+            return Ok(sum / count as f64);
         }
     }
     let (sum, counts, count) = fold(
@@ -482,10 +482,11 @@ fn average(array: &Array) -> KernelResult<f64> {
 
 /// `sumDouble`, or `sumDoubleKahan` with compensation, of `vec_agg.cpp`: adds
 /// up [`LANES`] columns of elements, then the columns, then the elements of
-/// the last, incomplete row. NULL without an element to add. The compensated
-/// sum skips infinite elements, the other one adds them.
+/// the last, incomplete row, returning `(sum, included_count)` (`(NULL, 0)` without
+/// any included element). When `!IS_COMPENSATED` and `is_finite(sum)`, every included
+/// element was finite, so `included_count` equals the exact finite element count.
 #[inline(always)]
-fn by_columns<const IS_COMPENSATED: bool>(elements: &[Element]) -> f64 {
+fn by_columns_with_count<const IS_COMPENSATED: bool>(elements: &[Element]) -> (f64, usize) {
     let (chunks, tail) = elements.as_chunks::<LANES>();
     let (mut sums, mut compensations) = (splat(0.0), splat(0.0));
     let mut skipped = splat(0i64);
@@ -521,11 +522,17 @@ fn by_columns<const IS_COMPENSATED: bool>(elements: &[Element]) -> f64 {
             skipped += 1;
         }
     }
-    if skipped < elements.len() {
-        kahan.sum
+    let count = elements.len() - skipped;
+    if count > 0 {
+        (kahan.sum, count)
     } else {
-        NULL
+        (NULL, 0)
     }
+}
+
+#[inline(always)]
+fn by_columns<const IS_COMPENSATED: bool>(elements: &[Element]) -> f64 {
+    by_columns_with_count::<IS_COMPENSATED>(elements).0
 }
 
 /// The sum of the lanes in the order of `horizontal_add(Vec8d)`: the halves,
@@ -911,4 +918,48 @@ fn l2_price_row(
 #[cold]
 pub(super) fn not_one_dimensional(position: i64, words: i64) -> Fault {
     RowError::new(ErrorKind::ArrayNotOneDimensional, [position, words]).into()
+}
+
+#[cfg(test)]
+mod average_tests {
+    use super::*;
+
+    fn to_elems(values: &[f64]) -> Vec<Element> {
+        values.iter().map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn average_single_pass_count_handles_finite_nan_inf_and_empty() {
+        // Empty and all-NaN -> NaN
+        assert!(average_elems(&[]).is_nan());
+        assert!(average_elems(&to_elems(&[f64::NAN; 19])).is_nan());
+
+        // Large finite + NaN mix across SIMD lanes and tail
+        let mut vals = Vec::new();
+        for i in 0..75 {
+            if i % 4 == 0 {
+                vals.push(f64::NAN);
+            } else {
+                vals.push((i as f64) * 2.0);
+            }
+        }
+        let elems = to_elems(&vals);
+        let (sum, count) = by_columns_with_count::<false>(&elems);
+        assert!(is_finite(sum));
+        assert_eq!(count, count_finite_elems(&elems));
+        let avg = average_elems(&elems);
+        let expected_sum: f64 = vals.iter().copied().filter(|v| v.is_finite()).sum();
+        let expected_cnt = vals.iter().filter(|v| v.is_finite()).count();
+        assert!((avg - expected_sum / expected_cnt as f64).abs() < 1e-12);
+
+        // +/-Inf forces fallback to finite-only sequential average
+        let with_inf = to_elems(&[10.0, f64::INFINITY, 20.0, f64::NAN, 30.0, f64::NEG_INFINITY]);
+        let (inf_sum, _) = by_columns_with_count::<false>(&with_inf);
+        assert!(!is_finite(inf_sum));
+        assert_eq!(average_elems(&with_inf), 20.0);
+
+        // All +/-Inf -> NaN
+        let only_inf = to_elems(&[f64::INFINITY, f64::NEG_INFINITY, f64::NAN]);
+        assert!(average_elems(&only_inf).is_nan());
+    }
 }

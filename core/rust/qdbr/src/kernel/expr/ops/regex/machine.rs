@@ -269,7 +269,7 @@ impl Machine {
     }
 
     #[inline(always)]
-    fn find_on<S: Isa, T: Text>(
+    pub fn find_on<S: Isa, T: Text>(
         &mut self,
         simd: S,
         program: &Program,

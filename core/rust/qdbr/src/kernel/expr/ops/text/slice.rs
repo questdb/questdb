@@ -35,10 +35,11 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::kernels::{splat, ALL_LANES, LANES, V};
 use crate::kernel::expr::ops::text::kernels::{
-    addresses, compute, heads, is_ascii, is_null, lengths, map_views1, Views,
+    addresses, compute, compute_on, heads, is_ascii, is_null, lengths, map_views1, map_views1_simd,
+    RowView, Views, ViewsMap1,
 };
 use crate::kernel::expr::ops::text::utf::{
-    char_offset, count_chars, decode, is_utf8, DECODE_SPARE,
+    char_offset, count_chars, decode_with, is_utf8_on, is_utf8_with, DECODE_SPARE,
 };
 use crate::kernel::expr::ops::text::{is_constant, text_arg};
 use crate::kernel::expr::ops::{convert_arg, set_conversion, Family};
@@ -180,7 +181,7 @@ unsafe fn prefix_at(addr: u64, byte_len: usize) -> u32 {
 /// UTF-8 `LEFT`/`RIGHT` for a lane without `ASCII_FLAG`, kept inlined into the caller's SIMD tier
 /// with a cold hint so UTF-8 validation and char counting execute with AVX2/AVX-512.
 #[inline(always)]
-fn slice_utf8_slow<const LEFT: bool>(text: View, count: i32) -> View {
+fn slice_utf8_slow<const LEFT: bool, S: Isa>(simd: S, text: View, count: i32) -> View {
     std::hint::cold_path();
     // SAFETY: called only on selected non-null VARCHAR views.
     let bytes = unsafe { text.units::<Utf8>() };
@@ -192,7 +193,7 @@ fn slice_utf8_slow<const LEFT: bool>(text: View, count: i32) -> View {
             bytes.len() - taken
         }
     } else {
-        if !is_utf8(bytes) {
+        if !is_utf8_on(simd, bytes) {
             return View::NULL;
         }
         cut_chars(bytes, count, LEFT)
@@ -302,6 +303,74 @@ fn end_utf16<const LEFT: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
     )
 }
 
+#[derive(Copy, Clone)]
+struct EndUtf8Scalar<const LEFT: bool> {
+    count: i32,
+    is_neg: bool,
+    mag: u64,
+}
+
+impl<const LEFT: bool> ViewsMap1 for EndUtf8Scalar<LEFT> {
+    #[inline(always)]
+    fn apply<S: Isa>(self, simd: S, views: &Views) -> Views {
+        let h = heads(views);
+        let addr = addresses(views);
+        let null = is_null(h);
+        let len = lengths(h);
+        let fast = null | is_ascii(h) | len.simd_eq(splat(0));
+        let mut slow = (!fast).to_bitmask() & ALL_LANES;
+        let taken = slice_length_vec(len, self.is_neg, self.mag);
+        let mut result = if LEFT {
+            let mask = splat(ASCII_FLAG) | prefix_keep_mask::<Utf8>(taken);
+            let new_head = null.select(splat(NULL_HEAD), (h & mask) | taken);
+            View::of_words(new_head, addr)
+        } else {
+            let cut = len - taken;
+            build_right_views::<Utf8>(h, addr, taken, cut, null, slow)
+        };
+        while slow != 0 {
+            let lane = slow.trailing_zeros() as usize % LANES;
+            slow &= slow - 1;
+            result[lane] = slice_utf8_slow::<LEFT, _>(simd, views[lane], self.count);
+        }
+        result
+    }
+}
+
+struct EndUtf8Rows<'a, const LEFT: bool> {
+    texts: PerRow<'a, View>,
+    counts: PerRow<'a, i32>,
+}
+
+impl<const LEFT: bool> RowView for EndUtf8Rows<'_, LEFT> {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, simd: S, row: usize, _: &mut Arena) -> Result<View, Fault> {
+        let (text, count) = (self.texts.at(row), self.counts.at(row));
+        if text.is_null() || count == INT_NULL {
+            return Ok(View::NULL);
+        }
+        // SAFETY: as in `end_utf16`, for VARCHAR.
+        let bytes = unsafe { text.units::<Utf8>() };
+        let cut = if text.is_ascii() || bytes.is_ascii() {
+            let taken = slice_length(bytes.len(), count);
+            if LEFT {
+                taken
+            } else {
+                bytes.len() - taken
+            }
+        } else {
+            if !is_utf8_on(simd, bytes) {
+                return Ok(View::NULL);
+            }
+            cut_chars(bytes, count, LEFT)
+        };
+        if LEFT {
+            return Ok(text.first::<Utf8>(cut));
+        }
+        Ok(View::text::<Utf8>(&bytes[cut..], text.is_ascii())?)
+    }
+}
+
 /// LEFT, or RIGHT, of a VARCHAR, by characters: NULL when the text is no
 /// UTF-8.
 fn end_utf8<const LEFT: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
@@ -313,67 +382,14 @@ fn end_utf8<const LEFT: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ker
         }
         let is_neg = count < 0;
         let mag = count.unsigned_abs() as u64;
-        return map_views1(
-            cx,
-            a,
-            out,
-            #[inline(always)]
-            move |views| {
-                let h = heads(views);
-                let addr = addresses(views);
-                let null = is_null(h);
-                let len = lengths(h);
-                let fast = null | is_ascii(h) | len.simd_eq(splat(0));
-                let mut slow = (!fast).to_bitmask() & ALL_LANES;
-                let taken = slice_length_vec(len, is_neg, mag);
-                let mut result = if LEFT {
-                    let mask = splat(ASCII_FLAG) | prefix_keep_mask::<Utf8>(taken);
-                    let new_head = null.select(splat(NULL_HEAD), (h & mask) | taken);
-                    View::of_words(new_head, addr)
-                } else {
-                    let cut = len - taken;
-                    build_right_views::<Utf8>(h, addr, taken, cut, null, slow)
-                };
-                while slow != 0 {
-                    let lane = slow.trailing_zeros() as usize % LANES;
-                    slow &= slow - 1;
-                    result[lane] = slice_utf8_slow::<LEFT>(views[lane], count);
-                }
-                result
-            },
-        );
+        return map_views1_simd(cx, a, out, EndUtf8Scalar::<LEFT> { count, is_neg, mag });
     }
     let (texts, counts) = (a.per_row::<View>(cx.rows)?, b.per_row::<i32>(cx.rows)?);
-    compute(
+    compute_on(
         cx,
         a.is_scalar() && b.is_scalar(),
         out,
-        #[inline(always)]
-        |row, _| {
-            let (text, count) = (texts.at(row), counts.at(row));
-            if text.is_null() || count == INT_NULL {
-                return Ok(View::NULL);
-            }
-            // SAFETY: as in `end_utf16`, for VARCHAR.
-            let bytes = unsafe { text.units::<Utf8>() };
-            let cut = if text.is_ascii() || bytes.is_ascii() {
-                let taken = slice_length(bytes.len(), count);
-                if LEFT {
-                    taken
-                } else {
-                    bytes.len() - taken
-                }
-            } else {
-                if !is_utf8(bytes) {
-                    return Ok(View::NULL);
-                }
-                cut_chars(bytes, count, LEFT)
-            };
-            if LEFT {
-                return Ok(text.first::<Utf8>(cut));
-            }
-            Ok(View::text::<Utf8>(&bytes[cut..], text.is_ascii())?)
-        },
+        EndUtf8Rows::<LEFT> { texts, counts },
     )
 }
 
@@ -571,7 +587,7 @@ fn keep_valid_utf8(
         let is_valid = text.is_ascii() || {
             let bytes = unsafe { text.units::<Utf8>() };
             crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(bytes, tier)
-                || is_utf8(bytes)
+                || is_utf8_with(tier, bytes)
         };
         if is_valid {
             kept.reserve(sel.len())?;
@@ -601,10 +617,10 @@ impl SimdTask for KeepValidUtf8<'_> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
         let Self { views, sel, kept } = self;
         #[inline(always)]
-        fn keep_chunk(chunk: &Views) -> u64 {
+        fn keep_chunk<S: Isa>(simd: S, chunk: &Views) -> u64 {
             let h = heads(chunk);
             let present = !is_null(h);
             let mut bits = present.to_bitmask() & ALL_LANES;
@@ -616,7 +632,7 @@ impl SimdTask for KeepValidUtf8<'_> {
                 // SAFETY: lane is present and selected.
                 let bytes = unsafe { chunk[lane].units::<Utf8>() };
                 if !crate::parquet_read::decoders::ascii::is_ascii_bytes_inline(bytes)
-                    && !is_utf8(bytes)
+                    && !is_utf8_on(simd, bytes)
                 {
                     bits &= !(1u64 << lane);
                 }
@@ -628,7 +644,7 @@ impl SimdTask for KeepValidUtf8<'_> {
                 let slice = &views[..rows.min(views.len())];
                 let (chunks, tail) = slice.as_chunks::<LANES>();
                 for (i, chunk) in chunks.iter().enumerate() {
-                    let mut bits = keep_chunk(chunk);
+                    let mut bits = keep_chunk(simd, chunk);
                     let base = (i * LANES) as u32;
                     while bits != 0 {
                         let lane = bits.trailing_zeros();
@@ -643,7 +659,7 @@ impl SimdTask for KeepValidUtf8<'_> {
                             // SAFETY: row is selected.
                             let bytes = unsafe { text.units::<Utf8>() };
                             crate::parquet_read::decoders::ascii::is_ascii_bytes_inline(bytes)
-                                || is_utf8(bytes)
+                                || is_utf8_on(simd, bytes)
                         })
                     {
                         kept.push((base + i) as u32)?;
@@ -660,7 +676,7 @@ impl SimdTask for KeepValidUtf8<'_> {
                             // SAFETY: row is selected.
                             let bytes = unsafe { text.units::<Utf8>() };
                             crate::parquet_read::decoders::ascii::is_ascii_bytes_inline(bytes)
-                                || is_utf8(bytes)
+                                || is_utf8_on(simd, bytes)
                         })
                     {
                         kept.push(row)?;
@@ -872,7 +888,7 @@ fn between_utf8_non_ascii(
     end_raw: usize,
     arena: &mut Arena,
 ) -> KernelResult<View> {
-    if !is_utf8(bytes) {
+    if !is_utf8_with(tier, bytes) {
         return Ok(View::NULL);
     }
     if end_raw <= start_idx {
@@ -979,7 +995,7 @@ fn between_utf8_non_ascii(
             pos += mid.len();
         } else {
             // `bytes` was validated as UTF-8 above and `byte_start`/`byte_end` are char boundaries.
-            let Some(decoded) = decode(mid, &mut target[pos..]) else {
+            let Some(decoded) = decode_with(tier, mid, &mut target[pos..]) else {
                 return Ok(View::NULL);
             };
             pos += decoded;
@@ -1076,12 +1092,12 @@ fn substring_utf8_scalar_bounds(
 
     // Empty slice: no UTF-16 bytes written; only validate non-ASCII rows for invalid UTF-8.
     if end_raw <= start_idx {
-        return map_views1(
-            cx,
-            a,
-            out,
+        #[derive(Copy, Clone)]
+        struct EmptySliceUtf8;
+
+        impl ViewsMap1 for EmptySliceUtf8 {
             #[inline(always)]
-            |views| {
+            fn apply<S: Isa>(self, simd: S, views: &Views) -> Views {
                 let h = heads(views);
                 let null = is_null(h);
                 let fast = null | is_ascii(h) | lengths(h).simd_eq(splat(0));
@@ -1095,7 +1111,7 @@ fn substring_utf8_scalar_bounds(
                     let bytes = unsafe { views[lane].units::<Utf8>() };
                     res[lane] =
                         if crate::parquet_read::decoders::ascii::is_ascii_bytes_inline(bytes)
-                            || is_utf8(bytes)
+                            || is_utf8_on(simd, bytes)
                         {
                             View::from_parts(0, true, 0, 0)
                         } else {
@@ -1103,8 +1119,10 @@ fn substring_utf8_scalar_bounds(
                         };
                 }
                 res
-            },
-        );
+            }
+        }
+
+        return map_views1_simd(cx, a, out, EmptySliceUtf8);
     }
 
     let input = match a.per_row::<View>(cx.rows)? {
@@ -1482,26 +1500,30 @@ fn substring_utf8<const CONSTANT: bool>(
     let texts = a.per_row::<View>(cx.rows)?;
     let is_shared = a.is_scalar() && b.is_scalar() && c.is_scalar();
     let (starts, lengths) = (b.per_row::<i32>(cx.rows)?, c.per_row::<i32>(cx.rows)?);
-    compute(
-        cx,
-        is_shared,
-        out,
+    struct SubstringUtf8Rows<'a, const CONSTANT: bool> {
+        tier: Tier,
+        texts: PerRow<'a, View>,
+        starts: PerRow<'a, i32>,
+        lengths: PerRow<'a, i32>,
+    }
+
+    impl<const CONSTANT: bool> RowView for SubstringUtf8Rows<'_, CONSTANT> {
         #[inline(always)]
-        |row, arena| {
-            let text = texts.at(row);
+        fn view<S: Isa>(&mut self, simd: S, row: usize, arena: &mut Arena) -> Result<View, Fault> {
+            let text = self.texts.at(row);
             if text.is_null() {
                 return Ok(View::NULL);
             }
             // Validate UTF-8 before raising NegativeSubstringLength, matching Java's
             // VarcharFunction.getStrA evaluation order.
             if !text.is_ascii() {
-                // SAFETY: `compute` asks for selected non-null VARCHAR rows.
+                // SAFETY: `compute_on` asks for selected non-null VARCHAR rows.
                 let bytes = unsafe { text.units::<Utf8>() };
-                if !bytes.is_ascii() && !is_utf8(bytes) {
+                if !bytes.is_ascii() && !is_utf8_on(simd, bytes) {
                     return Ok(View::NULL);
                 }
             }
-            let (start, length) = (starts.at(row), lengths.at(row));
+            let (start, length) = (self.starts.at(row), self.lengths.at(row));
             if CONSTANT && start.wrapping_add(length) < 1 || start == INT_NULL || length == INT_NULL
             {
                 return Ok(View::NULL);
@@ -1515,7 +1537,86 @@ fn substring_utf8<const CONSTANT: bool>(
             } else {
                 0
             };
-            Ok(between_utf8(tier, text, start_idx, end_raw, arena)?)
-        },
+            Ok(between_utf8(self.tier, text, start_idx, end_raw, arena)?)
+        }
+    }
+
+    compute_on(
+        cx,
+        is_shared,
+        out,
+        SubstringUtf8Rows::<CONSTANT> { tier, texts, starts, lengths },
     )
+}
+
+#[cfg(test)]
+mod negative_length_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::layouts::{utf16, Column};
+    use crate::kernel::expr::tests::{fixed, state_on, Writer};
+
+    #[test]
+    fn negative_length_raises_error_for_column_and_nonsimplifiable_constant() {
+        let tas = TestAllocatorState::new();
+        for ty in [SqlType::STRING, SqlType::VARCHAR] {
+            let input = if ty == SqlType::STRING {
+                Column::strings(&[Some(utf16("abc")), None])
+            } else {
+                Column::varchar(&[Some(b"abc".to_vec()), None])
+            };
+
+            // Dynamic (column) negative length with small start raises NegativeSubstringLength.
+            let mut w_dyn = Writer::default();
+            let col = w_dyn.column(0, ty);
+            let start = w_dyn.constant(SqlType::INT, &1i32.to_le_bytes());
+            let len_col = w_dyn.column(1, SqlType::INT);
+            let sub = w_dyn.call("SUBSTRING", SqlType::STRING, &[col, start, len_col]);
+            w_dyn.root(sub);
+            let mut s_dyn = state_on(&w_dyn, Tier::detect(), &tas);
+            s_dyn.open().unwrap();
+            let lens = [-5i32, -5];
+            // SAFETY: `input` and `lens` outlive `evaluate`.
+            unsafe { s_dyn.evaluate(&[input.desc(), fixed(SqlType::INT, &lens)], 2) }.unwrap();
+            assert_eq!(s_dyn.errors().len(), 1, "ty={ty}");
+            assert_eq!(s_dyn.errors()[0].row, 0, "ty={ty}");
+            assert_eq!(
+                s_dyn.errors()[0].kind,
+                ErrorKind::NegativeSubstringLength as u16,
+                "ty={ty}"
+            );
+
+            // Constant negative length where `start + length >= 1` also raises NegativeSubstringLength.
+            let mut w = Writer::default();
+            let col = w.column(0, ty);
+            let start = w.constant(SqlType::INT, &10i32.to_le_bytes());
+            let len = w.constant(SqlType::INT, &(-5i32).to_le_bytes());
+            let sub = w.call("SUBSTRING", SqlType::STRING, &[col, start, len]);
+            w.root(sub);
+            let mut s = state_on(&w, Tier::detect(), &tas);
+            s.open().unwrap();
+            // SAFETY: `input` outlives `evaluate`.
+            unsafe { s.evaluate(&[input.desc()], 2) }.unwrap();
+            assert_eq!(s.errors().len(), 1, "ty={ty}");
+            assert_eq!(s.errors()[0].row, 0, "ty={ty}");
+            assert_eq!(
+                s.errors()[0].kind,
+                ErrorKind::NegativeSubstringLength as u16,
+                "ty={ty}"
+            );
+
+            // INT_NULL length must still return NULL without raising NegativeSubstringLength.
+            let mut w_null = Writer::default();
+            let col = w_null.column(0, ty);
+            let start = w_null.constant(SqlType::INT, &1i32.to_le_bytes());
+            let len = w_null.constant(SqlType::INT, &INT_NULL.to_le_bytes());
+            let sub = w_null.call("SUBSTRING", SqlType::STRING, &[col, start, len]);
+            w_null.root(sub);
+            let mut s_null = state_on(&w_null, Tier::detect(), &tas);
+            s_null.open().unwrap();
+            // SAFETY: `input` outlives `evaluate`.
+            unsafe { s_null.evaluate(&[input.desc()], 2) }.unwrap();
+            assert!(s_null.errors().is_empty(), "ty={ty}");
+        }
+    }
 }
