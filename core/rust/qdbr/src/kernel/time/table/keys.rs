@@ -89,7 +89,7 @@ pub(super) const READ_ROWS: usize = 512;
 /// memory of keys that do not come again, as the ids of orders.
 const MIN_FORGOTTEN: usize = if cfg!(test) { 1 << 10 } else { 1 << 20 };
 
-/// Base estimated bytes per key across `KeyMap`, `Track`, `HeldRows`, and `Waiting` (`time.md` H4).
+/// Base estimated bytes per key across `KeyMap`, `Track`, `HeldRows`, and `Waiting`.
 /// Combined with actual key stride and live allocator headroom so memory-limited queries do not
 /// prematurely forget keys far below `query_limit`.
 const MIN_LIMIT_PER_KEY: usize = 160;
@@ -609,7 +609,7 @@ impl SearchKeys {
     }
 
     /// The number of keys that the query has the memory for, based on actual key stride rather
-    /// than a fixed 1 KiB over-estimate (`time.md` H4).
+    /// than a fixed 1 KiB over-estimate.
     fn limit(&self) -> usize {
         let Some(limit) = self.left.allocator().query_limit() else {
             return usize::MAX;

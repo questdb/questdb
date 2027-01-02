@@ -821,6 +821,7 @@ impl LatestDriver {
         }
         self.found = Some(latest.add_place(self.spare.take(), allocator)?);
         self.read = 0;
+        self.counted = 0;
         Ok(())
     }
 

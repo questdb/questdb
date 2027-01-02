@@ -36,11 +36,12 @@ use crate::kernel::row_store::Block;
 use crate::kernel::runtime_filter::bloom::{lookup_chunk, WordBloom};
 use crate::kernel::runtime_filter::minmax::{utf16_bytes_to_canonical_utf8, ExactValues, MinMax};
 use std::cell::UnsafeCell;
+use std::ptr;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdInt;
 use std::simd::{i32x16, u32x16, Select};
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 pub const TIER1_MAX_SYMBOLS: usize = 65_536;
@@ -254,14 +255,18 @@ struct DenseBuilder {
     next_word: AtomicUsize,
     any_match: AtomicBool,
     failed: AtomicBool,
+    /// Stable raw data pointer to the heap allocation inside `words_buf`, initialized once by the
+    /// creator before publishing this builder to `in_flight` so helpers never form concurrent
+    /// `&mut` references to `words_buf`.
+    words_ptr: AtomicPtr<u64>,
     words_buf: UnsafeCell<Option<AcVec<u64>>>,
     state: Mutex<DenseBuilderState>,
     done: Condvar,
 }
 
-// SAFETY: `words_buf` is written strictly to disjoint claimed ranges `[start_word..end_word)`
-// while `active_helpers > 0`, and taken exclusively by the last helper after `active_helpers`
-// drops to 0 under `state` synchronization.
+// SAFETY: `words_ptr` points to the heap allocation owned by `words_buf`, written strictly to
+// disjoint claimed ranges `[start_word..end_word)` while `active_helpers > 0`, and `words_buf`
+// is taken exclusively by the last helper after `active_helpers` drops to 0 under `state` sync.
 unsafe impl Send for DenseBuilder {}
 // SAFETY: as above.
 unsafe impl Sync for DenseBuilder {}
@@ -277,6 +282,7 @@ impl DenseBuilder {
             next_word: AtomicUsize::new(0),
             any_match: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            words_ptr: AtomicPtr::new(ptr::null_mut()),
             words_buf: UnsafeCell::new(Some(words)),
             state: Mutex::new(DenseBuilderState {
                 active_helpers: 1,
@@ -288,15 +294,24 @@ impl DenseBuilder {
         }
     }
 
-    #[inline(always)]
-    fn words_ptr(&self) -> *mut u64 {
-        // SAFETY: `words_buf` stays `Some` until the last helper decrements `active_helpers` to 0.
-        unsafe {
+    /// Publishes the stable heap pointer of `words_buf` once before this builder is visible to
+    /// peer threads.
+    ///
+    /// # Safety
+    /// Caller holds exclusive access to `self` before any other thread can observe it.
+    unsafe fn publish_words_ptr(&self) {
+        // SAFETY: sole owner before publishing into `in_flight`.
+        let ptr = unsafe {
             (*self.words_buf.get())
                 .as_mut()
-                .unwrap_unchecked()
-                .as_mut_ptr()
-        }
+                .map_or(ptr::null_mut(), AcVec::as_mut_ptr)
+        };
+        self.words_ptr.store(ptr, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn words_ptr(&self) -> *mut u64 {
+        self.words_ptr.load(Ordering::Acquire)
     }
 
     fn record_error(&self, err: KernelError) {
@@ -312,30 +327,40 @@ impl DenseBuilder {
     }
 }
 
-/// Ensures a panicking cooperative helper decrements `active_helpers` and wakes peers so
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BuilderGuardState {
+    Working,
+    Finalizing,
+    Disarmed,
+}
+
+/// Ensures a panicking cooperative helper (during work or finalization) decrements
+/// `active_helpers` as needed, removes `builder` from `in_flight`, and wakes peers so
 /// `Condvar::wait_while` can never hang.
 struct BuilderPanicGuard<'a> {
     cache: &'a SymbolFilterCache,
     builder: &'a Arc<DenseBuilder, QdbAllocator>,
-    armed: bool,
+    state: BuilderGuardState,
 }
 
 impl Drop for BuilderPanicGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.builder.failed.store(true, Ordering::Release);
-        let is_last = {
-            let mut st = self
-                .builder
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            st.active_helpers = st.active_helpers.saturating_sub(1);
-            st.active_helpers == 0
+        let is_last = match self.state {
+            BuilderGuardState::Disarmed => return,
+            BuilderGuardState::Finalizing => true,
+            BuilderGuardState::Working => {
+                self.builder.failed.store(true, Ordering::Release);
+                let mut st = self
+                    .builder
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.active_helpers = st.active_helpers.saturating_sub(1);
+                st.active_helpers == 0
+            }
         };
         if is_last {
+            self.builder.failed.store(true, Ordering::Release);
             // SAFETY: last helper; no other thread accesses `words_buf`.
             let _ = unsafe { (*self.builder.words_buf.get()).take() };
             self.cache.remove_in_flight(self.builder);
@@ -344,9 +369,11 @@ impl Drop for BuilderPanicGuard<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.result = Some(Ok(None));
-            st.finished = true;
-            self.builder.done.notify_all();
+            if !st.finished {
+                st.result = Some(Ok(None));
+                st.finished = true;
+                self.builder.done.notify_all();
+            }
         }
     }
 }
@@ -613,6 +640,8 @@ impl SymbolFilterCache {
                             Err(e) if e.is_out_of_memory() => return Ok(None),
                             Err(e) => return Err(e),
                         };
+                        // SAFETY: `b` is not yet published into `in_flight`.
+                        unsafe { b.publish_words_ptr() };
                         if active.push(Arc::clone(&b)).is_err() {
                             let _ = take_last_alloc_error();
                             return Ok(None);
@@ -622,7 +651,11 @@ impl SymbolFilterCache {
                 }
             };
 
-            let mut guard = BuilderPanicGuard { cache: self, builder: &builder, armed: true };
+            let mut guard = BuilderPanicGuard {
+                cache: self,
+                builder: &builder,
+                state: BuilderGuardState::Working,
+            };
             let words_ptr = builder.words_ptr();
             let target_count = builder.symbol_count as usize;
             let mut local_any = false;
@@ -679,14 +712,17 @@ impl SymbolFilterCache {
                 builder.any_match.store(true, Ordering::Relaxed);
             }
 
-            // Disarm panic guard before normal completion handoff.
-            guard.armed = false;
+            // Transition panic guard for normal completion handoff: non-last helpers disarm after
+            // decrementing `active_helpers`, while the last helper stays guarded in `Finalizing`
+            // until `st.finished = true` wakes all peer waiters.
             let (is_last, taken_error) = {
                 let mut st = builder.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.active_helpers -= 1;
                 if st.active_helpers == 0 {
+                    guard.state = BuilderGuardState::Finalizing;
                     (true, st.error.take())
                 } else {
+                    guard.state = BuilderGuardState::Disarmed;
                     let st = builder
                         .done
                         .wait_while(st, |s| !s.finished)
@@ -756,6 +792,7 @@ impl SymbolFilterCache {
                 st.result = Some(final_res);
                 st.finished = true;
                 builder.done.notify_all();
+                guard.state = BuilderGuardState::Disarmed;
             }
             return out;
         }

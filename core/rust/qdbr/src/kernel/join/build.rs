@@ -487,7 +487,7 @@ enum Task {
     PopulateSymbolFilters(Range<usize>),
     /// Adds the keys of rows to a shared [`KeySet`](super::places::KeySet) atomically.
     Mark(RowRun),
-    /// Adds the keys of a worker's runs into a private non-atomic bitset (`join.md` H2).
+    /// Adds the keys of a worker's runs into a private non-atomic bitset.
     MarkLocal(AcVec<RowRun>),
     /// SIMD OR-merges worker-private bitsets into `KeySet` over a disjoint word range.
     MergeMark(Range<usize>),
@@ -611,8 +611,8 @@ struct Merge {
     is_indexed: bool,
     /// Whether some key of a set came twice.
     has_repeats: AtomicBool,
-    /// Whether `Index::Ordered` skipped `Step::Spread` because every source arrived pre-sorted
-    /// (`join.md` F2). When true, `source.rows` stay alive until after `Step::Lay`/`Step::Fill`.
+    /// Whether `Index::Ordered` skipped `Step::Spread` because every source arrived pre-sorted.
+    /// When true, `source.rows` stay alive until after `Step::Lay`/`Step::Fill`.
     is_sorted_ordered: bool,
     /// Whether the number of a key does not tell its rows, see [`Laid::needs_entries`], and the
     /// number of rows that the partitions kept.
@@ -627,7 +627,7 @@ struct Merge {
     pending_filters: AcVec<usize>,
     /// Indices into `runtime_filters` populated in parallel from the `seen` symbol bitset.
     pending_symbol_filters: AcVec<usize>,
-    /// Worker-private bitsets awaiting SIMD OR-merge into `Index::Set` (`join.md` H2).
+    /// Worker-private bitsets awaiting SIMD OR-merge into `Index::Set`.
     mark_locals: AcVec<Block>,
     /// Preserved `seen` symbol bitset for a single-key `SYMBOL` join that picked
     /// `BuildSymbols::Mapped` while a runtime filter is attached.
@@ -1165,7 +1165,7 @@ impl Merge {
     }
 
     /// Adds the keys to the set, if the table is one, with per-worker private bitsets on
-    /// multi-threaded builds to eliminate shared atomic `fetch_or` contention (`join.md` H2).
+    /// multi-threaded builds to eliminate shared atomic `fetch_or` contention.
     fn plan_mark(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
         let Index::Set(set) = &self.table.index else {
             return Ok(());
@@ -1249,7 +1249,7 @@ impl Merge {
                 })?;
             }
             // SAFETY: exclusive access to `set` during `plan_merge_mark`.
-            if unsafe { set.merge_local_range(&slices, 0..word_count, needs_unique) } {
+            if unsafe { set.merge_local_range(&slices, 0..word_count, needs_unique, self.tier) } {
                 *self.has_repeats.get_mut() = true;
             }
             self.mark_locals.clear();
@@ -1303,7 +1303,7 @@ impl Merge {
             _ => self.partitioning.bits > 0,
         };
         if has_parts {
-            // Pre-sorted Ordered build fast path (`join.md` F2): when every non-empty source
+            // Pre-sorted Ordered build fast path: when every non-empty source
             // collected keys in non-decreasing Ordered place order without mid-collection hashing,
             // skip `split_by` and slice each source's sorted runs per partition in `plan_lay`.
             if matches!(self.table.index, Index::Ordered(_))
@@ -1922,7 +1922,7 @@ impl Merge {
                                     word_count,
                                 ))?;
                             }
-                            if set.merge_local_range(&slices, word_range, needs_unique) {
+                            if set.merge_local_range(&slices, word_range, needs_unique, tier) {
                                 self.has_repeats.store(true, Ordering::Relaxed);
                             }
                         }

@@ -96,7 +96,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
     // Soft cap on buffered ordered Phase 0 left bytes per round across workers (unlimited mode).
     private static final long MAX_ORDERED_ROUND_BYTES = 128L << 20;
     private static final int MAX_ROUND_WIDTH = 32;
-    // Ordered single-SYMBOL joins with <= 10K static symbols run 1.5-1.7x faster in TableSearch (time.md H3).
+    // Ordered single-SYMBOL joins with <= 10K static symbols run 1.5-1.7x faster in TableSearch.
     private static final int MAX_SEARCH_SYMBOL_COUNT = 10_000;
     private static final int MAX_TOTAL_RANGES = 256;
     private static final long MIN_MEMORY_LIMIT_FOR_RANGES = 32L << 20;
@@ -815,13 +815,13 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 || (isOrdered && (long) activeDrivers * leftRowBytes * BatchRuntime.BATCH_ROW_COUNT > avail / LIMIT_PART)) {
             return true;
         }
-        // Account for per-driver right hash table + kept row snapshots under memory limits (time.md H1).
+        // Account for per-driver right hash table + kept row snapshots under memory limits.
         final long estKeysPerDriver = staticRightSymCount >= 0
                 ? Math.min(rightRows, staticRightSymCount)
                 : Math.min(rightRows / Math.max(1, activeDrivers), 1L << 20);
         final long perKeyBytes = rightRowBytes + 24L;
-        final long estRightBytes = (long) activeDrivers * estKeysPerDriver * perKeyBytes;
-        return estRightBytes > avail / 2L;
+        final long denom = Math.max(1L, (long) activeDrivers * perKeyBytes);
+        return estKeysPerDriver > (avail / 2L) / denom;
     }
 
     private boolean exceedsStoreBudget(@Nullable MemoryTracker memoryTracker) {
@@ -1597,11 +1597,10 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                     attachRightSymbolOwner(masterCount);
                     slaveOutCols.remapWrappedKeys(completedLeft, 0, output, masterCount, rowCount);
                 } else if (step == NativeTimeJoins.RANGE_STEP_HAS_PARTIAL_OUTPUT) {
-                    assert !slaveOutCols.hasWrappedKeys() || (input.totalRanges == 1 && !input.hasPrefix);
+                    assert !slaveOutCols.hasWrappedKeys();
                     publishPickedLeftColumns(completedLeft, nativeOut, rowCount);
                     slaveOutCols.publish(nativeOut, masterCount, output, masterCount);
                     attachRightSymbolOwner(masterCount);
-                    slaveOutCols.remapWrappedKeys(completedLeft, 0, output, masterCount, rowCount);
                 } else {
                     assert !slaveOutCols.hasWrappedKeys();
                     masterOutCols.publish(nativeOut, 0, output, 0);

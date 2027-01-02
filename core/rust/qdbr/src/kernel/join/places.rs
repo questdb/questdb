@@ -259,7 +259,7 @@ impl KeySet {
 
     /// Adds the keys of `run` into a worker-private non-atomic bitset `words`, setting
     /// `has_repeats` if a key appears twice within this worker. Eliminates cross-core atomic
-    /// `fetch_or` cache-line contention on scattered multi-threaded builds (`join.md` H2).
+    /// `fetch_or` cache-line contention on scattered multi-threaded builds.
     ///
     /// # Safety
     /// The rows start with a `W` lying in `self.places`, and `words.len() >= self.word_count()`.
@@ -313,8 +313,8 @@ impl KeySet {
         }
     }
 
-    /// Merges worker-private bitsets `locals` into `self` over `word_range` using 512-bit
-    /// (`u64x8`) SIMD ORs, returning whether any bit overlapped across bitsets when
+    /// Merges worker-private bitsets `locals` into `self` over `word_range` using SIMD ORs
+    /// dispatched at `tier`, returning whether any bit overlapped across bitsets when
     /// `check_repeats` is true.
     ///
     /// # Safety
@@ -325,63 +325,22 @@ impl KeySet {
         locals: &[&[u64]],
         word_range: Range<usize>,
         check_repeats: bool,
+        tier: Tier,
     ) -> bool {
         if locals.is_empty() || word_range.is_empty() {
             return false;
+        }
+        for local in locals {
+            assert!(local.len() >= word_range.end);
         }
         // SAFETY: caller guarantees disjoint mutable access to `word_range` of `self.bits`.
         let dst = unsafe {
             std::slice::from_raw_parts_mut(self.word(0).add(word_range.start), word_range.len())
         };
-        let base = word_range.start;
-        let len = dst.len();
-        let simd_len = len & !7;
-        let mut found_repeat = false;
-
-        if check_repeats {
-            let mut dup_acc = u64x8::splat(0);
-            let mut i = 0usize;
-            while i < simd_len {
-                let mut acc = u64x8::from_slice(&dst[i..i + 8]);
-                for local in locals {
-                    let v = u64x8::from_slice(&local[base + i..base + i + 8]);
-                    dup_acc |= acc & v;
-                    acc |= v;
-                }
-                acc.copy_to_slice(&mut dst[i..i + 8]);
-                i += 8;
-            }
-            if dup_acc.simd_ne(u64x8::splat(0)).any() {
-                found_repeat = true;
-            }
-            for i in simd_len..len {
-                let mut acc = dst[i];
-                for local in locals {
-                    let v = local[base + i];
-                    found_repeat |= (acc & v) != 0;
-                    acc |= v;
-                }
-                dst[i] = acc;
-            }
-        } else {
-            let mut i = 0usize;
-            while i < simd_len {
-                let mut acc = u64x8::from_slice(&dst[i..i + 8]);
-                for local in locals {
-                    acc |= u64x8::from_slice(&local[base + i..base + i + 8]);
-                }
-                acc.copy_to_slice(&mut dst[i..i + 8]);
-                i += 8;
-            }
-            for i in simd_len..len {
-                let mut acc = dst[i];
-                for local in locals {
-                    acc |= local[base + i];
-                }
-                dst[i] = acc;
-            }
-        }
-        found_repeat
+        dispatch(
+            tier,
+            MergeLocalRange { dst, locals, base: word_range.start, check_repeats },
+        )
     }
 
     /// Frees the bitset block once no probes read this set.
@@ -1411,6 +1370,82 @@ fn search<L: Lookup, F: Found>(
         dispatch(tier, Search::<_, _, true> { places, words, lookup, found })
     } else {
         dispatch(tier, Search::<_, _, false> { places, words, lookup, found })
+    }
+}
+
+/// SIMD-dispatched OR-merge of worker-private [`KeySet`] bitsets into a disjoint slice of the
+/// shared bitset, optionally detecting overlapping bits across bitsets.
+struct MergeLocalRange<'a> {
+    dst: &'a mut [u64],
+    locals: &'a [&'a [u64]],
+    base: usize,
+    check_repeats: bool,
+}
+
+impl SimdTask for MergeLocalRange<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        let Self { dst, locals, base, check_repeats } = self;
+        let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+        let simd_len = dst_chunks.len() * 8;
+        let mut found_repeat = false;
+
+        if check_repeats {
+            let mut dup_acc = u64x8::splat(0);
+            for (chunk_idx, dst_chunk) in dst_chunks.iter_mut().enumerate() {
+                let offset = base + chunk_idx * 8;
+                let mut acc = u64x8::from_array(*dst_chunk);
+                for &local in locals {
+                    // SAFETY: `merge_local_range` asserts `local.len() >= base + dst.len()`, and
+                    // `offset + 8 <= base + simd_len <= base + dst.len()`.
+                    let v = u64x8::from_array(unsafe {
+                        *local.as_ptr().add(offset).cast::<[u64; 8]>()
+                    });
+                    dup_acc |= acc & v;
+                    acc |= v;
+                }
+                *dst_chunk = acc.to_array();
+            }
+            if dup_acc.to_array().into_iter().fold(0u64, |a, b| a | b) != 0 {
+                found_repeat = true;
+            }
+            for (j, dst_word) in dst_tail.iter_mut().enumerate() {
+                let offset = base + simd_len + j;
+                let mut acc = *dst_word;
+                for &local in locals {
+                    // SAFETY: `offset < base + dst.len() <= local.len()`.
+                    let v = unsafe { *local.get_unchecked(offset) };
+                    found_repeat |= (acc & v) != 0;
+                    acc |= v;
+                }
+                *dst_word = acc;
+            }
+        } else {
+            for (chunk_idx, dst_chunk) in dst_chunks.iter_mut().enumerate() {
+                let offset = base + chunk_idx * 8;
+                let mut acc = u64x8::from_array(*dst_chunk);
+                for &local in locals {
+                    // SAFETY: `merge_local_range` asserts `local.len() >= base + dst.len()`, and
+                    // `offset + 8 <= base + simd_len <= base + dst.len()`.
+                    acc |= u64x8::from_array(unsafe {
+                        *local.as_ptr().add(offset).cast::<[u64; 8]>()
+                    });
+                }
+                *dst_chunk = acc.to_array();
+            }
+            for (j, dst_word) in dst_tail.iter_mut().enumerate() {
+                let offset = base + simd_len + j;
+                let mut acc = *dst_word;
+                for &local in locals {
+                    // SAFETY: `offset < base + dst.len() <= local.len()`.
+                    acc |= unsafe { *local.get_unchecked(offset) };
+                }
+                *dst_word = acc;
+            }
+        }
+        found_repeat
     }
 }
 

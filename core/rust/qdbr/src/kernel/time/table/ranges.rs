@@ -68,8 +68,9 @@ use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::cell::UnsafeCell;
 use std::mem::align_of;
+use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// Sentinel right-row location meaning no match (NULL right columns).
@@ -435,7 +436,7 @@ struct OpenHashTab<E: HashEntry> {
     entries: AcVec<E>,
     ts: AcVec<i64>,
     /// Slot indices holding live raw frame rows written since the last `snapshot_open_frame`
-    /// (`time.md` H2). Cleared after each frame snapshot so `visit_live_vals_mut` is O(|frame_keys|)
+    /// Cleared after each frame snapshot so `visit_live_vals_mut` is O(|frame_keys|)
     /// instead of scanning the entire hash table twice per frame.
     dirty: AcVec<u32>,
     dirty_overflow: bool,
@@ -946,7 +947,7 @@ struct SymbolTab {
     has_ts: bool,
     touched: AcVec<u32>,
     track_touched: bool,
-    /// Per-frame live-row dirty list (`time.md` H2): cleared at end of `snapshot_open_frame`.
+    /// Per-frame live-row dirty list: cleared at end of `snapshot_open_frame`.
     frame_dirty: AcVec<u32>,
     frame_dirty_overflow: bool,
     live_count: usize,
@@ -1500,6 +1501,9 @@ pub struct RangeJoin {
     /// Cooperative intra-round predecessor slot-mask index built once at the start of Phase 1.
     round_parts: AcVec<UnsafeCell<RoundIndexPart>>,
     round_sym_mask: UnsafeCell<AcVec<u64>>,
+    /// Published raw base pointer to `round_sym_mask`'s buffer after one-time initialization under
+    /// `round_idx_init`, avoiding concurrent `&mut AcVec<u64>` aliasing across worker threads.
+    round_sym_mask_ptr: AtomicPtr<u64>,
     round_idx_next: AtomicUsize,
     round_idx_done: AtomicUsize,
     round_idx_ready: AtomicBool,
@@ -1616,6 +1620,7 @@ impl RangeJoin {
             fold_done,
             round_parts,
             round_sym_mask: UnsafeCell::new(AcVec::new_in(allocator.clone())),
+            round_sym_mask_ptr: AtomicPtr::new(ptr::null_mut()),
             round_idx_next: AtomicUsize::new(0),
             round_idx_done: AtomicUsize::new(0),
             round_idx_ready: AtomicBool::new(false),
@@ -1629,6 +1634,8 @@ impl RangeJoin {
     }
 
     fn reset_round_index_state(&self) {
+        self.round_sym_mask_ptr
+            .store(ptr::null_mut(), Ordering::Relaxed);
         self.round_idx_next.store(0, Ordering::Relaxed);
         self.round_idx_done.store(0, Ordering::Relaxed);
         self.round_idx_ready.store(false, Ordering::Relaxed);
@@ -1838,18 +1845,18 @@ impl RangeJoin {
         let sym_stripe_len = sym_end - sym_start;
         // SAFETY: CAS `FOLD_IDLE -> FOLD_RUNNING` grants exclusive ownership of `carry_parts[part]`.
         let cp = unsafe { &mut *self.carry_parts[part].get() };
-        if !cp.initialized {
-            cp.tab.reset_partitioned(
-                self.key_mode,
-                sym_stripe_len,
-                self.part_bits,
-                has_ts,
-                &self.allocator,
-            )?;
-            cp.kept.clear()?;
-            cp.initialized = true;
-        }
         let res = (|| -> KernelResult<()> {
+            if !cp.initialized {
+                cp.tab.reset_partitioned(
+                    self.key_mode,
+                    sym_stripe_len,
+                    self.part_bits,
+                    has_ts,
+                    &self.allocator,
+                )?;
+                cp.kept.clear()?;
+                cp.initialized = true;
+            }
             for s in 0..self.round_width {
                 // SAFETY: all slots in `0..round_width` are immutable `SLOT_PUBLISHED`.
                 let slot = unsafe { &*self.slots[s].get() };
@@ -1924,23 +1931,56 @@ impl RangeJoin {
         // One-time symbol mask array initialization when `KeyMode::Symbol`.
         if let KeyMode::Symbol { .. } = self.key_mode {
             let sym_len = self.sym_len();
-            let _g = self
-                .round_idx_init
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.round_idx_ready.load(Ordering::Acquire) {
-                return !self.round_idx_failed.load(Ordering::Acquire);
+            if sym_len > 0 && self.round_sym_mask_ptr.load(Ordering::Acquire).is_null() {
+                let _g = self
+                    .round_idx_init
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.round_idx_ready.load(Ordering::Acquire) {
+                    return !self.round_idx_failed.load(Ordering::Acquire);
+                }
+                if self.round_sym_mask_ptr.load(Ordering::Acquire).is_null() {
+                    // SAFETY: `round_sym_mask_ptr` is null and guarded by `round_idx_init`, so no
+                    // worker has accessed `round_sym_mask` yet.
+                    let mask_vec = unsafe { &mut *self.round_sym_mask.get() };
+                    if mask_vec.len() != sym_len {
+                        mask_vec.clear();
+                        if mask_vec.resize(sym_len, 0u64).is_err() {
+                            let _ = take_last_alloc_error();
+                            self.round_idx_failed.store(true, Ordering::Release);
+                            self.round_idx_ready.store(true, Ordering::Release);
+                            self.round_idx_cv.notify_all();
+                            return false;
+                        }
+                    }
+                    self.round_sym_mask_ptr
+                        .store(mask_vec.as_mut_ptr(), Ordering::Release);
+                }
             }
-            // SAFETY: guarded by `round_idx_init` before any worker reads/writes `round_sym_mask`.
-            let mask_vec = unsafe { &mut *self.round_sym_mask.get() };
-            if mask_vec.len() != sym_len {
-                mask_vec.clear();
-                if mask_vec.resize(sym_len, 0u64).is_err() {
-                    let _ = take_last_alloc_error();
-                    self.round_idx_failed.store(true, Ordering::Release);
-                    self.round_idx_ready.store(true, Ordering::Release);
-                    self.round_idx_cv.notify_all();
-                    return false;
+        }
+
+        /// Ensures a panicking worker releases `round_idx_done` and notifies `round_idx_cv` so
+        /// peer Phase-1 threads waiting in `wait_while` can never hang.
+        struct RoundIndexPartGuard<'a> {
+            join: &'a RangeJoin,
+            parts: usize,
+            armed: bool,
+        }
+
+        impl Drop for RoundIndexPartGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.join.round_idx_failed.store(true, Ordering::Release);
+                if self.join.round_idx_done.fetch_add(1, Ordering::AcqRel) + 1 == self.parts {
+                    let _g = self
+                        .join
+                        .round_idx_init
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.join.round_idx_ready.store(true, Ordering::Release);
+                    self.join.round_idx_cv.notify_all();
                 }
             }
         }
@@ -1952,6 +1992,7 @@ impl RangeJoin {
             if p >= parts {
                 break;
             }
+            let mut guard = RoundIndexPartGuard { join: self, parts, armed: true };
             let res = if !self.round_idx_failed.load(Ordering::Acquire) {
                 self.build_round_index_partition(p, pred_slots)
             } else {
@@ -1961,6 +2002,7 @@ impl RangeJoin {
                 let _ = take_last_alloc_error();
                 self.round_idx_failed.store(true, Ordering::Release);
             }
+            guard.armed = false;
             if self.round_idx_done.fetch_add(1, Ordering::AcqRel) + 1 == parts {
                 let _g = self
                     .round_idx_init
@@ -1992,11 +2034,13 @@ impl RangeJoin {
                 if start >= end {
                     return Ok(());
                 }
-                // SAFETY: each partition `part` writes strictly to its disjoint slice `[start..end)`.
-                let slice = unsafe {
-                    let base = (*self.round_sym_mask.get()).as_mut_ptr();
-                    slice::from_raw_parts_mut(base.add(start), end - start)
-                };
+                let base = self.round_sym_mask_ptr.load(Ordering::Acquire);
+                if base.is_null() {
+                    return Ok(());
+                }
+                // SAFETY: `base` was published once under `round_idx_init` with length `sym_len >= end`,
+                // and each partition `part` writes strictly to its disjoint slice `[start..end)`.
+                let slice = unsafe { slice::from_raw_parts_mut(base.add(start), end - start) };
                 slice.fill(0);
                 for s in 0..pred_slots {
                     let bit = 1u64 << s;
@@ -2179,9 +2223,11 @@ fn fold_table_partition_with_kept(
         RangeTable::Empty => return Ok(()),
         RangeTable::Symbol(s) => {
             let end = sym_end.min(s.latest.len());
-            for &v in &s.latest[sym_start..end] {
-                if v != LOC_NONE {
-                    rows.push(unpack_kept(v).1)?;
+            if sym_start < end {
+                for &v in &s.latest[sym_start..end] {
+                    if v != LOC_NONE {
+                        rows.push(unpack_kept(v).1)?;
+                    }
                 }
             }
         }
@@ -4841,7 +4887,7 @@ impl RangeDriver {
         slot.tab.clear_frame_dirty();
         self.buf_frame_start = slot.buf_right.len();
 
-        // Amortized compaction of `slot.kept` (`time.md` H1): prevents dead overwritten rows and
+        // Amortized compaction of `slot.kept`: prevents dead overwritten rows and
         // text arenas from accumulating across hundreds of right frames into O(|right|) memory.
         let kept_len = slot.kept.len();
         if !join.spec.output().is_empty() && kept_len >= 2 * BATCH_ROWS {
@@ -5063,7 +5109,7 @@ impl RangeDriver {
     }
 
     /// Deduplicates and sorts `self.snap_rows`, using a reusable dense bitset when `snap_rows`
-    /// is large enough and dense within the frame (`time.md` H3) to avoid O(N log N) sorting.
+    /// is large enough and dense within the frame to avoid O(N log N) sorting.
     fn dedup_snap_rows(&mut self, frame_rows: usize) -> KernelResult<()> {
         let len = self.snap_rows.len();
         if len > 256 && frame_rows <= (1 << 20) {
