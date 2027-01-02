@@ -38,7 +38,9 @@ import io.questdb.mp.SPSequence;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.SynchronizedJob;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjLongMatrix;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
@@ -63,7 +65,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     protected static final int OPM_ID = 4;
     protected static final int OPM_COLUMN_COUNT = OPM_ID + 1;
     protected static final int OPM_OPERATION = 2;
-    private static final String[] DISCONNECT_SOURCES;
+    private static final ObjList<Utf8String> DISCONNECT_SOURCES;
     protected final Log LOG;
     protected final MillisecondClock clock;
     protected final MPSequence disconnectPubSeq;
@@ -503,7 +505,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
         LOG.info()
                 .$("disconnected [ip=").$ip(nf.getPeerIP(fd))
                 .$(", fd=").$(fd)
-                .$(", src=").$safe(DISCONNECT_SOURCES[src])
+                .$(", src=").$(DISCONNECT_SOURCES.getQuick(src))
                 .I$();
         try {
             if (closed) {
@@ -514,7 +516,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
         } catch (Throwable th) {
             LOG.critical()
                     .$("failed to clean up disconnected context [fd=").$(fd)
-                    .$(", src=").$safe(DISCONNECT_SOURCES[src])
+                    .$(", src=").$(DISCONNECT_SOURCES.getQuick(src))
                     .$(", ex=").$(th)
                     .I$();
         } finally {
@@ -567,6 +569,10 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     protected abstract void unregisterListenerFd();
 
     static {
-        DISCONNECT_SOURCES = new String[]{"queue", "idle", "shutdown", "tls_error"};
+        DISCONNECT_SOURCES = new ObjList<>(4);
+        DISCONNECT_SOURCES.add(new Utf8String("queue"));
+        DISCONNECT_SOURCES.add(new Utf8String("idle"));
+        DISCONNECT_SOURCES.add(new Utf8String("shutdown"));
+        DISCONNECT_SOURCES.add(new Utf8String("tls_error"));
     }
 }

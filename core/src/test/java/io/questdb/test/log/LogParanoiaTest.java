@@ -44,6 +44,9 @@ import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
@@ -51,6 +54,45 @@ import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE_NONE;
 
 public class LogParanoiaTest {
     private static final Log LOG = LogFactory.getLog(LogParanoiaTest.class);
+
+    public static RuntimeException newNonAsciiException(String internalName, String message) throws Exception {
+        final ClassDesc runtimeEx = ClassDesc.of("java.lang.RuntimeException");
+        final MethodTypeDesc ctorDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String);
+        final byte[] bytes = ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
+            cb.withSuperclass(runtimeEx);
+            cb.withMethodBody("<init>", ctorDesc, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.aload(1);
+                code.invokespecial(runtimeEx, "<init>", ctorDesc);
+                code.return_();
+            });
+        });
+        final class DynamicLoader extends ClassLoader {
+            DynamicLoader() {
+                super(LogParanoiaTest.class.getClassLoader());
+            }
+
+            Class<?> define(byte[] classBytes) {
+                return defineClass(null, classBytes, 0, classBytes.length);
+            }
+        }
+        final Class<?> cls = new DynamicLoader().define(bytes);
+        final MethodHandle ctor = MethodHandles.publicLookup().findConstructor(
+                cls,
+                MethodType.methodType(void.class, String.class)
+        );
+        try {
+            return (RuntimeException) ctor.invoke(message);
+        } catch (Throwable t) {
+            if (t instanceof Exception e) {
+                throw e;
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(t);
+        }
+    }
 
     @Test
     public void testBrokenUtf8RaisesError() {
@@ -131,14 +173,24 @@ public class LogParanoiaTest {
                 seqRef.get().done(c1);
                 TestUtils.assertContains(line1, "i.q.t\u00e4ble ok");
 
-                // Package segment starting with a surrogate pair tests lone-surrogate replacement in compressScope.
+                // LogFactory.compressScope picks only the high surrogate of the emoji segment,
+                // and Utf8String replaces that lone surrogate with '?' during UTF-8 encoding.
                 final Log emojiPkgLog = factory.create("io.\uD83D\uDE00.T\u00e4ble", false);
                 emojiPkgLog.info().$("ok").$();
                 final long c2 = seqRef.get().next();
                 Assert.assertTrue(c2 >= 0);
                 final String line2 = ringRef.get().get(c2).toString();
                 seqRef.get().done(c2);
-                TestUtils.assertContains(line2, "T\u00e4ble ok");
+                TestUtils.assertContains(line2, "i.?.T\u00e4ble ok");
+
+                // GuaranteedLogger inherits AbstractLogRecord and must encode non-ASCII names identically.
+                final Log guaranteedLog = factory.create("io.questdb.g\u00fc\u00e4ranteed", true);
+                guaranteedLog.info().$("ok").$();
+                final long c3 = seqRef.get().next();
+                Assert.assertTrue(c3 >= 0);
+                final String line3 = ringRef.get().get(c3).toString();
+                seqRef.get().done(c3);
+                TestUtils.assertContains(line3, "i.q.g\u00fc\u00e4ranteed ok");
             }
         });
     }
@@ -147,14 +199,22 @@ public class LogParanoiaTest {
     public void testNonAsciiThrowableAndStackFrameLogValidUtf8() throws Exception {
         final RuntimeException primary = newNonAsciiException("io/questdb/test/log/T\u00e4bleException", "boom-\u00e9");
         primary.setStackTrace(new StackTraceElement[]{
-                new StackTraceElement("io.questdb.T\u00e4bleClass", "m\u00e9thod", "T\u00e4ble.java", 42)
+                new StackTraceElement("io.questdb.T\u00e4bleClass", "m\u00e9thod", "T\u00e4ble.java", 42),
+                new StackTraceElement("io.questdb.N\u00e4tiveClass", "n\u00e4tiveCall", null, -2),
+                new StackTraceElement("io.questdb.N\u00f6LineClass", "n\u00f6Line", "N\u00f6Line.java", -1),
+                new StackTraceElement("io.questdb.Unkn\u00f6wnClass", "unkn\u00f6wn", null, -1)
         });
-        final RuntimeException suppressed = newNonAsciiException("io/questdb/test/log/C\u00e4useException", "sup-\u00fc");
+        final RuntimeException suppressed = newNonAsciiException("io/questdb/test/log/S\u00fcppressedException", "sup-\u00fc");
         suppressed.setStackTrace(new StackTraceElement[]{
-                new StackTraceElement("io.questdb.C\u00e4useClass", "c\u00e4use", "C\u00e4use.java", 7)
+                new StackTraceElement("io.questdb.S\u00fcppressedClass", "s\u00fcp", "S\u00fcppressed.java", 7)
+        });
+        final RuntimeException cause = newNonAsciiException("io/questdb/test/log/C\u00e4useException", "cause-\u00f6");
+        cause.setStackTrace(new StackTraceElement[]{
+                new StackTraceElement("io.questdb.C\u00e4useClass", "c\u00e4use", "C\u00e4use.java", 11)
         });
         primary.addSuppressed(suppressed);
         suppressed.initCause(primary);
+        primary.initCause(cause);
 
         final LogCapture capture = new LogCapture();
         capture.start();
@@ -162,8 +222,14 @@ public class LogParanoiaTest {
             LOG.info().$("failed ").$(primary).$();
             capture.waitFor("io.questdb.test.log.T\u00e4bleException: boom-\u00e9");
             capture.waitFor("\tat io.questdb.T\u00e4bleClass.m\u00e9thod(T\u00e4ble.java:42)");
-            capture.waitFor("Suppressed: io.questdb.test.log.C\u00e4useException: sup-\u00fc");
+            capture.waitFor("\tat io.questdb.N\u00e4tiveClass.n\u00e4tiveCall(Native Method)");
+            capture.waitFor("\tat io.questdb.N\u00f6LineClass.n\u00f6Line(N\u00f6Line.java)");
+            capture.waitFor("\tat io.questdb.Unkn\u00f6wnClass.unkn\u00f6wn(Unknown Source)");
+            capture.waitFor("Suppressed: io.questdb.test.log.S\u00fcppressedException: sup-\u00fc");
+            capture.waitFor("\tat io.questdb.S\u00fcppressedClass.s\u00fcp(S\u00fcppressed.java:7)");
             capture.waitFor("[CIRCULAR REFERENCE:io.questdb.test.log.T\u00e4bleException: boom-\u00e9]");
+            capture.waitFor("Caused by: io.questdb.test.log.C\u00e4useException: cause-\u00f6");
+            capture.waitFor("\tat io.questdb.C\u00e4useClass.c\u00e4use(C\u00e4use.java:11)");
         } finally {
             capture.stop();
         }
@@ -180,30 +246,5 @@ public class LogParanoiaTest {
         } finally {
             capture.stop();
         }
-    }
-
-    private static RuntimeException newNonAsciiException(String internalName, String message) throws Exception {
-        final ClassDesc runtimeEx = ClassDesc.of("java.lang.RuntimeException");
-        final MethodTypeDesc ctorDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String);
-        final byte[] bytes = ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
-            cb.withSuperclass(runtimeEx);
-            cb.withMethodBody("<init>", ctorDesc, ClassFile.ACC_PUBLIC, code -> {
-                code.aload(0);
-                code.aload(1);
-                code.invokespecial(runtimeEx, "<init>", ctorDesc);
-                code.return_();
-            });
-        });
-        final class DynamicLoader extends ClassLoader {
-            DynamicLoader() {
-                super(LogParanoiaTest.class.getClassLoader());
-            }
-
-            Class<?> define(byte[] classBytes) {
-                return defineClass(null, classBytes, 0, classBytes.length);
-            }
-        }
-        final Class<?> cls = new DynamicLoader().define(bytes);
-        return (RuntimeException) cls.getConstructor(String.class).newInstance(message);
     }
 }

@@ -73,32 +73,32 @@ abstract class AbstractLogRecord implements Log {
 
     public LogRecord advisory() {
         // Same as advisoryW()
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER_UTF8);
     }
 
     public LogRecord advisoryW() {
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER_UTF8);
     }
 
     public LogRecord critical() {
         // same as criticalW()
-        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER);
+        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER_UTF8);
     }
 
     public LogRecord debug() {
-        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER);
+        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER_UTF8);
     }
 
     public LogRecord debugW() {
-        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER);
+        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER_UTF8);
     }
 
     public LogRecord error() {
-        return addTimestamp(xerror(), LogLevel.ERROR_HEADER);
+        return addTimestamp(xerror(), LogLevel.ERROR_HEADER_UTF8);
     }
 
     public LogRecord errorW() {
-        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER);
+        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER_UTF8);
     }
 
     public Sequence getCriticalSequence() {
@@ -106,11 +106,11 @@ abstract class AbstractLogRecord implements Log {
     }
 
     public LogRecord info() {
-        return addTimestamp(xinfo(), LogLevel.INFO_HEADER);
+        return addTimestamp(xinfo(), LogLevel.INFO_HEADER_UTF8);
     }
 
     public LogRecord infoW() {
-        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER);
+        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER_UTF8);
     }
 
     @Override
@@ -160,5 +160,9 @@ abstract class AbstractLogRecord implements Log {
 
     protected LogRecord xCriticalW() {
         return nextWaiting(criticalSeq, criticalRing, LogLevel.CRITICAL);
+    }
+
+    private LogRecord addTimestamp(LogRecord rec, Utf8String level) {
+        return rec.ts().$(level).$(name);
     }
 }

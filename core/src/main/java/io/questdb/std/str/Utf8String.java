@@ -81,6 +81,10 @@ public class Utf8String implements Utf8Sequence {
         return bytes[index];
     }
 
+    public void copyTo(byte @NotNull [] dst, int dstPos, int len) {
+        System.arraycopy(bytes, 0, dst, dstPos, len);
+    }
+
     public int intAt(int index) {
         return Unsafe.byteArrayGetInt(bytes, index);
     }

@@ -69,6 +69,32 @@ public class HeapLogRecordUtf8SinkTest {
     }
 
     @Test
+    public void testLongAsciiCharSequencePutNearCapacity() {
+        final int capacity = 64;
+        final int payloadMax = capacity - LogRecordUtf8Sink.EOL_LENGTH;
+        final HeapLogRecordUtf8Sink sink = new HeapLogRecordUtf8Sink(capacity);
+
+        // Length > payloadMax / 3 exercises the direct fast-loop + 4-byte tail path.
+        final String exactFit = "a".repeat(payloadMax);
+        sink.of(capacity);
+        sink.put(exactFit);
+        Assert.assertEquals(exactFit, sink.toString());
+
+        // Overflow by 1 ASCII char truncates cleanly at payloadMax.
+        final String oneOver = "b".repeat(payloadMax + 1);
+        sink.of(capacity);
+        sink.put(oneOver);
+        Assert.assertEquals("b".repeat(payloadMax), sink.toString());
+
+        // Multi-byte UTF-8 straddling the 4-byte boundary stops cleanly without partial bytes.
+        final String prefix = "c".repeat(payloadMax - 2);
+        sink.of(capacity);
+        sink.put(prefix + "\u20ac!"); // EUR sign is 3 UTF-8 bytes, does not fit in 2 bytes
+        Assert.assertEquals(prefix, sink.toString());
+        Assert.assertTrue(Utf8s.validateUtf8(sink) > -1);
+    }
+
+    @Test
     public void testOfLimitsRecordWithoutGrowing() {
         final HeapLogRecordUtf8Sink staging = new HeapLogRecordUtf8Sink(16);
         Assert.assertEquals(16, staging.capacity());
@@ -87,6 +113,38 @@ public class HeapLogRecordUtf8SinkTest {
         Assert.assertEquals(16 - LogRecordUtf8Sink.EOL_LENGTH, staging.size());
         staging.putEOL();
         Assert.assertEquals(16, staging.size());
+    }
+
+    @Test
+    public void testTruncationStopsAfterMultiByteOverflowForAllPutMethods() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int capacity = 16;
+            final int payloadMax = capacity - LogRecordUtf8Sink.EOL_LENGTH;
+            final long nativePtr = Unsafe.malloc(capacity, MemoryTag.NATIVE_DEFAULT);
+            final long tailPtr = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(tailPtr, (byte) 'x');
+                final String prefix = "a".repeat(payloadMax - 2);
+                final Utf8String shortUtf8 = new Utf8String("xy");
+
+                // 3-byte EUR sign does not fit in remaining 2 bytes, setting isDone/done = true.
+                // Subsequent short put(Utf8Sequence), putNonAscii, put(CharSequence), and putAscii
+                // must all be ignored rather than writing into the remaining 2 bytes.
+                final HeapLogRecordUtf8Sink heap = new HeapLogRecordUtf8Sink(capacity);
+                final LogRecordUtf8Sink nativeSink = new LogRecordUtf8Sink(nativePtr, capacity);
+                heap.of(capacity);
+
+                heap.put(prefix).put("\u20ac").put(shortUtf8).putNonAscii(tailPtr, tailPtr + 1).put("z").putAscii("w");
+                nativeSink.put(prefix).put("\u20ac").put(shortUtf8).putNonAscii(tailPtr, tailPtr + 1).put("z").putAscii("w");
+
+                Assert.assertEquals(prefix, heap.toString());
+                Assert.assertEquals(prefix, nativeSink.toString());
+                assertSameBytes(nativeSink, heap, 0);
+            } finally {
+                Unsafe.free(nativePtr, capacity, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(tailPtr, 4, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
     }
 
     @Test

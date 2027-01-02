@@ -44,6 +44,7 @@ import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.log.LogParanoiaTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -52,10 +53,7 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.IOException;
-import java.lang.classfile.ClassFile;
-import java.lang.constant.ClassDesc;
-import java.lang.constant.ConstantDescs;
-import java.lang.constant.MethodTypeDesc;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -327,23 +325,50 @@ public class LiveViewEventTest {
     public void testThrowableWithNonAsciiClassNameEncodesUtf8() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestLog log = new TestLog(LogLevel.ERROR)) {
-                final RuntimeException primary = newNonAsciiException("io/questdb/test/cairo/lv/T\u00e4bleException", "boom-\u00e9");
-                final RuntimeException suppressed = newNonAsciiException("io/questdb/test/cairo/lv/C\u00e4useException", "sup-\u00fc");
+                final RuntimeException primary = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/T\u00e4bleException",
+                        "boom-ascii"
+                );
+                final RuntimeException suppressed = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/S\u00fcppressedException",
+                        "sup-\u00fc"
+                );
+                final RuntimeException cause = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/C\u00e4useException",
+                        "cause-\u00f6"
+                );
                 primary.addSuppressed(suppressed);
                 suppressed.initCause(primary);
+                primary.initCause(cause);
 
-                LiveViewEvent.setListener(listener);
+                final AtomicBoolean isEventAscii = new AtomicBoolean(true);
+                LiveViewEvent.setListener((event, level, message) -> {
+                    isEventAscii.set(message.isAscii());
+                    received.add(event + " " + level + " " + Utf8s.toString(message));
+                });
+
+                // First verify a non-ASCII class name with a pure-ASCII message marks the sink non-ASCII.
+                final RuntimeException asciiMsgOnly = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/T\u00e4bleOnlyException",
+                        "ascii-only"
+                );
+                LiveViewEvent.REFRESH_FAILED.error(log.log).$("failed ").$(asciiMsgOnly).$();
+                Assert.assertFalse("non-ASCII class name must mark event text non-ASCII", isEventAscii.get());
+                TestUtils.assertContains(received.getQuick(0), "io.questdb.test.cairo.lv.T\u00e4bleOnlyException: ascii-only");
+                TestUtils.assertContains(log.takeLine(), "io.questdb.test.cairo.lv.T\u00e4bleOnlyException: ascii-only");
+
                 LiveViewEvent.REFRESH_FAILED.error(log.log).$("failed ").$(primary).$();
-
-                Assert.assertEquals(1, received.size());
-                final String eventText = received.getQuick(0);
-                TestUtils.assertContains(eventText, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9");
-                TestUtils.assertContains(eventText, "Suppressed: io.questdb.test.cairo.lv.C\u00e4useException: sup-\u00fc");
-                TestUtils.assertContains(eventText, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException]");
+                Assert.assertEquals(2, received.size());
+                final String eventText = received.getQuick(1);
+                TestUtils.assertContains(eventText, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii");
+                TestUtils.assertContains(eventText, "\n\tSuppressed: io.questdb.test.cairo.lv.S\u00fcppressedException: sup-\u00fc");
+                TestUtils.assertContains(eventText, "\nCaused by: [CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException]");
+                TestUtils.assertContains(eventText, "\nCaused by: io.questdb.test.cairo.lv.C\u00e4useException: cause-\u00f6");
 
                 final String ringLine = log.takeLine();
-                TestUtils.assertContains(ringLine, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9");
-                TestUtils.assertContains(ringLine, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9]");
+                TestUtils.assertContains(ringLine, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii");
+                TestUtils.assertContains(ringLine, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii]");
+                TestUtils.assertContains(ringLine, "Caused by: io.questdb.test.cairo.lv.C\u00e4useException: cause-\u00f6");
             }
         });
     }
@@ -400,31 +425,6 @@ public class LiveViewEventTest {
             Assert.assertTrue("the line ends with [" + lineEnd + "]: [" + line + ']', line.endsWith(lineEnd));
         }
         Assert.assertNull("each level method writes one line", log.takeLineOrNull());
-    }
-
-    private static RuntimeException newNonAsciiException(String internalName, String message) throws Exception {
-        final ClassDesc runtimeEx = ClassDesc.of("java.lang.RuntimeException");
-        final MethodTypeDesc ctorDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String);
-        final byte[] bytes = ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
-            cb.withSuperclass(runtimeEx);
-            cb.withMethodBody("<init>", ctorDesc, ClassFile.ACC_PUBLIC, code -> {
-                code.aload(0);
-                code.aload(1);
-                code.invokespecial(runtimeEx, "<init>", ctorDesc);
-                code.return_();
-            });
-        });
-        final class DynamicLoader extends ClassLoader {
-            DynamicLoader() {
-                super(LiveViewEventTest.class.getClassLoader());
-            }
-
-            Class<?> define(byte[] classBytes) {
-                return defineClass(null, classBytes, 0, classBytes.length);
-            }
-        }
-        final Class<?> cls = new DynamicLoader().define(bytes);
-        return (RuntimeException) cls.getConstructor(String.class).newInstance(message);
     }
 
     // A logger of a factory of its own: its one writer takes the levels the case gives it and never

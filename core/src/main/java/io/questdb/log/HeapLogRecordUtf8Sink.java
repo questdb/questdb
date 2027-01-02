@@ -30,6 +30,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -104,33 +105,49 @@ public class HeapLogRecordUtf8Sink implements Utf8Sink, Utf8Sequence, Mutable {
         clear();
     }
 
+    @Override
+    public Utf8Sink put(@Nullable CharSequence cs) {
+        if (cs != null) {
+            return put(cs, 0, cs.length());
+        }
+        return this;
+    }
+
     /**
-     * Encodes the chars to UTF-8. One space check covers the whole range when it
-     * fits even at the worst case of 3 bytes per char (a surrogate pair takes
-     * 4 bytes for 2 chars); a range that may not fit takes the per-byte path.
+     * Encodes the chars to UTF-8 directly into the staging buffer while at least
+     * 4 bytes remain before the EOL reservation (enough for any single UTF-8
+     * code point), then delegates only the final tail to the per-byte truncation
+     * path.
      */
     @Override
     public Utf8Sink put(@NotNull CharSequence cs, int lo, int hi) {
-        if (isDone || limit - pos - EOL_LENGTH < 3L * (hi - lo)) {
-            return Utf8Sink.super.put(cs, lo, hi);
+        if (isDone) {
+            return this;
         }
+        final int fastLimit = limit - EOL_LENGTH - 4;
         final byte[] buf = buffer;
+        int p = pos;
         int i = lo;
-        while (i < hi) {
+        while (i < hi && p <= fastLimit) {
             final char c = cs.charAt(i++);
             if (c < 128) {
-                buf[pos++] = (byte) c;
+                buf[p++] = (byte) c;
             } else {
-                // rare: writes through put(byte), whose checks pass as the range fits
+                pos = p;
                 i = Utf8s.encodeUtf16Char(this, cs, hi, i, c);
+                p = pos;
             }
+        }
+        pos = p;
+        if (i < hi) {
+            return Utf8Sink.super.put(cs, i, hi);
         }
         return this;
     }
 
     @Override
     public Utf8Sink put(@Nullable Utf8Sequence us) {
-        if (us != null) {
+        if (us != null && !isDone) {
             final int rem = limit - pos - EOL_LENGTH;
             final int size = us.size();
             if (rem >= size) {
@@ -228,6 +245,9 @@ public class HeapLogRecordUtf8Sink implements Utf8Sink, Utf8Sequence, Mutable {
 
     @Override
     public Utf8Sink putNonAscii(long lo, long hi) {
+        if (isDone) {
+            return this;
+        }
         final long rem = limit - pos - EOL_LENGTH;
         final long size = hi - lo;
         if (rem >= size) {
@@ -270,6 +290,11 @@ public class HeapLogRecordUtf8Sink implements Utf8Sink, Utf8Sequence, Mutable {
     }
 
     private void copy(Utf8Sequence us, int len) {
+        if (us instanceof Utf8String s) {
+            s.copyTo(buffer, pos, len);
+            pos += len;
+            return;
+        }
         final byte[] buf = buffer;
         final int p = pos;
         for (int i = 0; i < len; i++) {

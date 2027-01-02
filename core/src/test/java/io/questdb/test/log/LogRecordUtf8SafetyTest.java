@@ -28,6 +28,7 @@ import io.questdb.ServerMain;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.log.Log;
 import io.questdb.log.LogRecord;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Sinkable;
@@ -52,9 +53,13 @@ import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.constantpool.ConstantPool;
 import java.lang.classfile.constantpool.IntegerEntry;
 import java.lang.classfile.constantpool.MethodHandleEntry;
+import java.lang.classfile.constantpool.NameAndTypeEntry;
+import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.constantpool.StringEntry;
+import java.lang.classfile.constantpool.Utf8Entry;
 import java.lang.classfile.instruction.ArrayLoadInstruction;
 import java.lang.classfile.instruction.ArrayStoreInstruction;
 import java.lang.classfile.instruction.BranchInstruction;
@@ -86,7 +91,9 @@ import java.lang.classfile.instruction.ThrowInstruction;
 import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
+import java.lang.constant.ConstantDescs;
 import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -97,9 +104,11 @@ import java.nio.file.Path;
 import java.security.CodeSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -110,18 +119,21 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
- * Verifies via JDK 25 {@link ClassFile} CFG + dataflow abstract interpretation that no active
- * production class in {@code questdb/core}:
+ * Verifies via JDK 25 {@link ClassFile} intraprocedural CFG and stack/local dataflow abstract
+ * interpretation that no active production class in {@code questdb/core}:
  * <ul>
- *     <li>passes a dynamic or non-ASCII {@link CharSequence} to {@link LogRecord#$(CharSequence)}
- *     (on {@link LogRecord} or any discovered subtype/subinterface),</li>
+ *     <li>passes a dynamic or non-ASCII {@link CharSequence} (or {@link CharSequence} subtype)
+ *     to {@link LogRecord#$(CharSequence)} on {@link LogRecord} or any discovered subtype or
+ *     covariant override,</li>
  *     <li>invokes ASCII-truncating {@link Utf8Sink}/{@link CharSink} helpers
- *     ({@code putAscii}, {@code putAsciiQuoted}, {@code fillAscii}) on a {@link LogRecord}
- *     directly, through an upcast to {@link Utf8Sink}/{@link CharSink}/{@link Object}, through
- *     a fluent {@link Utf8Sink}/{@link CharSink} chain, or via a method reference/lambda, or</li>
- *     <li>invokes {@code putAscii}/{@code putAsciiQuoted}/{@code fillAscii} with a dynamic or
- *     non-ASCII argument on an internal sink inside a {@link LogRecord} implementation (other
- *     than {@code AsyncLogRecord.$(CharSequence)} itself).</li>
+ *     ({@code putAscii}, {@code putAsciiQuoted}, {@code fillAscii}) or raw-byte methods
+ *     ({@code put(byte)}, {@code putAny(byte)}) on a {@link LogRecord} directly, via an
+ *     intraprocedural upcast to {@link Utf8Sink}/{@link CharSink}/{@link Object}, via a fluent
+ *     {@link Utf8Sink}/{@link CharSink} chain, via a {@code LogRecord[]} array, or via a method
+ *     reference, lambda, or {@code MethodHandle} constant, or</li>
+ *     <li>invokes or references {@code putAscii}/{@code putAsciiQuoted}/{@code fillAscii} with a
+ *     dynamic or non-ASCII argument on an internal sink inside a {@link LogRecord} implementation
+ *     (other than {@code AsyncLogRecord.$(CharSequence)} itself).</li>
  * </ul>
  * <p>
  * {@link LogRecord#$(CharSequence)} truncates every UTF-16 {@code char} to its low byte without
@@ -130,28 +142,39 @@ import java.util.stream.Stream;
  * Dynamic {@link CharSequence} values and non-ASCII literals must use
  * {@link LogRecord#$safe(CharSequence)} instead.
  * <p>
- * Classes under {@code io/questdb/legacy/} are excluded because the legacy planner takes no fixes
- * (see {@code io/questdb/legacy/package-info.java}).
+ * The scanner skips classes under {@code io/questdb/legacy/} because the legacy planner takes no
+ * fixes (see {@code io/questdb/legacy/package-info.java}).
  */
 public class LogRecordUtf8SafetyTest {
     private static final String ASYNC_LOG_RECORD = "io/questdb/log/AsyncLogRecord";
-    private static final String CHAR_SEQ_DESC = "Ljava/lang/CharSequence;";
-    private static final String CHAR_SEQ_DOLLAR_DESC = "(Ljava/lang/CharSequence;)Lio/questdb/log/LogRecord;";
-    private static final Set<String> CHAR_SEQ_SUPERS = Set.of(
-            "java/lang/CharSequence",
-            "java/lang/Object",
-            "java/lang/String"
+    private static final Set<ClassDesc> BASE_CHAR_SEQ_DESCS = Set.of(
+            ClassDesc.of("java.lang.CharSequence"),
+            ClassDesc.of("java.lang.String"),
+            ClassDesc.of("java.lang.StringBuffer"),
+            ClassDesc.of("java.lang.StringBuilder"),
+            ClassDesc.of("java.nio.CharBuffer")
     );
+    private static final String CHAR_SEQ_ROOT = "java/lang/CharSequence";
+    private static final Set<ClassDesc> CHAR_SEQ_SUPER_DESCS = Set.of(
+            ClassDesc.of("java.lang.CharSequence"),
+            ClassDesc.of("java.lang.Object"),
+            ClassDesc.of("java.lang.String")
+    );
+    private static final ClassFile CLASS_FILE = ClassFile.of(ClassFile.DebugElementsOption.DROP_DEBUG);
     private static final String LEGACY_PACKAGE_PREFIX = "io/questdb/legacy/";
     private static final String LOG_RECORD_ROOT = "io/questdb/log/LogRecord";
+    private static final Set<String> RAW_BYTE_METHODS = Set.of(
+            "put",
+            "putAny"
+    );
     private static final Set<String> SINK_ASCII_METHODS = Set.of(
             "fillAscii",
             "putAscii",
             "putAsciiQuoted"
     );
-    private static final Set<String> SINK_SUPER_OWNERS = Set.of(
-            "io/questdb/std/str/CharSink",
-            "io/questdb/std/str/Utf8Sink"
+    private static final Set<ClassDesc> SINK_SUPER_DESCS = Set.of(
+            ClassDesc.of("io.questdb.std.str.CharSink"),
+            ClassDesc.of("io.questdb.std.str.Utf8Sink")
     );
 
     // Abstract value domain for operand stack slots and local variable slots.
@@ -167,48 +190,46 @@ public class LogRecordUtf8SafetyTest {
 
     @Test
     public void testAllowsSafeAndAsciiConstantCalls() throws Exception {
-        final List<String> violations = scanFixtureClasses(ValidFixtures.class, ValidDelegatingLogRecord.class);
+        final List<String> violations = scanFixtureClasses(
+                List.of(ValidFixtures.class, ValidDelegatingLogRecord.class, StubLogRecord.class),
+                List.of()
+        );
         Assert.assertTrue("expected no violations for valid fixtures, got: " + violations, violations.isEmpty());
     }
 
     @Test
     public void testProductionClassesHaveNoUnsafeLogRecordCharSequenceCalls() throws Exception {
         final Path codeLocation = codeSourcePath(ServerMain.class);
-        final List<ClassModel> models = new ArrayList<>(8192);
+        final Map<String, List<String>> subTypes = new HashMap<>(2048);
+        final List<ClassModel> candidateModels = new ArrayList<>(1024);
+        final int[] activeClassCount = new int[1];
 
         if (Files.isDirectory(codeLocation)) {
-            loadClassModels(codeLocation, models);
+            loadClassHierarchyAndCandidates(codeLocation, subTypes, candidateModels, activeClassCount);
         } else {
             try (FileSystem jarFs = FileSystems.newFileSystem(codeLocation)) {
                 for (Path root : jarFs.getRootDirectories()) {
-                    loadClassModels(root, models);
+                    loadClassHierarchyAndCandidates(root, subTypes, candidateModels, activeClassCount);
                 }
             }
         }
 
-        final Set<String> logRecordOwners = discoverLogRecordOwners(models);
+        final TypeSets types = buildTypeSets(subTypes);
         Assert.assertTrue(
-                "expected to discover LogRecord implementations, got: " + logRecordOwners,
-                logRecordOwners.contains(ASYNC_LOG_RECORD)
-                        && logRecordOwners.contains("io/questdb/log/NullLogRecord")
-                        && logRecordOwners.contains("io/questdb/cairo/lv/LiveViewEventLogRecord")
+                "expected to discover LogRecord implementations, got: " + types.logRecordOwners,
+                types.logRecordOwners.contains(ASYNC_LOG_RECORD)
+                        && types.logRecordOwners.contains("io/questdb/log/NullLogRecord")
+                        && types.logRecordOwners.contains("io/questdb/cairo/lv/LiveViewEventLogRecord")
         );
 
         final List<String> violations = new ArrayList<>();
-        int scannedClasses = 0;
-        for (int i = 0, n = models.size(); i < n; i++) {
-            final ClassModel cm = models.get(i);
-            final String className = cm.thisClass().asInternalName();
-            if (className.startsWith(LEGACY_PACKAGE_PREFIX)) {
-                continue;
-            }
-            scannedClasses++;
-            scanClassModel(cm, logRecordOwners, violations);
+        for (int i = 0, n = candidateModels.size(); i < n; i++) {
+            scanClassModel(candidateModels.get(i), types, violations);
         }
 
         Assert.assertTrue(
-                "expected to scan questdb/core production classes at " + codeLocation + ", scanned=" + scannedClasses,
-                scannedClasses > 1000
+                "expected to scan questdb/core production classes at " + codeLocation + ", scanned=" + activeClassCount[0],
+                activeClassCount[0] > 1000
         );
         if (!violations.isEmpty()) {
             Assert.fail(
@@ -222,75 +243,131 @@ public class LogRecordUtf8SafetyTest {
 
     @Test
     public void testRejectsDynamicAndNonAsciiCalls() throws Exception {
-        final List<String> violations = scanFixtureClasses(
-                InvalidFixtures.class,
-                CustomLogRecord.class,
-                InvalidDelegatingLogRecord.class
+        final List<ClassModel> syntheticModels = List.of(
+                buildSyntheticMethodHandleLdcFixture()
         );
-        final Set<String> flaggedMethods = new HashSet<>();
+        final List<String> violations = scanFixtureClasses(
+                List.of(
+                        InvalidFixtures.class,
+                        CustomLogRecord.class,
+                        InvalidDelegatingLogRecord.class,
+                        InvalidInternalDollarLogRecord.class,
+                        InvalidReassignDelegatingLogRecord.class,
+                        InvalidNonAsciiDelegatingLogRecord.class,
+                        StubLogRecord.class
+                ),
+                syntheticModels
+        );
+
+        final Map<String, List<String>> byKey = new HashMap<>();
         for (int i = 0, n = violations.size(); i < n; i++) {
             final String v = violations.get(i);
-            final int dot = v.indexOf('.');
-            final int colon = v.indexOf(':');
-            if (dot >= 0 && colon > dot) {
-                String name = v.substring(dot + 1, colon);
-                if (name.startsWith("lambda$")) {
-                    final int secondDollar = name.indexOf('$', "lambda$".length());
-                    if (secondDollar > 0) {
-                        name = name.substring("lambda$".length(), secondDollar);
-                    }
-                }
-                flaggedMethods.add(name);
+            final int bracket = v.indexOf(" [");
+            Assert.assertTrue("malformed violation format: " + v, bracket > 0);
+            final int slash = v.lastIndexOf('/', bracket);
+            final int dot = v.indexOf('.', Math.max(0, slash));
+            final int colon = v.indexOf(':', dot + 1);
+            Assert.assertTrue("malformed violation format: " + v, dot > 0 && colon > dot && colon < bracket);
+
+            String ownerSimple = v.substring(slash + 1, dot);
+            final int dollar = ownerSimple.lastIndexOf('$');
+            if (dollar >= 0) {
+                ownerSimple = ownerSimple.substring(dollar + 1);
             }
+            String methodName = v.substring(dot + 1, colon);
+            if (methodName.startsWith("lambda$")) {
+                final int secondDollar = methodName.indexOf('$', "lambda$".length());
+                if (secondDollar > 0) {
+                    methodName = methodName.substring("lambda$".length(), secondDollar);
+                }
+            }
+            final String tag = v.substring(bracket + 1);
+            byKey.computeIfAbsent(ownerSimple + "." + methodName, k -> new ArrayList<>()).add(tag);
         }
 
-        final List<String> expectedMethods = List.of(
-                "$",
-                "customSubtypeDynamic",
-                "dynamicField",
-                "dynamicLocal",
-                "fillAscii",
-                "internalSinkDynamicChar",
-                "internalSinkDynamicCharSeq",
-                "lambdaDynamic",
-                "localConstString",
-                "methodRefBound",
-                "methodRefPutAsciiBound",
-                "methodRefPutAsciiBoundUpcast",
-                "methodRefPutAsciiUnbound",
-                "methodRefUnbound",
-                "methodReturn",
-                "nonAsciiBoundaryLiteral",
-                "nonAsciiLiteral",
-                "putAsciiAfterFluentPut",
-                "putAsciiChained",
-                "putAsciiChar",
-                "putAsciiCharArray",
-                "putAsciiDynamic",
-                "putAsciiInCatchBlock",
-                "putAsciiQuoted",
-                "putAsciiRange",
-                "putAsciiUpcastCharSink",
-                "putAsciiUpcastObject",
-                "putAsciiUpcastUtf8Sink",
-                "stringConcat",
-                "switchDynamicBranch",
-                "switchNonAsciiBranch",
-                "ternaryDynamicBranch",
-                "ternaryNonAsciiBranch",
-                "ternaryNullBranch"
-        );
-        for (int i = 0, n = expectedMethods.size(); i < n; i++) {
-            final String expected = expectedMethods.get(i);
-            Assert.assertTrue(
-                    "scanner must reject " + expected + "; violations=" + violations,
-                    flaggedMethods.contains(expected)
+        final Map<String, ExpectedViolation> expected = new LinkedHashMap<>();
+        // InvalidFixtures
+        expected.put("InvalidFixtures.arrayCheckcastPutAscii", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.arrayLoadPutAscii", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.checkcastObjectToLogRecordThenUpcast", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.covariantSubtypeDynamic", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.covariantSubtypeMethodRef", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.dynamicField", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.dynamicLocal", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.fillAscii", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.lambdaDynamic", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.localConstString", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.methodRefBound", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodRefPutAsciiBound", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodRefPutAsciiBoundUpcast", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodRefPutAsciiUnbound", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodRefPutByteBound", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodRefUnbound", new ExpectedViolation(1, "[method-ref="));
+        expected.put("InvalidFixtures.methodReturn", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.nonAsciiBoundaryLiteral", new ExpectedViolation(1, "[non-ascii-literal]"));
+        expected.put("InvalidFixtures.nonAsciiLiteral", new ExpectedViolation(1, "[non-ascii-literal]"));
+        expected.put("InvalidFixtures.putAnyByte", new ExpectedViolation(1, "[unsafe-raw-byte-call="));
+        expected.put("InvalidFixtures.putAsciiAfterFluentPut", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiChained", new ExpectedViolation(2, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiChar", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiCharArray", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiDynamic", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiInCatchBlock", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiQuoted", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiRange", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiUpcastCharSink", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiUpcastObject", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putAsciiUpcastUtf8Sink", new ExpectedViolation(1, "[unsafe-sink-call="));
+        expected.put("InvalidFixtures.putByte", new ExpectedViolation(1, "[unsafe-raw-byte-call="));
+        expected.put("InvalidFixtures.stringConcat", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.switchDynamicBranch", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.switchNonAsciiBranch", new ExpectedViolation(1, "[non-ascii-literal]"));
+        expected.put("InvalidFixtures.ternaryDynamicBranch", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidFixtures.ternaryNonAsciiBranch", new ExpectedViolation(1, "[non-ascii-literal]"));
+        expected.put("InvalidFixtures.ternaryNullBranch", new ExpectedViolation(1, "[dynamic-arg]"));
+
+        // Delegating and internal-sink invalid LogRecord implementations
+        expected.put("InvalidDelegatingLogRecord.$", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidDelegatingLogRecord.delegateFromNonDollarMethod", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidDelegatingLogRecord.internalSinkDynamicChar", new ExpectedViolation(1, "[internal-sink-putAscii-char="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkDynamicCharArray", new ExpectedViolation(1, "[internal-sink-putAscii-array="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkDynamicCharSeq", new ExpectedViolation(1, "[internal-sink-putAscii="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkMethodRef", new ExpectedViolation(1, "[internal-sink-method-ref="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkNonAsciiCharBoundary", new ExpectedViolation(1, "[internal-sink-putAscii-char="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkNonAsciiCharLarge", new ExpectedViolation(1, "[internal-sink-putAscii-char="));
+        expected.put("InvalidDelegatingLogRecord.internalSinkNonAsciiLiteral", new ExpectedViolation(1, "[internal-sink-putAscii="));
+        expected.put("InvalidInternalDollarLogRecord.$", new ExpectedViolation(1, "[internal-sink-putAscii="));
+        expected.put("InvalidReassignDelegatingLogRecord.$", new ExpectedViolation(1, "[dynamic-arg]"));
+        expected.put("InvalidNonAsciiDelegatingLogRecord.$", new ExpectedViolation(1, "[non-ascii-literal]"));
+
+        // Synthetic LDC MethodHandleEntry fixture
+        expected.put("SyntheticMethodHandleFixture.ldcDollarHandle", new ExpectedViolation(1, "[method-handle="));
+        expected.put("SyntheticMethodHandleFixture.ldcPutAsciiHandle", new ExpectedViolation(1, "[method-handle="));
+
+        int totalExpectedViolations = 0;
+        for (Map.Entry<String, ExpectedViolation> entry : expected.entrySet()) {
+            final String key = entry.getKey();
+            final ExpectedViolation exp = entry.getValue();
+            totalExpectedViolations += exp.count;
+            final List<String> actualTags = byKey.get(key);
+            Assert.assertNotNull("scanner must reject " + key + "; violations=" + violations, actualTags);
+            Assert.assertEquals(
+                    "unexpected violation count for " + key + "; tags=" + actualTags,
+                    exp.count,
+                    actualTags.size()
             );
+            for (int i = 0, n = actualTags.size(); i < n; i++) {
+                final String tag = actualTags.get(i);
+                Assert.assertTrue(
+                        "expected tag starting with " + exp.tagPrefix + " for " + key + ", got: " + tag,
+                        tag.startsWith(exp.tagPrefix)
+                );
+            }
         }
         Assert.assertEquals(
-                "expected exact violation count matching invalid fixtures; violations=" + violations,
-                expectedMethods.size(),
-                flaggedMethods.size()
+                "unexpected total violation count; violations=" + violations,
+                totalExpectedViolations,
+                violations.size()
         );
     }
 
@@ -298,27 +375,29 @@ public class LogRecordUtf8SafetyTest {
             String className,
             MethodModel mm,
             CodeModel code,
-            Set<String> logRecordOwners,
+            TypeSets types,
             List<String> violations
     ) {
-        final List<CodeElement> elements = code.elementList();
-        if (!hasCandidateInstruction(elements)) {
+        if (!hasCandidateInstruction(code)) {
             return;
         }
 
-        final List<Instruction> insns = new ArrayList<>(elements.size());
-        final int[] lines = new int[elements.size() + 1];
+        final List<Instruction> insns = new ArrayList<>();
+        int[] lines = new int[64];
         final Map<Label, Integer> labelToIdx = new HashMap<>();
         int currentLine = -1;
 
-        for (int i = 0, n = elements.size(); i < n; i++) {
-            final CodeElement el = elements.get(i);
+        for (CodeElement el : code) {
             if (el instanceof LineNumber ln) {
                 currentLine = ln.line();
             } else if (el instanceof LabelTarget lt) {
                 labelToIdx.put(lt.label(), insns.size());
             } else if (el instanceof Instruction insn) {
-                lines[insns.size()] = currentLine;
+                final int idx = insns.size();
+                if (idx == lines.length) {
+                    lines = Arrays.copyOf(lines, lines.length << 1);
+                }
+                lines[idx] = currentLine;
                 insns.add(insn);
             }
         }
@@ -348,11 +427,13 @@ public class LogRecordUtf8SafetyTest {
         final String methodDesc = mm.methodType().stringValue();
         final MethodTypeDesc mtd = mm.methodTypeSymbol();
         final boolean isStatic = (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0;
-        final boolean isLogRecordOwnerClass = logRecordOwners.contains(className);
+        final boolean isLogRecordOwnerClass = types.logRecordOwners.contains(className);
         final boolean isLogRecordDollarImpl = isLogRecordOwnerClass
                 && !isStatic
-                && "$".equals(methodName)
-                && CHAR_SEQ_DOLLAR_DESC.equals(methodDesc);
+                && isLogRecordDollarCall(methodName, mtd, types);
+        final boolean isLogRecordPutByteImpl = isLogRecordOwnerClass
+                && !isStatic
+                && isLogRecordPutByteCall(methodName, mtd);
 
         final Frame entry = new Frame(maxLocals, maxStack);
         int slot = 0;
@@ -364,86 +445,75 @@ public class LogRecordUtf8SafetyTest {
             final int sz = slotSize(pt);
             final byte v = (isLogRecordDollarImpl && p == 0)
                     ? VAL_DELEGATED_PARAM
-                    : valueForType(pt, logRecordOwners);
+                    : valueForType(pt, types.logRecordDescs);
             entry.locals[slot++] = v;
             if (sz == 2) {
                 entry.locals[slot++] = VAL_TOP;
             }
         }
 
-        final Frame[] inFrames = new Frame[n];
-        inFrames[0] = entry;
-        final Deque<Integer> work = new ArrayDeque<>();
-        final boolean[] inQueue = new boolean[n];
-        work.add(0);
-        inQueue[0] = true;
+        final ObjList<Frame> inFrames = new ObjList<>(n);
+        inFrames.setPos(n);
+        inFrames.setQuick(0, entry);
 
-        final String ctx = className + "." + methodName + methodDesc;
+        final IntRingQueue work = new IntRingQueue(Math.min(n, 64));
+        final boolean[] isInQueue = new boolean[n];
+        work.add(0);
+        isInQueue[0] = true;
+
+        final Frame scratch = new Frame(maxLocals, maxStack);
 
         while (!work.isEmpty()) {
             final int idx = work.poll();
-            inQueue[idx] = false;
-            final Frame cur = inFrames[idx];
+            isInQueue[idx] = false;
+            final Frame cur = inFrames.getQuick(idx);
 
             for (int hIdx = 0, hn = handlers.size(); hIdx < hn; hIdx++) {
                 final HandlerRange h = handlers.get(hIdx);
                 if (idx >= h.start && idx < h.end) {
-                    final Frame catchFrame = new Frame(maxLocals, maxStack);
-                    System.arraycopy(cur.locals, 0, catchFrame.locals, 0, maxLocals);
-                    catchFrame.push1(VAL_OTHER);
-                    enqueue(h.target, catchFrame, inFrames, work, inQueue, ctx + "@" + h.target);
+                    enqueueCatch(h.target, cur.locals, maxLocals, maxStack, inFrames, work, isInQueue, className, methodName, methodDesc);
                 }
             }
 
-            final Frame next = cur.copy();
             final Instruction insn = insns.get(idx);
-            final boolean hasFallThrough = step(insn, next, logRecordOwners, ctx + ":" + lines[idx]);
+            if (insn instanceof DiscontinuedInstruction.JsrInstruction jsr) {
+                // JVMS §6.5.jsr pushes returnAddress only on entry to jsr.target(), not on fall-through.
+                final Integer t = labelToIdx.get(jsr.target());
+                if (t != null && t < n) {
+                    scratch.copyFrom(cur);
+                    scratch.push1(VAL_OTHER);
+                    enqueue(t, scratch, inFrames, work, isInQueue, className, methodName, methodDesc);
+                }
+                if (idx + 1 < n) {
+                    enqueue(idx + 1, cur, inFrames, work, isInQueue, className, methodName, methodDesc);
+                }
+                continue;
+            }
+
+            scratch.copyFrom(cur);
+            final boolean hasFallThrough = hasFallThroughAfterStep(insn, scratch, types.logRecordDescs, className, methodName, lines[idx]);
 
             if (insn instanceof BranchInstruction br) {
                 final Integer t = labelToIdx.get(br.target());
                 if (t != null && t < n) {
-                    enqueue(t, next, inFrames, work, inQueue, ctx + "@" + t);
+                    enqueue(t, scratch, inFrames, work, isInQueue, className, methodName, methodDesc);
                 }
             } else if (insn instanceof LookupSwitchInstruction sw) {
-                final Integer d = labelToIdx.get(sw.defaultTarget());
-                if (d != null && d < n) {
-                    enqueue(d, next, inFrames, work, inQueue, ctx + "@" + d);
-                }
-                for (SwitchCase sc : sw.cases()) {
-                    final Integer t = labelToIdx.get(sc.target());
-                    if (t != null && t < n) {
-                        enqueue(t, next, inFrames, work, inQueue, ctx + "@" + t);
-                    }
-                }
+                enqueueSwitchTargets(sw.defaultTarget(), sw.cases(), labelToIdx, n, scratch, inFrames, work, isInQueue, className, methodName, methodDesc);
             } else if (insn instanceof TableSwitchInstruction sw) {
-                final Integer d = labelToIdx.get(sw.defaultTarget());
-                if (d != null && d < n) {
-                    enqueue(d, next, inFrames, work, inQueue, ctx + "@" + d);
-                }
-                for (SwitchCase sc : sw.cases()) {
-                    final Integer t = labelToIdx.get(sc.target());
-                    if (t != null && t < n) {
-                        enqueue(t, next, inFrames, work, inQueue, ctx + "@" + t);
-                    }
-                }
-            } else if (insn instanceof DiscontinuedInstruction.JsrInstruction jsr) {
-                final Integer t = labelToIdx.get(jsr.target());
-                if (t != null && t < n) {
-                    enqueue(t, next, inFrames, work, inQueue, ctx + "@" + t);
-                }
+                enqueueSwitchTargets(sw.defaultTarget(), sw.cases(), labelToIdx, n, scratch, inFrames, work, isInQueue, className, methodName, methodDesc);
             }
             if (hasFallThrough && idx + 1 < n) {
-                enqueue(idx + 1, next, inFrames, work, inQueue, ctx + "@" + (idx + 1));
+                enqueue(idx + 1, scratch, inFrames, work, isInQueue, className, methodName, methodDesc);
             }
         }
 
         final boolean isAsyncDollarImpl = ASYNC_LOG_RECORD.equals(className)
                 && !isStatic
-                && "$".equals(methodName)
-                && CHAR_SEQ_DOLLAR_DESC.equals(methodDesc);
+                && isLogRecordDollarCall(methodName, mtd, types);
 
         for (int i = 0; i < n; i++) {
-            final Frame f = inFrames[i];
+            final Frame f = inFrames.getQuick(i);
             if (f == null) {
                 continue;
             }
@@ -453,10 +523,13 @@ public class LogRecordUtf8SafetyTest {
                     && ldc.constantEntry() instanceof MethodHandleEntry mhe) {
                 final String owner = mhe.reference().owner().asInternalName();
                 final String targetName = mhe.reference().name().stringValue();
-                final String targetDesc = mhe.reference().type().stringValue();
-                if (isDirectUnsafeLogRecordTarget(owner, targetName, targetDesc, logRecordOwners)) {
+                final MethodTypeDesc targetType = MethodTypeDesc.ofDescriptor(mhe.reference().type().stringValue());
+                if (isDirectUnsafeLogRecordTarget(owner, targetName, targetType, isLogRecordPutByteImpl, types)) {
                     violations.add(className + "." + methodName + ":" + lines[i]
                             + " [method-handle=" + owner + "." + targetName + "]");
+                } else if (isLogRecordOwnerClass && !isAsyncDollarImpl && SINK_ASCII_METHODS.contains(targetName)) {
+                    violations.add(className + "." + methodName + ":" + lines[i]
+                            + " [internal-sink-method-handle=" + owner + "." + targetName + "]");
                 }
                 continue;
             }
@@ -476,20 +549,28 @@ public class LogRecordUtf8SafetyTest {
                 }
                 for (ConstantDesc arg : indy.bootstrapArgs()) {
                     if (arg instanceof DirectMethodHandleDesc dmhd) {
-                        final String owner = descriptorToInternalName(dmhd.owner().descriptorString());
+                        final ClassDesc ownerDesc = dmhd.owner();
+                        final String owner = descriptorToInternalName(ownerDesc.descriptorString());
                         final String targetName = dmhd.methodName();
+                        final MethodTypeDesc lookupType = MethodTypeDesc.ofDescriptor(dmhd.lookupDescriptor());
                         final boolean isDirect = isDirectUnsafeLogRecordTarget(
                                 owner,
                                 targetName,
-                                dmhd.lookupDescriptor(),
-                                logRecordOwners
+                                lookupType,
+                                isLogRecordPutByteImpl,
+                                types
                         );
-                        final boolean isInheritedSinkRef = SINK_SUPER_OWNERS.contains(owner)
-                                && SINK_ASCII_METHODS.contains(targetName)
-                                && (hasLogRecordReceiver(indy, logRecordOwners) || hasBoundLogRecord);
+                        final boolean isInheritedUnsafeMethod = SINK_ASCII_METHODS.contains(targetName)
+                                || (!isLogRecordPutByteImpl && isLogRecordPutByteCall(targetName, lookupType));
+                        final boolean isInheritedSinkRef = SINK_SUPER_DESCS.contains(ownerDesc)
+                                && isInheritedUnsafeMethod
+                                && (hasLogRecordReceiver(indy, types.logRecordDescs) || hasBoundLogRecord);
                         if (isDirect || isInheritedSinkRef) {
                             violations.add(className + "." + methodName + ":" + lines[i]
                                     + " [method-ref=" + owner + "." + targetName + "]");
+                        } else if (isLogRecordOwnerClass && !isAsyncDollarImpl && SINK_ASCII_METHODS.contains(targetName)) {
+                            violations.add(className + "." + methodName + ":" + lines[i]
+                                    + " [internal-sink-method-ref=" + owner + "." + targetName + "]");
                         }
                     }
                 }
@@ -512,21 +593,21 @@ public class LogRecordUtf8SafetyTest {
             final byte receiverVal = isInvStatic ? VAL_OTHER : f.stack[f.sp - argWords - 1];
 
             if (SINK_ASCII_METHODS.contains(targetName)) {
-                if (logRecordOwners.contains(owner) || receiverVal == VAL_LOG_RECORD) {
+                if (types.logRecordOwners.contains(owner) || receiverVal == VAL_LOG_RECORD) {
                     violations.add(className + "." + methodName + ":" + lines[i]
                             + " [unsafe-sink-call=" + owner + "." + targetName + targetDesc + "]");
                     continue;
                 }
                 if (isLogRecordOwnerClass && !isAsyncDollarImpl && invType.parameterCount() >= 1) {
-                    final String firstParamDesc = invType.parameterType(0).descriptorString();
+                    final ClassDesc firstParam = invType.parameterType(0);
                     final byte firstArg = f.stack[f.sp - argWords];
-                    if (CHAR_SEQ_DESC.equals(firstParamDesc) && firstArg != VAL_ASCII_CONST) {
+                    if (types.charSeqDescs.contains(firstParam) && firstArg != VAL_ASCII_CONST) {
                         violations.add(className + "." + methodName + ":" + lines[i]
                                 + " [internal-sink-putAscii=" + owner + "." + targetName + targetDesc + "]");
-                    } else if ("C".equals(firstParamDesc) && firstArg != VAL_ASCII_CHAR_CONST) {
+                    } else if (ConstantDescs.CD_char.equals(firstParam) && firstArg != VAL_ASCII_CHAR_CONST) {
                         violations.add(className + "." + methodName + ":" + lines[i]
                                 + " [internal-sink-putAscii-char=" + owner + "." + targetName + targetDesc + "]");
-                    } else if ("[C".equals(firstParamDesc)) {
+                    } else if (firstParam.isArray() && ConstantDescs.CD_char.equals(firstParam.componentType())) {
                         violations.add(className + "." + methodName + ":" + lines[i]
                                 + " [internal-sink-putAscii-array=" + owner + "." + targetName + targetDesc + "]");
                     }
@@ -534,9 +615,15 @@ public class LogRecordUtf8SafetyTest {
                 continue;
             }
 
-            if (logRecordOwners.contains(owner)
-                    && "$".equals(targetName)
-                    && CHAR_SEQ_DOLLAR_DESC.equals(targetDesc)) {
+            if (!isLogRecordPutByteImpl
+                    && isLogRecordPutByteCall(targetName, invType)
+                    && (types.logRecordOwners.contains(owner) || receiverVal == VAL_LOG_RECORD)) {
+                violations.add(className + "." + methodName + ":" + lines[i]
+                        + " [unsafe-raw-byte-call=" + owner + "." + targetName + targetDesc + "]");
+                continue;
+            }
+
+            if (types.logRecordOwners.contains(owner) && isLogRecordDollarCall(targetName, invType, types)) {
                 final byte argVal = f.stack[f.sp - 1];
                 if (argVal == VAL_ASCII_CONST || argVal == VAL_DELEGATED_PARAM) {
                     continue;
@@ -545,6 +632,57 @@ public class LogRecordUtf8SafetyTest {
                 violations.add(className + "." + methodName + ":" + lines[i] + " [" + reason + "]");
             }
         }
+    }
+
+    private static ClassModel buildSyntheticMethodHandleLdcFixture() {
+        final ClassDesc fixtureClass = ClassDesc.of("io.questdb.test.log.SyntheticMethodHandleFixture");
+        final ClassDesc logRecordDesc = ClassDesc.of("io.questdb.log.LogRecord");
+        final ClassDesc utf8SinkDesc = ClassDesc.of("io.questdb.std.str.Utf8Sink");
+        final ClassDesc charSeqDesc = ClassDesc.of("java.lang.CharSequence");
+        final ClassDesc mhDesc = ClassDesc.of("java.lang.invoke.MethodHandle");
+        final MethodTypeDesc noArgReturnsMh = MethodTypeDesc.of(mhDesc);
+
+        final DirectMethodHandleDesc dollarHandle = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL,
+                logRecordDesc,
+                "$",
+                MethodTypeDesc.of(logRecordDesc, charSeqDesc)
+        );
+        final DirectMethodHandleDesc putAsciiHandle = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL,
+                logRecordDesc,
+                "putAscii",
+                MethodTypeDesc.of(utf8SinkDesc, charSeqDesc)
+        );
+
+        final byte[] bytes = ClassFile.of().build(fixtureClass, cb -> {
+            cb.withMethodBody("ldcDollarHandle", noArgReturnsMh, ClassFile.ACC_STATIC, code -> {
+                code.lineNumber(10);
+                code.loadConstant(dollarHandle);
+                code.areturn();
+            });
+            cb.withMethodBody("ldcPutAsciiHandle", noArgReturnsMh, ClassFile.ACC_STATIC, code -> {
+                code.lineNumber(20);
+                code.loadConstant(putAsciiHandle);
+                code.areturn();
+            });
+        });
+        return CLASS_FILE.parse(bytes);
+    }
+
+    private static TypeSets buildTypeSets(Map<String, List<String>> subTypes) {
+        final Set<String> logRecordOwners = discoverSubtypes(subTypes, LOG_RECORD_ROOT);
+        final Set<ClassDesc> logRecordDescs = new HashSet<>(logRecordOwners.size() * 2);
+        for (String internal : logRecordOwners) {
+            logRecordDescs.add(ClassDesc.ofInternalName(internal));
+        }
+
+        final Set<String> charSeqOwners = discoverSubtypes(subTypes, CHAR_SEQ_ROOT);
+        final Set<ClassDesc> charSeqDescs = new HashSet<>(BASE_CHAR_SEQ_DESCS);
+        for (String internal : charSeqOwners) {
+            charSeqDescs.add(ClassDesc.ofInternalName(internal));
+        }
+        return new TypeSets(logRecordOwners, logRecordDescs, charSeqDescs);
     }
 
     private static Path codeSourcePath(Class<?> cls) throws URISyntaxException {
@@ -564,71 +702,147 @@ public class LogRecordUtf8SafetyTest {
         return descriptor;
     }
 
-    private static Set<String> discoverLogRecordOwners(List<ClassModel> models) {
-        final Map<String, List<String>> subTypes = new HashMap<>();
-        for (int i = 0, n = models.size(); i < n; i++) {
-            final ClassModel cm = models.get(i);
-            final String name = cm.thisClass().asInternalName();
-            cm.superclass().ifPresent(
-                    sc -> subTypes.computeIfAbsent(sc.asInternalName(), k -> new ArrayList<>()).add(name)
-            );
-            for (ClassEntry iface : cm.interfaces()) {
-                subTypes.computeIfAbsent(iface.asInternalName(), k -> new ArrayList<>()).add(name);
-            }
-        }
-        final Set<String> owners = new HashSet<>();
+    private static Set<String> discoverSubtypes(Map<String, List<String>> subTypes, String rootInternalName) {
+        final Set<String> discovered = new HashSet<>();
         final Deque<String> queue = new ArrayDeque<>();
-        owners.add(LOG_RECORD_ROOT);
-        queue.add(LOG_RECORD_ROOT);
+        discovered.add(rootInternalName);
+        queue.add(rootInternalName);
         while (!queue.isEmpty()) {
             final String cur = queue.poll();
             final List<String> children = subTypes.get(cur);
             if (children != null) {
                 for (int i = 0, n = children.size(); i < n; i++) {
                     final String child = children.get(i);
-                    if (owners.add(child)) {
+                    if (discovered.add(child)) {
                         queue.add(child);
                     }
                 }
             }
         }
-        return owners;
+        return discovered;
     }
 
     private static void enqueue(
             int target,
             Frame frame,
-            Frame[] inFrames,
-            Deque<Integer> work,
-            boolean[] inQueue,
-            String ctx
+            ObjList<Frame> inFrames,
+            IntRingQueue work,
+            boolean[] isInQueue,
+            String className,
+            String methodName,
+            String methodDesc
     ) {
-        final Frame existing = inFrames[target];
+        final Frame existing = inFrames.getQuick(target);
         if (existing == null) {
-            inFrames[target] = frame.copy();
+            inFrames.setQuick(target, frame.copy());
             work.add(target);
-            inQueue[target] = true;
-        } else if (existing.mergeFrom(frame, ctx) && !inQueue[target]) {
+            isInQueue[target] = true;
+        } else if (existing.hasMergedChanges(frame, className, methodName, methodDesc, target) && !isInQueue[target]) {
             work.add(target);
-            inQueue[target] = true;
+            isInQueue[target] = true;
         }
     }
 
-    private static boolean hasCandidateInstruction(List<CodeElement> elements) {
-        for (int i = 0, n = elements.size(); i < n; i++) {
-            final CodeElement el = elements.get(i);
+    private static void enqueueCatch(
+            int target,
+            byte[] tryLocals,
+            int maxLocals,
+            int maxStack,
+            ObjList<Frame> inFrames,
+            IntRingQueue work,
+            boolean[] isInQueue,
+            String className,
+            String methodName,
+            String methodDesc
+    ) {
+        final Frame existing = inFrames.getQuick(target);
+        if (existing == null) {
+            final Frame catchFrame = new Frame(maxLocals, maxStack);
+            System.arraycopy(tryLocals, 0, catchFrame.locals, 0, maxLocals);
+            catchFrame.push1(VAL_OTHER);
+            inFrames.setQuick(target, catchFrame);
+            work.add(target);
+            isInQueue[target] = true;
+        } else if (existing.hasMergedCatchLocals(tryLocals, className, methodName, methodDesc, target) && !isInQueue[target]) {
+            work.add(target);
+            isInQueue[target] = true;
+        }
+    }
+
+    private static void enqueueSwitchTargets(
+            Label defaultTarget,
+            List<SwitchCase> cases,
+            Map<Label, Integer> labelToIdx,
+            int insnCount,
+            Frame frame,
+            ObjList<Frame> inFrames,
+            IntRingQueue work,
+            boolean[] isInQueue,
+            String className,
+            String methodName,
+            String methodDesc
+    ) {
+        final Integer def = labelToIdx.get(defaultTarget);
+        if (def != null && def < insnCount) {
+            enqueue(def, frame, inFrames, work, isInQueue, className, methodName, methodDesc);
+        }
+        for (int i = 0, n = cases.size(); i < n; i++) {
+            final Integer t = labelToIdx.get(cases.get(i).target());
+            if (t != null && t < insnCount) {
+                enqueue(t, frame, inFrames, work, isInQueue, className, methodName, methodDesc);
+            }
+        }
+    }
+
+    private static boolean hasCandidateConstantPoolEntry(ClassModel cm) {
+        final ConstantPool cp = cm.constantPool();
+        for (int i = 1, n = cp.size(); i < n; ) {
+            final PoolEntry entry = cp.entryByIndex(i);
+            if (entry instanceof NameAndTypeEntry nat) {
+                final Utf8Entry name = nat.name();
+                if (name.equalsString("putAscii")
+                        || name.equalsString("putAsciiQuoted")
+                        || name.equalsString("fillAscii")) {
+                    return true;
+                }
+                if (name.equalsString("$")) {
+                    final String desc = nat.type().stringValue();
+                    if (desc.startsWith("(L") && desc.indexOf(';') == desc.indexOf(')') - 1) {
+                        return true;
+                    }
+                }
+                if (name.equalsString("put") || name.equalsString("putAny")) {
+                    if (nat.type().stringValue().startsWith("(B)")) {
+                        return true;
+                    }
+                }
+            }
+            i += entry.width();
+        }
+        return false;
+    }
+
+    private static boolean hasCandidateInstruction(CodeModel code) {
+        for (CodeElement el : code) {
             if (el instanceof InvokeInstruction inv) {
                 final String name = inv.name().stringValue();
-                if (SINK_ASCII_METHODS.contains(name)
-                        || ("$".equals(name) && CHAR_SEQ_DOLLAR_DESC.equals(inv.type().stringValue()))) {
+                if (SINK_ASCII_METHODS.contains(name)) {
+                    return true;
+                }
+                if ("$".equals(name)) {
+                    final String desc = inv.type().stringValue();
+                    if (desc.startsWith("(L") && desc.indexOf(';') == desc.indexOf(')') - 1) {
+                        return true;
+                    }
+                }
+                if (RAW_BYTE_METHODS.contains(name) && inv.type().stringValue().startsWith("(B)")) {
                     return true;
                 }
             } else if (el instanceof InvokeDynamicInstruction indy) {
                 for (ConstantDesc arg : indy.bootstrapArgs()) {
                     if (arg instanceof DirectMethodHandleDesc dmhd) {
                         final String name = dmhd.methodName();
-                        if (SINK_ASCII_METHODS.contains(name)
-                                || ("$".equals(name) && CHAR_SEQ_DOLLAR_DESC.equals(dmhd.lookupDescriptor()))) {
+                        if (SINK_ASCII_METHODS.contains(name) || "$".equals(name) || RAW_BYTE_METHODS.contains(name)) {
                             return true;
                         }
                     }
@@ -641,112 +855,14 @@ public class LogRecordUtf8SafetyTest {
         return false;
     }
 
-    private static boolean hasLogRecordReceiver(InvokeDynamicInstruction indy, Set<String> logRecordOwners) {
-        final MethodTypeDesc callSiteType = indy.typeSymbol();
-        if (callSiteType.parameterCount() > 0
-                && logRecordOwners.contains(descriptorToInternalName(callSiteType.parameterType(0).descriptorString()))) {
-            return true;
-        }
-        for (ConstantDesc arg : indy.bootstrapArgs()) {
-            if (arg instanceof MethodTypeDesc mtd
-                    && mtd.parameterCount() > 0
-                    && logRecordOwners.contains(descriptorToInternalName(mtd.parameterType(0).descriptorString()))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isDirectUnsafeLogRecordTarget(
-            String owner,
-            String targetName,
-            String targetDesc,
-            Set<String> logRecordOwners
+    private static boolean hasFallThroughAfterStep(
+            Instruction insn,
+            Frame f,
+            Set<ClassDesc> logRecordDescs,
+            String className,
+            String methodName,
+            int line
     ) {
-        if (!logRecordOwners.contains(owner)) {
-            return false;
-        }
-        return SINK_ASCII_METHODS.contains(targetName)
-                || ("$".equals(targetName) && CHAR_SEQ_DOLLAR_DESC.equals(targetDesc));
-    }
-
-    private static boolean isPureAscii(String value) {
-        for (int i = 0, n = value.length(); i < n; i++) {
-            if (value.charAt(i) >= 128) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static byte join(byte a, byte b) {
-        if (a == VAL_UNDEF) {
-            return b;
-        }
-        if (b == VAL_UNDEF) {
-            return a;
-        }
-        if (a == b) {
-            return a;
-        }
-        if (a == VAL_LOG_RECORD || b == VAL_LOG_RECORD) {
-            return VAL_LOG_RECORD;
-        }
-        if (a == VAL_LOG_RECORD_ARRAY || b == VAL_LOG_RECORD_ARRAY) {
-            return VAL_LOG_RECORD_ARRAY;
-        }
-        if (a == VAL_NON_ASCII_CONST || b == VAL_NON_ASCII_CONST) {
-            return VAL_NON_ASCII_CONST;
-        }
-        return VAL_OTHER;
-    }
-
-    private static void loadClassModels(Path root, List<ClassModel> out) throws IOException {
-        final ClassFile cf = ClassFile.of();
-        try (Stream<Path> stream = Files.walk(root)) {
-            final List<Path> classFiles = stream
-                    .filter(p -> p.getFileName() != null && p.getFileName().toString().endsWith(".class"))
-                    .sorted()
-                    .toList();
-            for (int i = 0, n = classFiles.size(); i < n; i++) {
-                out.add(cf.parse(Files.readAllBytes(classFiles.get(i))));
-            }
-        }
-    }
-
-    private static void scanClassModel(ClassModel cm, Set<String> logRecordOwners, List<String> violations) {
-        final String className = cm.thisClass().asInternalName();
-        for (MethodModel mm : cm.methods()) {
-            final Optional<CodeModel> codeOpt = mm.code();
-            if (codeOpt.isPresent()) {
-                analyzeMethod(className, mm, codeOpt.get(), logRecordOwners, violations);
-            }
-        }
-    }
-
-    private static List<String> scanFixtureClasses(Class<?>... classes) throws IOException {
-        final ClassFile cf = ClassFile.of();
-        final List<ClassModel> models = new ArrayList<>(classes.length);
-        for (Class<?> cls : classes) {
-            final String resource = cls.getName().replace('.', '/') + ".class";
-            try (var in = cls.getClassLoader().getResourceAsStream(resource)) {
-                Assert.assertNotNull("class bytecode resource not found: " + resource, in);
-                models.add(cf.parse(in.readAllBytes()));
-            }
-        }
-        final Set<String> owners = discoverLogRecordOwners(models);
-        final List<String> violations = new ArrayList<>();
-        for (int i = 0, n = models.size(); i < n; i++) {
-            scanClassModel(models.get(i), owners, violations);
-        }
-        return violations;
-    }
-
-    private static int slotSize(ClassDesc desc) {
-        return TypeKind.from(desc).slotSize();
-    }
-
-    private static boolean step(Instruction insn, Frame f, Set<String> logRecordOwners, String ctx) {
         if (insn instanceof LoadInstruction ld) {
             if (ld.typeKind().slotSize() == 2) {
                 f.push2(VAL_OTHER);
@@ -763,8 +879,8 @@ public class LogRecordUtf8SafetyTest {
                 f.locals[st.slot() + 1] = VAL_TOP;
             } else {
                 final byte v = f.pop1();
-                // Storing into a local drops compile-time literal status so variables must use $safe,
-                // while preserving LogRecord / LogRecord[] taint so upcast putAscii calls are still caught.
+                // Storing into a local drops compile-time literal status so callers must use $safe,
+                // while preserving LogRecord / LogRecord[] taint so the scanner still catches upcast putAscii calls.
                 f.locals[st.slot()] = (v == VAL_LOG_RECORD || v == VAL_LOG_RECORD_ARRAY) ? v : VAL_OTHER;
             }
             return true;
@@ -854,7 +970,9 @@ public class LogRecordUtf8SafetyTest {
                     f.push1(a);
                     f.push1(b);
                 }
-                default -> throw new AssertionError("Unhandled stack opcode " + si.opcode() + " at " + ctx);
+                default -> throw new AssertionError(
+                        "Unhandled stack opcode " + si.opcode() + " at " + className + "." + methodName + ":" + line
+                );
             }
             return true;
         }
@@ -900,7 +1018,9 @@ public class LogRecordUtf8SafetyTest {
                     f.popN(4);
                     f.push1(VAL_OTHER);
                 }
-                default -> throw new AssertionError("Unhandled operator opcode " + oi.opcode() + " at " + ctx);
+                default -> throw new AssertionError(
+                        "Unhandled operator opcode " + oi.opcode() + " at " + className + "." + methodName + ":" + line
+                );
             }
             return true;
         }
@@ -928,7 +1048,9 @@ public class LogRecordUtf8SafetyTest {
                     f.popN(2);
                     yield true;
                 }
-                default -> throw new AssertionError("Unhandled branch opcode " + br.opcode() + " at " + ctx);
+                default -> throw new AssertionError(
+                        "Unhandled branch opcode " + br.opcode() + " at " + className + "." + methodName + ":" + line
+                );
             };
         }
         if (insn instanceof LookupSwitchInstruction || insn instanceof TableSwitchInstruction) {
@@ -951,7 +1073,7 @@ public class LogRecordUtf8SafetyTest {
                     if (sz == 2) {
                         f.push2(VAL_OTHER);
                     } else {
-                        f.push1(valueForType(ft, logRecordOwners));
+                        f.push1(valueForType(ft, logRecordDescs));
                     }
                 }
                 case PUTSTATIC -> f.popN(sz);
@@ -960,11 +1082,13 @@ public class LogRecordUtf8SafetyTest {
                     if (sz == 2) {
                         f.push2(VAL_OTHER);
                     } else {
-                        f.push1(valueForType(ft, logRecordOwners));
+                        f.push1(valueForType(ft, logRecordDescs));
                     }
                 }
                 case PUTFIELD -> f.popN(sz + 1);
-                default -> throw new AssertionError("Unhandled field opcode " + fi.opcode() + " at " + ctx);
+                default -> throw new AssertionError(
+                        "Unhandled field opcode " + fi.opcode() + " at " + className + "." + methodName + ":" + line
+                );
             }
             return true;
         }
@@ -981,11 +1105,8 @@ public class LogRecordUtf8SafetyTest {
             if (retSz == 2) {
                 f.push2(VAL_OTHER);
             } else if (retSz == 1) {
-                byte rv = valueForType(ret, logRecordOwners);
-                if (rv == VAL_OTHER
-                        && receiverVal == VAL_LOG_RECORD
-                        && ret.isClassOrInterface()
-                        && SINK_SUPER_OWNERS.contains(descriptorToInternalName(ret.descriptorString()))) {
+                byte rv = valueForType(ret, logRecordDescs);
+                if (rv == VAL_OTHER && receiverVal == VAL_LOG_RECORD && SINK_SUPER_DESCS.contains(ret)) {
                     rv = VAL_LOG_RECORD;
                 }
                 f.push1(rv);
@@ -1004,12 +1125,12 @@ public class LogRecordUtf8SafetyTest {
             if (retSz == 2) {
                 f.push2(VAL_OTHER);
             } else if (retSz == 1) {
-                f.push1(valueForType(ret, logRecordOwners));
+                f.push1(valueForType(ret, logRecordDescs));
             }
             return true;
         }
         if (insn instanceof NewObjectInstruction noi) {
-            f.push1(logRecordOwners.contains(noi.className().asInternalName()) ? VAL_LOG_RECORD : VAL_OTHER);
+            f.push1(logRecordDescs.contains(noi.className().asSymbol()) ? VAL_LOG_RECORD : VAL_OTHER);
             return true;
         }
         if (insn instanceof NewPrimitiveArrayInstruction) {
@@ -1019,7 +1140,7 @@ public class LogRecordUtf8SafetyTest {
         }
         if (insn instanceof NewReferenceArrayInstruction nra) {
             f.popN(1);
-            f.push1(logRecordOwners.contains(nra.componentType().asInternalName()) ? VAL_LOG_RECORD_ARRAY : VAL_OTHER);
+            f.push1(logRecordDescs.contains(nra.componentType().asSymbol()) ? VAL_LOG_RECORD_ARRAY : VAL_OTHER);
             return true;
         }
         if (insn instanceof NewMultiArrayInstruction nma) {
@@ -1030,13 +1151,14 @@ public class LogRecordUtf8SafetyTest {
         if (insn instanceof TypeCheckInstruction tci) {
             final byte v = f.pop1();
             if (tci.opcode() == Opcode.CHECKCAST) {
-                final String target = tci.type().asInternalName();
-                if (logRecordOwners.contains(target)) {
-                    f.push1(VAL_LOG_RECORD);
+                final ClassDesc targetDesc = tci.type().asSymbol();
+                final byte targetVal = valueForType(targetDesc, logRecordDescs);
+                if (targetVal != VAL_OTHER) {
+                    f.push1(targetVal);
                 } else if (v == VAL_LOG_RECORD || v == VAL_LOG_RECORD_ARRAY) {
                     f.push1(v);
                 } else if ((v == VAL_ASCII_CONST || v == VAL_NON_ASCII_CONST || v == VAL_DELEGATED_PARAM)
-                        && CHAR_SEQ_SUPERS.contains(target)) {
+                        && CHAR_SEQ_SUPER_DESCS.contains(targetDesc)) {
                     f.push1(v);
                 } else {
                     f.push1(VAL_OTHER);
@@ -1053,25 +1175,177 @@ public class LogRecordUtf8SafetyTest {
         if (insn instanceof NopInstruction) {
             return true;
         }
-        if (insn instanceof DiscontinuedInstruction.JsrInstruction) {
-            f.push1(VAL_OTHER);
-            return true;
-        }
         if (insn instanceof DiscontinuedInstruction.RetInstruction) {
             return false;
         }
-        throw new AssertionError("Unhandled instruction " + insn + " at " + ctx);
+        throw new AssertionError("Unhandled instruction " + insn + " at " + className + "." + methodName + ":" + line);
     }
 
-    private static byte valueForType(ClassDesc desc, Set<String> logRecordOwners) {
+    private static boolean hasLogRecordReceiver(InvokeDynamicInstruction indy, Set<ClassDesc> logRecordDescs) {
+        final MethodTypeDesc callSiteType = indy.typeSymbol();
+        if (callSiteType.parameterCount() > 0 && logRecordDescs.contains(callSiteType.parameterType(0))) {
+            return true;
+        }
+        for (ConstantDesc arg : indy.bootstrapArgs()) {
+            if (arg instanceof MethodTypeDesc mtd
+                    && mtd.parameterCount() > 0
+                    && logRecordDescs.contains(mtd.parameterType(0))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDirectUnsafeLogRecordTarget(
+            String owner,
+            String targetName,
+            MethodTypeDesc targetType,
+            boolean isLogRecordPutByteImpl,
+            TypeSets types
+    ) {
+        if (!types.logRecordOwners.contains(owner)) {
+            return false;
+        }
+        return SINK_ASCII_METHODS.contains(targetName)
+                || isLogRecordDollarCall(targetName, targetType, types)
+                || (!isLogRecordPutByteImpl && isLogRecordPutByteCall(targetName, targetType));
+    }
+
+    private static boolean isLogRecordDollarCall(String methodName, MethodTypeDesc mtd, TypeSets types) {
+        return "$".equals(methodName)
+                && mtd.parameterCount() == 1
+                && types.charSeqDescs.contains(mtd.parameterType(0))
+                && types.logRecordDescs.contains(mtd.returnType());
+    }
+
+    private static boolean isLogRecordPutByteCall(String methodName, MethodTypeDesc mtd) {
+        return RAW_BYTE_METHODS.contains(methodName)
+                && mtd.parameterCount() == 1
+                && ConstantDescs.CD_byte.equals(mtd.parameterType(0));
+    }
+
+    private static boolean isPureAscii(String value) {
+        for (int i = 0, n = value.length(); i < n; i++) {
+            if (value.charAt(i) >= 128) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte join(byte a, byte b) {
+        if (a == VAL_UNDEF) {
+            return b;
+        }
+        if (b == VAL_UNDEF) {
+            return a;
+        }
+        if (a == b) {
+            return a;
+        }
+        if (a == VAL_LOG_RECORD || b == VAL_LOG_RECORD) {
+            return VAL_LOG_RECORD;
+        }
+        if (a == VAL_LOG_RECORD_ARRAY || b == VAL_LOG_RECORD_ARRAY) {
+            return VAL_LOG_RECORD_ARRAY;
+        }
+        if (a == VAL_NON_ASCII_CONST || b == VAL_NON_ASCII_CONST) {
+            return VAL_NON_ASCII_CONST;
+        }
+        return VAL_OTHER;
+    }
+
+    private static void loadClassHierarchyAndCandidates(
+            Path root,
+            Map<String, List<String>> subTypes,
+            List<ClassModel> candidateModels,
+            int[] activeClassCount
+    ) throws IOException {
+        try (Stream<Path> stream = Files.walk(root)) {
+            final List<Path> classFiles = stream
+                    .filter(p -> p.getFileName() != null && p.getFileName().toString().endsWith(".class"))
+                    .sorted()
+                    .toList();
+            for (int i = 0, n = classFiles.size(); i < n; i++) {
+                final ClassModel cm = CLASS_FILE.parse(Files.readAllBytes(classFiles.get(i)));
+                recordHierarchy(cm, subTypes);
+                final String className = cm.thisClass().asInternalName();
+                if (className.startsWith(LEGACY_PACKAGE_PREFIX)) {
+                    continue;
+                }
+                activeClassCount[0]++;
+                if (hasCandidateConstantPoolEntry(cm)) {
+                    candidateModels.add(cm);
+                }
+            }
+        }
+    }
+
+    private static void recordHierarchy(ClassModel cm, Map<String, List<String>> subTypes) {
+        final String name = cm.thisClass().asInternalName();
+        cm.superclass().ifPresent(
+                sc -> subTypes.computeIfAbsent(sc.asInternalName(), k -> new ArrayList<>()).add(name)
+        );
+        for (ClassEntry iface : cm.interfaces()) {
+            subTypes.computeIfAbsent(iface.asInternalName(), k -> new ArrayList<>()).add(name);
+        }
+    }
+
+    private static void scanClassModel(ClassModel cm, TypeSets types, List<String> violations) {
+        final String className = cm.thisClass().asInternalName();
+        for (MethodModel mm : cm.methods()) {
+            final Optional<CodeModel> codeOpt = mm.code();
+            if (codeOpt.isPresent()) {
+                analyzeMethod(className, mm, codeOpt.get(), types, violations);
+            }
+        }
+    }
+
+    private static List<String> scanFixtureClasses(
+            List<Class<?>> classes,
+            List<ClassModel> syntheticModels
+    ) throws IOException {
+        final Map<String, List<String>> subTypes = new HashMap<>();
+        final List<ClassModel> models = new ArrayList<>(classes.size() + syntheticModels.size());
+        for (int i = 0, n = classes.size(); i < n; i++) {
+            final Class<?> cls = classes.get(i);
+            final String resource = cls.getName().replace('.', '/') + ".class";
+            try (var in = cls.getClassLoader().getResourceAsStream(resource)) {
+                Assert.assertNotNull("class bytecode resource not found: " + resource, in);
+                final ClassModel cm = CLASS_FILE.parse(in.readAllBytes());
+                recordHierarchy(cm, subTypes);
+                models.add(cm);
+            }
+        }
+        for (int i = 0, n = syntheticModels.size(); i < n; i++) {
+            final ClassModel cm = syntheticModels.get(i);
+            recordHierarchy(cm, subTypes);
+            models.add(cm);
+        }
+
+        final TypeSets types = buildTypeSets(subTypes);
+        final List<String> violations = new ArrayList<>();
+        for (int i = 0, n = models.size(); i < n; i++) {
+            final ClassModel cm = models.get(i);
+            if (hasCandidateConstantPoolEntry(cm)) {
+                scanClassModel(cm, types, violations);
+            }
+        }
+        return violations;
+    }
+
+    private static int slotSize(ClassDesc desc) {
+        return TypeKind.from(desc).slotSize();
+    }
+
+    private static byte valueForType(ClassDesc desc, Set<ClassDesc> logRecordDescs) {
         if (desc.isClassOrInterface()) {
-            if (logRecordOwners.contains(descriptorToInternalName(desc.descriptorString()))) {
+            if (logRecordDescs.contains(desc)) {
                 return VAL_LOG_RECORD;
             }
         } else if (desc.isArray()) {
             final ClassDesc comp = desc.componentType();
-            if (comp.isClassOrInterface()
-                    && logRecordOwners.contains(descriptorToInternalName(comp.descriptorString()))) {
+            if (comp.isClassOrInterface() && logRecordDescs.contains(comp)) {
                 return VAL_LOG_RECORD_ARRAY;
             }
         }
@@ -1079,6 +1353,11 @@ public class LogRecordUtf8SafetyTest {
     }
 
     private interface CustomLogRecord extends LogRecord {
+        @Override
+        CustomLogRecord $(@Nullable CharSequence sequence);
+    }
+
+    private record ExpectedViolation(int count, String tagPrefix) {
     }
 
     private static final class Frame {
@@ -1093,15 +1372,52 @@ public class LogRecordUtf8SafetyTest {
 
         Frame copy() {
             final Frame f = new Frame(locals.length, stack.length);
-            System.arraycopy(locals, 0, f.locals, 0, locals.length);
-            System.arraycopy(stack, 0, f.stack, 0, sp);
-            f.sp = sp;
+            f.copyFrom(this);
             return f;
         }
 
-        boolean mergeFrom(Frame src, String ctx) {
+        void copyFrom(Frame src) {
+            System.arraycopy(src.locals, 0, locals, 0, locals.length);
+            System.arraycopy(src.stack, 0, stack, 0, src.sp);
+            sp = src.sp;
+        }
+
+        boolean hasMergedCatchLocals(
+                byte[] tryLocals,
+                String className,
+                String methodName,
+                String methodDesc,
+                int target
+        ) {
+            if (sp != 1) {
+                throw new AssertionError(
+                        "Catch handler stack height mismatch at " + className + "." + methodName + methodDesc
+                                + "@" + target + ": " + sp + " vs 1"
+                );
+            }
+            boolean isChanged = false;
+            for (int i = 0; i < locals.length; i++) {
+                final byte j = join(locals[i], tryLocals[i]);
+                if (j != locals[i]) {
+                    locals[i] = j;
+                    isChanged = true;
+                }
+            }
+            return isChanged;
+        }
+
+        boolean hasMergedChanges(
+                Frame src,
+                String className,
+                String methodName,
+                String methodDesc,
+                int target
+        ) {
             if (sp != src.sp) {
-                throw new AssertionError("Stack height mismatch at " + ctx + ": " + sp + " vs " + src.sp);
+                throw new AssertionError(
+                        "Stack height mismatch at " + className + "." + methodName + methodDesc
+                                + "@" + target + ": " + sp + " vs " + src.sp
+                );
             }
             boolean isChanged = false;
             for (int i = 0; i < locals.length; i++) {
@@ -1142,198 +1458,89 @@ public class LogRecordUtf8SafetyTest {
     private record HandlerRange(int start, int end, int target) {
     }
 
+    private static final class IntRingQueue {
+        private int[] buf;
+        private int head;
+        private int size;
+
+        IntRingQueue(int initialCapacity) {
+            int cap = 16;
+            while (cap < initialCapacity) {
+                cap <<= 1;
+            }
+            this.buf = new int[cap];
+        }
+
+        void add(int value) {
+            if (size == buf.length) {
+                final int[] next = new int[buf.length << 1];
+                final int tailLen = buf.length - head;
+                System.arraycopy(buf, head, next, 0, tailLen);
+                System.arraycopy(buf, 0, next, tailLen, head);
+                buf = next;
+                head = 0;
+            }
+            buf[(head + size) & (buf.length - 1)] = value;
+            size++;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        int poll() {
+            final int v = buf[head];
+            head = (head + 1) & (buf.length - 1);
+            size--;
+            return v;
+        }
+    }
+
     @SuppressWarnings("unused")
-    private static final class InvalidDelegatingLogRecord implements LogRecord {
-        private final LogRecord delegate;
+    private static final class InvalidDelegatingLogRecord extends StubLogRecord {
         private final Utf8StringSink internalSink = new Utf8StringSink();
 
         InvalidDelegatingLogRecord(LogRecord delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void $() {
-            delegate.$();
+            super(delegate);
         }
 
         @Override
         public LogRecord $(@Nullable CharSequence sequence) {
-            // Reassigning parameter or passing another dynamic value must be rejected.
+            // Passing a transformed value to delegate.$ violates direct-parameter forwarding.
             delegate.$(String.valueOf(sequence));
             return this;
         }
 
-        @Override
-        public LogRecord $(@Nullable Utf8Sequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(@Nullable DirectUtf8Sequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(int x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(double x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(long l) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(boolean x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(char c) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(@Nullable Throwable e) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(@Nullable File x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(@Nullable Object x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $(@Nullable Sinkable x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $256(long a, long b, long c, long d) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $hex(long value) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $hexPadded(long value) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $ip(long ip) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $safe(@NotNull CharSequence sequence, int lo, int hi) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $safe(@Nullable DirectUtf8Sequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $safe(@Nullable Utf8Sequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $safe(long lo, long hi) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $safe(@Nullable CharSequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $size(long memoryBytes) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $substr(int from, @Nullable DirectUtf8Sequence sequence) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $ts(long x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $ts(TimestampDriver driver, long x) {
-            return this;
-        }
-
-        @Override
-        public LogRecord $uuid(long lo, long hi) {
-            return this;
-        }
-
-        @Override
-        public boolean isEnabled() {
-            return true;
-        }
-
-        @Override
-        public LogRecord microTime(long x) {
-            return this;
-        }
-
-        @Override
-        public Utf8Sink put(byte b) {
-            return this;
-        }
-
-        @Override
-        public LogRecord put(char c) {
-            return this;
-        }
-
-        @Override
-        public Utf8Sink put(@Nullable Utf8Sequence us) {
-            return this;
-        }
-
-        @Override
-        public Utf8Sink putNonAscii(long lo, long hi) {
-            return this;
-        }
-
-        @Override
-        public int[] ryuScratch() {
-            return new int[1];
-        }
-
-        @Override
-        public LogRecord ts() {
-            return this;
+        void delegateFromNonDollarMethod(CharSequence value) {
+            delegate.$(value);
         }
 
         void internalSinkDynamicChar(char c) {
             internalSink.putAscii(c);
         }
 
+        void internalSinkDynamicCharArray(char[] chars) {
+            internalSink.putAscii(chars, 0, 1);
+        }
+
         void internalSinkDynamicCharSeq(CharSequence value) {
             internalSink.putAscii(value);
+        }
+
+        Function<CharSequence, Utf8Sink> internalSinkMethodRef() {
+            return internalSink::putAscii;
+        }
+
+        void internalSinkNonAsciiCharBoundary() {
+            internalSink.putAscii('\u0080');
+        }
+
+        void internalSinkNonAsciiCharLarge() {
+            internalSink.putAscii('\u8000');
+        }
+
+        void internalSinkNonAsciiLiteral() {
+            internalSink.putAscii("t\u00e4ble");
         }
     }
 
@@ -1341,8 +1548,28 @@ public class LogRecordUtf8SafetyTest {
     private static final class InvalidFixtures {
         private String fieldValue;
 
-        void customSubtypeDynamic(CustomLogRecord rec, String value) {
+        void arrayCheckcastPutAscii(Object obj, CharSequence value) {
+            final Utf8Sink sink = ((LogRecord[]) obj)[0];
+            sink.putAscii(value);
+        }
+
+        void arrayLoadPutAscii(Log log, CharSequence value) {
+            final LogRecord[] records = new LogRecord[]{log.info()};
+            final Utf8Sink sink = records[0];
+            sink.putAscii(value);
+        }
+
+        void checkcastObjectToLogRecordThenUpcast(Object obj, CharSequence value) {
+            final Utf8Sink sink = (LogRecord) obj;
+            sink.putAscii(value);
+        }
+
+        void covariantSubtypeDynamic(CustomLogRecord rec, String value) {
             rec.$(value).$();
+        }
+
+        BiFunction<CustomLogRecord, CharSequence, CustomLogRecord> covariantSubtypeMethodRef() {
+            return CustomLogRecord::$;
         }
 
         void dynamicField(Log log) {
@@ -1362,6 +1589,7 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void localConstString(Log log) {
+            // Non-final local is not a JLS compile-time constant; javac emits astore/aload.
             String msg = "ascii";
             log.info().$(msg).$();
         }
@@ -1375,12 +1603,16 @@ public class LogRecordUtf8SafetyTest {
         }
 
         Function<CharSequence, Utf8Sink> methodRefPutAsciiBoundUpcast(Log log) {
-            Utf8Sink sink = log.info();
+            final Utf8Sink sink = log.info();
             return sink::putAscii;
         }
 
         BiFunction<LogRecord, CharSequence, Utf8Sink> methodRefPutAsciiUnbound() {
             return LogRecord::putAscii;
+        }
+
+        Function<Byte, Utf8Sink> methodRefPutByteBound(LogRecord rec) {
+            return rec::put;
         }
 
         BiFunction<LogRecord, CharSequence, LogRecord> methodRefUnbound() {
@@ -1397,6 +1629,10 @@ public class LogRecordUtf8SafetyTest {
 
         void nonAsciiLiteral(Log log) {
             log.info().$("t\u00e4ble").$();
+        }
+
+        void putAnyByte(LogRecord rec, byte b) {
+            rec.putAny(b);
         }
 
         void putAsciiAfterFluentPut(Log log, CharSequence value) {
@@ -1420,7 +1656,7 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void putAsciiInCatchBlock(Log log, CharSequence value) {
-            Utf8Sink sink = log.info();
+            final Utf8Sink sink = log.info();
             try {
                 supply();
             } catch (RuntimeException e) {
@@ -1437,18 +1673,22 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void putAsciiUpcastCharSink(Log log, CharSequence value) {
-            CharSink<?> sink = log.info();
+            final CharSink<?> sink = log.info();
             sink.putAscii(value);
         }
 
         void putAsciiUpcastObject(Log log, CharSequence value) {
-            Object obj = log.info();
+            final Object obj = log.info();
             ((Utf8Sink) obj).putAscii(value);
         }
 
         void putAsciiUpcastUtf8Sink(Log log, CharSequence value) {
-            Utf8Sink sink = log.info();
+            final Utf8Sink sink = log.info();
             sink.putAscii(value);
+        }
+
+        void putByte(LogRecord rec, byte b) {
+            rec.put(b);
         }
 
         void stringConcat(Log log, String value) {
@@ -1487,24 +1727,59 @@ public class LogRecordUtf8SafetyTest {
     }
 
     @SuppressWarnings("unused")
-    private static final class ValidDelegatingLogRecord implements LogRecord {
-        private final LogRecord delegate;
+    private static final class InvalidInternalDollarLogRecord extends StubLogRecord {
         private final Utf8StringSink internalSink = new Utf8StringSink();
 
-        ValidDelegatingLogRecord(LogRecord delegate) {
+        InvalidInternalDollarLogRecord(LogRecord delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public LogRecord $(@Nullable CharSequence sequence) {
+            // Only AsyncLogRecord.$(CharSequence) may write dynamic chars via internal sink.putAscii.
+            internalSink.putAscii(sequence);
+            return this;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class InvalidNonAsciiDelegatingLogRecord extends StubLogRecord {
+        InvalidNonAsciiDelegatingLogRecord(LogRecord delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public LogRecord $(@Nullable CharSequence sequence) {
+            delegate.$("t\u00e4ble");
+            return this;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class InvalidReassignDelegatingLogRecord extends StubLogRecord {
+        InvalidReassignDelegatingLogRecord(LogRecord delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public LogRecord $(@Nullable CharSequence sequence) {
+            sequence = "ascii";
+            delegate.$(sequence);
+            return this;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private abstract static class StubLogRecord implements LogRecord {
+        protected final LogRecord delegate;
+
+        StubLogRecord(LogRecord delegate) {
             this.delegate = delegate;
         }
 
         @Override
         public void $() {
             delegate.$();
-        }
-
-        @Override
-        public LogRecord $(@Nullable CharSequence sequence) {
-            delegate.$(sequence);
-            internalSink.putAscii("ok").putAscii('!');
-            return this;
         }
 
         @Override
@@ -1644,6 +1919,7 @@ public class LogRecordUtf8SafetyTest {
 
         @Override
         public Utf8Sink put(byte b) {
+            delegate.put(b);
             return this;
         }
 
@@ -1673,12 +1949,45 @@ public class LogRecordUtf8SafetyTest {
         }
     }
 
+    private record TypeSets(
+            Set<String> logRecordOwners,
+            Set<ClassDesc> logRecordDescs,
+            Set<ClassDesc> charSeqDescs
+    ) {
+    }
+
+    @SuppressWarnings("unused")
+    private static final class ValidDelegatingLogRecord extends StubLogRecord {
+        private final Utf8StringSink internalSink = new Utf8StringSink();
+
+        ValidDelegatingLogRecord(LogRecord delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public LogRecord $(@Nullable CharSequence sequence) {
+            if (sequence == null) {
+                internalSink.putAscii("null").putAscii('\0').putAscii('\u007f');
+            } else {
+                internalSink.putAscii("ok").putAscii('!');
+            }
+            delegate.$(sequence);
+            return this;
+        }
+    }
+
     @SuppressWarnings("unused")
     private static final class ValidFixtures {
         private static final String COMPILE_TIME_ASCII = "compile-time-ascii";
 
         void asciiConstant(Log log) {
             log.info().$("pure ascii\u007f").$(COMPILE_TIME_ASCII).$();
+        }
+
+        void asciiConstantThroughCheckcast(Log log) {
+            final Object obj = (CharSequence) "ascii";
+            log.info().$((CharSequence) "casted").$();
+            Assert.assertNotNull(obj);
         }
 
         void asciiNestedTernary(Log log, boolean isFirst, boolean isSecond) {
@@ -1697,8 +2006,16 @@ public class LogRecordUtf8SafetyTest {
             log.info().$(isFlag ? "yes" : "no").$();
         }
 
+        Function<CharSequence, Utf8Sink> nonLogRecordSinkBoundMethodRef(Utf8Sink sink) {
+            return sink::putAscii;
+        }
+
         void nonLogRecordSinkPutAscii(Utf8StringSink sink, CharSequence value) {
             sink.putAscii(value);
+        }
+
+        BiFunction<Utf8Sink, CharSequence, Utf8Sink> nonLogRecordSinkUnboundMethodRef() {
+            return Utf8Sink::putAscii;
         }
 
         void safeDynamicAndNonAscii(Log log, CharSequence value) {

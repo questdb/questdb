@@ -100,7 +100,7 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
 
     @Override
     public Utf8Sink put(@Nullable Utf8Sequence us) {
-        if (us != null) {
+        if (us != null && !done) {
             final int rem = (int) (lim - _wptr - EOL_LENGTH);
             final int size = us.size();
             if (rem >= size) {
@@ -186,6 +186,9 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
 
     @Override
     public Utf8Sink putNonAscii(long lo, long hi) {
+        if (done) {
+            return this;
+        }
         final long rem = (lim - _wptr - EOL_LENGTH);
         final long size = hi - lo;
         if (rem >= size) {

@@ -29,6 +29,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.str.Utf8String;
 
 public final class LogLevel {
     public static int ADVISORY = 16;
@@ -48,6 +49,11 @@ public final class LogLevel {
     public static String TIMESTAMP_TIMEZONE;
     public static DateLocale TIMESTAMP_TIMEZONE_LOCALE;
     public static TimeZoneRules TIMESTAMP_TIMEZONE_RULES;
+    static Utf8String ADVISORY_HEADER_UTF8 = new Utf8String(ADVISORY_HEADER);
+    static Utf8String CRITICAL_HEADER_UTF8 = new Utf8String(CRITICAL_HEADER);
+    static Utf8String DEBUG_HEADER_UTF8 = new Utf8String(DEBUG_HEADER);
+    static Utf8String ERROR_HEADER_UTF8 = new Utf8String(ERROR_HEADER);
+    static Utf8String INFO_HEADER_UTF8 = new Utf8String(INFO_HEADER);
 
     private LogLevel() {
     }
@@ -59,6 +65,11 @@ public final class LogLevel {
             DEBUG_HEADER = " DEBUG ";
             ERROR_HEADER = " ERROR ";
             INFO_HEADER = " INFO ";
+            ADVISORY_HEADER_UTF8 = new Utf8String(ADVISORY_HEADER);
+            CRITICAL_HEADER_UTF8 = new Utf8String(CRITICAL_HEADER);
+            DEBUG_HEADER_UTF8 = new Utf8String(DEBUG_HEADER);
+            ERROR_HEADER_UTF8 = new Utf8String(ERROR_HEADER);
+            INFO_HEADER_UTF8 = new Utf8String(INFO_HEADER);
         }
 
         if (config.getLogTimestampTimezone() != null) {
