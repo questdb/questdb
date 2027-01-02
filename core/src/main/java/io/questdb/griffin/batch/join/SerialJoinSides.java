@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.join;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchSource;
@@ -80,11 +81,28 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
     }
 
     private void choose(BatchOpen open) {
+        final long masterBound = master.rowBound();
+        final long masterReported = master.preDynamicFilterReportedSize();
+        final long slaveReported = slave.preDynamicFilterReportedSize();
+        final long slaveBound = slave.rowBound();
+        long masterEstimated = -1;
+        long slaveEstimated = -1;
+        if (JoinSides.needsFilterEstimate(masterBound, masterReported, slaveReported, slaveBound)) {
+            final SqlExecutionContext ctx = open.getExecutionContext();
+            if (masterReported < 0 && masterBound > JoinSides.SMALL_SAMPLE_MIN_ROWS) {
+                masterEstimated = master.estimateFilteredRows(ctx);
+            }
+            if (slaveReported < 0 && slaveBound > JoinSides.SMALL_SAMPLE_MIN_ROWS) {
+                slaveEstimated = slave.estimateFilteredRows(ctx);
+            }
+        }
         isMasterBuilt = JoinSides.chooseMasterBuilt(
-                master.rowBound(),
-                master.preDynamicFilterReportedSize(),
-                slave.preDynamicFilterReportedSize(),
-                slave.rowBound(),
+                masterBound,
+                masterReported,
+                masterEstimated,
+                slaveReported,
+                slaveBound,
+                slaveEstimated,
                 isPlannedMasterBuilt
         );
         isChosen = true;

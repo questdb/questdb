@@ -98,6 +98,13 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
         return null;
     }
 
+    /**
+     * The underlying {@link MorselScan} feeding this source directly, or null when this source does not wrap a scan.
+     */
+    default @Nullable MorselScan getMorselScan() {
+        return getFrameScan();
+    }
+
     default int getScanDirection() {
         return RecordCursorFactory.SCAN_DIRECTION_OTHER;
     }

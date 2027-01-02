@@ -569,4 +569,118 @@ public class PGPipelineOrderingAndCloseTest extends BasePGTest {
                             """);
         });
     }
+
+    @Test
+    public void testPipelinePreparedInsertIsolatedAcrossAlterAndInterleavedParse() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE t_ins_1 (id INT, val VARCHAR)");
+            execute("CREATE TABLE t_ins_2 (id INT, val VARCHAR)");
+            try (RawPGClient client = new RawPGClient(port)) {
+                // Parse and execute a named INSERT on t_ins_1, then interleave a SELECT so the
+                // compiled TypesAndInsert is shared across the prepared blueprint and cached copy.
+                client.sendParse("ins1", "INSERT INTO t_ins_1 (id, val) VALUES ($1, $2)", 0, 0, 0);
+                client.sendBindStrings("", "ins1", "1", "before_drop");
+                client.execute("");
+                client.sendParse("sel", "SELECT 1", 0, 0, 0);
+                client.sendBindStrings("", "sel");
+                client.execute("");
+                client.sync();
+                final ObjList<ObjList<String>> rows = client.readRowsToReadyForQuery();
+                Assert.assertEquals(1, rows.size());
+
+                // Drop column val from t_ins_1, then parse an INSERT targeting t_ins_2.
+                execute("ALTER TABLE t_ins_1 DROP COLUMN val");
+                client.sendParse("ins2", "INSERT INTO t_ins_2 (id, val) VALUES ($1, $2)", 0, 0, 0);
+                client.sync();
+                client.readRowsToReadyForQuery();
+
+                // Re-executing ins1 must fail cleanly (column dropped), never route rows to t_ins_2,
+                // and a repeated retry must also fail cleanly without NPE.
+                client.sendBindStrings("", "ins1", "2", "after_drop");
+                client.execute("");
+                client.sync();
+                final String err1 = client.readErrorToReadyForQuery();
+                TestUtils.assertContains(err1, "Invalid column: val");
+
+                client.sendBindStrings("", "ins1", "3", "retry_after_drop");
+                client.execute("");
+                client.sync();
+                final String err2 = client.readErrorToReadyForQuery();
+                TestUtils.assertContains(err2, "Invalid column: val");
+
+                // Re-adding column val must allow ins1 to recompile and insert into t_ins_1 cleanly.
+                execute("ALTER TABLE t_ins_1 ADD COLUMN val VARCHAR");
+                client.sendBindStrings("", "ins1", "4", "after_readd");
+                client.execute("");
+                client.sync();
+                client.readRowsToReadyForQuery();
+                client.assertHealthy();
+            }
+
+            assertQuery("SELECT count() FROM t_ins_2")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("count\n0\n");
+            assertQuery("SELECT id, val FROM t_ins_1 ORDER BY id")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tval
+                            1\t
+                            4\tafter_readd
+                            """);
+        });
+    }
+
+    @Test
+    public void testTransactionWalInsertSurvivesConcurrentAlterAddColumn() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE t_tx_ddl (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t_tx_src (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_tx_src VALUES (10, '2024-01-01T00:00:01.000000Z')");
+            drainWalQueue();
+
+            // 1. Literal INSERT inside BEGIN transaction while another session runs ALTER TABLE ADD COLUMN.
+            try (Statement st = connection.createStatement()) {
+                st.execute("BEGIN");
+                st.execute("INSERT INTO t_tx_ddl VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                execute("ALTER TABLE t_tx_ddl ADD COLUMN extra INT");
+                drainWalQueue();
+                try {
+                    st.execute("INSERT INTO t_tx_ddl (id, ts) VALUES (2, '2024-01-01T00:00:02.000000Z')");
+                } catch (Exception expected) {
+                    // Structure version change may abort the second statement; rollback must stay clean.
+                }
+                st.execute("ROLLBACK");
+            }
+            drainWalQueue();
+
+            // 2. INSERT INTO ... SELECT inside BEGIN transaction while another session runs ALTER TABLE ADD COLUMN.
+            try (Statement st = connection.createStatement()) {
+                st.execute("BEGIN");
+                st.execute("INSERT INTO t_tx_ddl (id, ts) VALUES (3, '2024-01-01T00:00:03.000000Z')");
+                execute("ALTER TABLE t_tx_ddl ADD COLUMN extra2 INT");
+                drainWalQueue();
+                try {
+                    st.execute("INSERT INTO t_tx_ddl (id, ts) SELECT id, ts FROM t_tx_src");
+                } catch (Exception expected) {
+                    // Structure version change may abort the INSERT AS SELECT; rollback must stay clean.
+                }
+                st.execute("ROLLBACK");
+            }
+            drainWalQueue();
+
+            // Subsequent inserts on the same table and connection must remain completely functional.
+            try (PreparedStatement ps = connection.prepareStatement("INSERT INTO t_tx_ddl (id, ts) VALUES (?, ?)")) {
+                ps.setInt(1, 99);
+                ps.setTimestamp(2, java.sql.Timestamp.valueOf("2024-01-01 00:00:09"));
+                ps.execute();
+            }
+            drainWalQueue();
+            assertQuery("SELECT id FROM t_tx_ddl ORDER BY id")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("id\n99\n");
+        });
+    }
 }

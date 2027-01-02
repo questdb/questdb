@@ -116,7 +116,7 @@ public final class SlicedInput {
             rowsRead += rowCount;
             sizes.begin(rowCount);
             if (rowCount < batchRows) {
-                if (slice == null) {
+                if (slice == null || slice.getColumnCount() != batch.getColumnCount()) {
                     slice = new BatchView(batch.getColumnCount());
                 }
                 slice.slice(batch, row, rowCount);

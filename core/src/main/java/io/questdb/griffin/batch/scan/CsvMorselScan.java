@@ -81,6 +81,7 @@ public final class CsvMorselScan implements MorselScan {
     private final @Nullable ObjList<PushdownFilterCondition> conditions;
     private final long dataStartOffset;
     private final byte delimiter;
+    private final boolean detectUnexpectedQuotes;
     private final long estimatedRowBytes;
     private final RecordCursorFactory factory;
     private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
@@ -133,6 +134,7 @@ public final class CsvMorselScan implements MorselScan {
             byte delimiter,
             boolean hasHeader,
             boolean hasQuotes,
+            boolean detectUnexpectedQuotes,
             long dataStartOffset,
             long estimatedRowBytes
     ) {
@@ -151,6 +153,7 @@ public final class CsvMorselScan implements MorselScan {
         this.delimiter = delimiter;
         this.hasHeader = hasHeader;
         this.hasQuotes = hasQuotes;
+        this.detectUnexpectedQuotes = detectUnexpectedQuotes;
         this.dataStartOffset = dataStartOffset;
         this.estimatedRowBytes = Math.max(16L, estimatedRowBytes);
 
@@ -365,6 +368,10 @@ public final class CsvMorselScan implements MorselScan {
 
     boolean hasQuotes() {
         return hasQuotes;
+    }
+
+    boolean isDetectUnexpectedQuotes() {
+        return detectUnexpectedQuotes;
     }
 
     boolean nextMorsel(CsvMorselReader reader) {
@@ -1315,6 +1322,9 @@ public final class CsvMorselScan implements MorselScan {
             try {
                 final AlignedChunkOwner buf = chunkBuf;
                 assert buf != null;
+                if (diskOffset > 0 && !file.fileIdentity.hasFullContentHash()) {
+                    file.verifyUnchanged();
+                }
                 final long n = ff.read(file.getFd(), buf.alignedAddr, alignedReadLen, diskOffset);
                 if (n < 0) {
                     throw CairoException.critical(ff.errno())

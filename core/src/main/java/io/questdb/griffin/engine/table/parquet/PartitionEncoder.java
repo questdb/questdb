@@ -44,6 +44,8 @@ public class PartitionEncoder {
     public static final double DEFAULT_BLOOM_FILTER_FPP = 0.01;
     public static final long DEFAULT_ROW_GROUP_MAX_BYTES = 256L * 1024L * 1024L;
 
+    public static native boolean hasUnreferencedBytes(long fileAddr, long fileSize);
+
     public static native void closeStreamingParquetWriter(
             long writerPtr
     ) throws CairoException;

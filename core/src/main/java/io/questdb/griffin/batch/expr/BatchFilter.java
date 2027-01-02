@@ -36,6 +36,8 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.scan.DictionaryConjuncts;
 import io.questdb.griffin.batch.scan.LateFilterRows;
 import io.questdb.griffin.batch.scan.MorselReader;
+import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReader;
@@ -48,8 +50,10 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -132,6 +136,58 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     static BatchTraits traits(BatchTraits.Evaluation evaluation, boolean canReplay) {
         return BatchTraits.subsetRows().selection().evaluation(evaluation).replay(canReplay)
                 .rowBytes(Integer.BYTES).demandTransparent();
+    }
+
+    @Override
+    public long estimateFilteredRows(MorselScan scan, long inputBound, SqlExecutionContext context) {
+        if (isAlwaysEmpty) {
+            return 0L;
+        }
+        if (inputBound <= 0) {
+            return inputBound;
+        }
+        if (waitsAtOpen()
+                || !traits.canReplay()
+                || !(predicate instanceof NativePredicate np)
+                || !np.isSelfContained()
+                || !(scan instanceof TableScan tableScan)
+                || tableScan.getPageFrameCursor() == null) {
+            return -1L;
+        }
+        final IntHashSet readColumns = new IntHashSet();
+        if (!predicate.addReadColumns(readColumns) || readColumns.size() == 0) {
+            return -1L;
+        }
+        final boolean wasPipelineOpen = this.input != null;
+        boolean openedTemporarily = false;
+        try (DirectIntList selected = new DirectIntList(512, MemoryTag.NATIVE_DEFAULT)) {
+            if (!isPredicateOpen) {
+                if (wasPipelineOpen) {
+                    ensureOpen();
+                } else {
+                    np.open(tableScan.getPageFrameCursor(), context);
+                    openedTemporarily = true;
+                }
+            }
+            final long[] matched = {0L};
+            final long sampled = tableScan.sampleNativeSlices(readColumns, 8, 512, batch -> {
+                selected.clear();
+                np.select(batch, selected, Long.MAX_VALUE);
+                matched[0] += selected.size();
+            });
+            if (sampled <= 0) {
+                return -1L;
+            }
+            // Laplace-smoothed selectivity estimate avoids extreme 0 estimates from small samples.
+            final long estimate = Math.round(((double) matched[0] + 0.5) / (sampled + 1.0) * inputBound);
+            return Math.min(inputBound, Math.max(1L, estimate));
+        } catch (Throwable ignored) {
+            return -1L;
+        } finally {
+            if (openedTemporarily) {
+                np.releaseScratch(null, false);
+            }
+        }
     }
 
     @Override

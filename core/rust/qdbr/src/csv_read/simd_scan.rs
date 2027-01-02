@@ -445,98 +445,29 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
             } else {
                 let bits = delim_mask | nl_mask;
                 if DETECT_UNQUOTED_QUOTES && malformed_quote_offset.is_none() {
-                    let quote_mask = block.eq_mask(simd, v_quote) & valid_mask;
-                    if quote_mask == 0 {
-                        // Any delimiter or newline ends an unclosed literal field-start `"` so
-                        // later fields/rows never inherit stale quote tracking.
-                        if *in_quote_carry != 0 && bits != 0 {
-                            *in_quote_carry = 0;
-                        }
-                    } else {
-                        let mut qm = quote_mask;
-                        let mut prev_bit: i32 = -1;
-                        if *in_quote_carry == 2 {
-                            // Consume the second `"` of a `""` escape straddling the prior block boundary.
-                            qm &= !1u64;
-                            *in_quote_carry = 1;
-                            prev_bit = 0;
-                        }
-                        while qm != 0 {
-                            let bit = qm.trailing_zeros() as usize;
-                            qm &= qm - 1;
-                            if *in_quote_carry != 0 {
-                                let above_prev = if prev_bit < 0 {
-                                    !0u64
-                                } else if prev_bit >= 63 {
-                                    0u64
-                                } else {
-                                    !0u64 << (prev_bit + 1)
-                                };
-                                let below_bit = (1u64 << bit) - 1;
-                                if (bits & above_prev & below_bit) != 0 {
-                                    *in_quote_carry = 0;
-                                }
-                            }
-                            prev_bit = bit as i32;
-                            let pos = offset + bit;
-                            if *in_quote_carry == 0 {
-                                let at_field_start = if pos == 0 {
-                                    true
-                                } else {
-                                    // SAFETY: `pos > 0 && pos < end <= input.len()`.
-                                    let pb = unsafe { *input_ptr.add(pos - 1) };
-                                    pb == delimiter || pb == b'\n'
-                                };
-                                if at_field_start {
-                                    *in_quote_carry = 1;
-                                }
-                            } else {
-                                let next_pos = pos + 1;
-                                if next_pos < end {
-                                    // SAFETY: `next_pos < end <= input.len()`.
-                                    let nb = unsafe { *input_ptr.add(next_pos) };
-                                    if nb == b'"' {
-                                        if bit + 1 < chunk_len {
-                                            qm &= !(1u64 << (bit + 1));
-                                            prev_bit = (bit + 1) as i32;
-                                        } else {
-                                            *in_quote_carry = 2;
-                                        }
-                                        continue;
-                                    }
-                                    let is_cr_eol = nb == b'\r'
-                                        && if next_pos + 1 < end {
-                                            // SAFETY: `next_pos + 1 < end <= input.len()`.
-                                            unsafe { *input_ptr.add(next_pos + 1) == b'\n' }
-                                        } else {
-                                            is_window_eof
-                                        };
-                                    let at_field_end = nb == delimiter || nb == b'\n' || is_cr_eol;
-                                    if at_field_end {
-                                        *malformed_quote_offset = Some(pos);
-                                        *in_quote_carry = 0;
-                                        break;
-                                    }
-                                    // Closed before trailing unquoted text (e.g. `"Title" at 10`):
-                                    // literal unquoted text, reset tracking.
-                                    *in_quote_carry = 0;
-                                } else {
-                                    // At a streaming non-EOF window boundary, wait for the next
-                                    // window to inspect the byte following `"` when this trailing
-                                    // partial row is rescanned from `row_start`.
-                                    if is_window_eof {
-                                        *malformed_quote_offset = Some(pos);
-                                    }
-                                    *in_quote_carry = 0;
-                                    break;
-                                }
-                            }
-                        }
-                        if *in_quote_carry == 1
-                            && prev_bit < 63
-                            && (bits & (!0u64 << (prev_bit + 1))) != 0
+                    let mut qm = block.eq_mask(simd, v_quote) & valid_mask;
+                    while qm != 0 {
+                        let bit = qm.trailing_zeros() as usize;
+                        qm &= qm - 1;
+                        let pos = offset + bit;
+                        let at_field_start = if pos == 0 {
+                            true
+                        } else {
+                            // SAFETY: `pos > 0 && pos < end <= input.len()`.
+                            let pb = unsafe { *input_ptr.add(pos - 1) };
+                            pb == delimiter || pb == b'\n'
+                        };
+                        if at_field_start
+                            && is_unexpected_rfc_quoted_field(
+                                input_ptr,
+                                pos,
+                                end,
+                                delimiter,
+                                is_window_eof,
+                            )
                         {
-                            *in_quote_carry = 0;
+                            *malformed_quote_offset = Some(pos);
+                            break;
                         }
                     }
                 }
@@ -546,6 +477,55 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
                 }
             }
             out_ptr
+        }
+
+        #[inline(never)]
+        unsafe fn is_unexpected_rfc_quoted_field(
+            input_ptr: *const u8,
+            open_pos: usize,
+            end: usize,
+            delimiter: u8,
+            is_window_eof: bool,
+        ) -> bool {
+            // Cap multiline lookahead so an unclosed literal leading `"` (e.g. `"Best Movies`)
+            // never pairs with an unrelated trailing `"` hundreds of lines later.
+            const MAX_LOOKAHEAD_LINES: usize = 64;
+            const MAX_LOOKAHEAD_BYTES: usize = 64 * 1024;
+            let limit = end.min(open_pos.saturating_add(1 + MAX_LOOKAHEAD_BYTES));
+            let mut p = open_pos + 1;
+            let mut lines = 0usize;
+            while p < limit {
+                let b = *input_ptr.add(p);
+                if b == b'"' {
+                    if p + 1 < end && *input_ptr.add(p + 1) == b'"' {
+                        p += 2;
+                        continue;
+                    }
+                    let next_pos = p + 1;
+                    if next_pos >= end {
+                        return is_window_eof;
+                    }
+                    let nb = *input_ptr.add(next_pos);
+                    if nb == delimiter || nb == b'\n' {
+                        return true;
+                    }
+                    if nb == b'\r' {
+                        if next_pos + 1 < end {
+                            return *input_ptr.add(next_pos + 1) == b'\n';
+                        }
+                        return is_window_eof;
+                    }
+                    return false;
+                }
+                if b == b'\n' {
+                    lines += 1;
+                    if lines > MAX_LOOKAHEAD_LINES {
+                        return false;
+                    }
+                }
+                p += 1;
+            }
+            false
         }
 
         while offset + 64 <= end && out_ptr <= safe_out_end {
@@ -611,12 +591,6 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
                 )
             };
             offset = end;
-        }
-
-        if !HAS_QUOTES && DETECT_UNQUOTED_QUOTES && in_quote_carry == 2 && offset < end {
-            // `input[offset]` is the second `"` of a cross-boundary `""` (pure ASCII, non-delim).
-            offset += 1;
-            in_quote_carry = 1;
         }
 
         // SAFETY: `out_ptr` advances from `out_base` within `self.out_tokens`.

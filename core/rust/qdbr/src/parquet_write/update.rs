@@ -1396,46 +1396,81 @@ impl ParquetUpdater {
         let old_rg = &self.file_metadata.row_groups[rg_idx];
         let row_count = old_rg.num_rows();
 
-        // Determine byte range of existing column chunk data, including
-        // the last column's bloom filter when present.
-        let (rg_start, rg_end) = old_rg.data_byte_range(&mut self.reader).with_context(|_| {
-            format!(
-                "copy_row_group_with_null_columns: failed to compute byte range for rg {}",
-                rg_idx
-            )
-        })?;
-        if rg_start >= rg_end {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "copy_row_group_with_null_columns: empty byte range for row group {}",
-                rg_idx
-            ));
-        }
+        // Check whether any source column is dropped relative to the target schema.
+        // When columns are dropped, copy only surviving column chunks (and their bloom
+        // filters) instead of the full [rg_start, rg_end) span so dropped column data
+        // is excluded from the rewritten output file.
+        let has_dropped_columns = {
+            let target_col_id_to_pos = self.target_col_id_to_pos.as_ref().ok_or_else(|| {
+                fmt_err!(
+                    InvalidLayout,
+                    "copy_row_group_with_null_columns: target schema not set"
+                )
+            })?;
+            old_rg.columns().iter().enumerate().any(|(old_pos, _)| {
+                !self
+                    .old_column_ids
+                    .get(old_pos)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|id| target_col_id_to_pos.contains_key(&id))
+            })
+        };
 
-        // Read existing raw bytes, reusing the buffer across copies.
-        let raw_len = (rg_end - rg_start) as usize;
-        self.copy_buffer.resize(raw_len, 0);
-        self.reader.seek(SeekFrom::Start(rg_start))?;
-        self.reader.read_exact(&mut self.copy_buffer)?;
+        let (bulk_offset_delta, mut source_bloom_bitsets) = if !has_dropped_columns {
+            // Determine byte range of existing column chunk data, including
+            // the last column's bloom filter when present.
+            let (rg_start, rg_end) =
+                old_rg.data_byte_range(&mut self.reader).with_context(|_| {
+                    format!(
+                        "copy_row_group_with_null_columns: failed to compute byte range for rg {}",
+                        rg_idx
+                    )
+                })?;
+            if rg_start >= rg_end {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "copy_row_group_with_null_columns: empty byte range for row group {}",
+                    rg_idx
+                ));
+            }
 
-        // Extract bloom filter bitsets before taking columns. These are indexed
-        // in source (pre-drop) column order; the remap loop below moves them into
-        // target order in lockstep with merged_cols.
-        let mut source_bloom_bitsets = extract_bloom_bitsets_from_buffer(
-            &self.file_metadata.row_groups[rg_idx],
-            &self.copy_buffer,
-            rg_start,
-        );
+            // Read existing raw bytes, reusing the buffer across copies.
+            let raw_len = (rg_end - rg_start) as usize;
+            self.copy_buffer.resize(raw_len, 0);
+            self.reader.seek(SeekFrom::Start(rg_start))?;
+            self.reader.read_exact(&mut self.copy_buffer)?;
 
-        self.parquet_file.ensure_started().map_err(|s| {
-            ParquetError::with_descr(
-                ParquetErrorReason::Parquet2(s),
-                "Failed to write file header before raw copy with null columns",
-            )
-        })?;
+            // Extract bloom filter bitsets before taking columns. These are indexed
+            // in source (pre-drop) column order; the remap loop below moves them into
+            // target order in lockstep with merged_cols.
+            let bitsets = extract_bloom_bitsets_from_buffer(
+                &self.file_metadata.row_groups[rg_idx],
+                &self.copy_buffer,
+                rg_start,
+            );
+
+            self.parquet_file.ensure_started().map_err(|s| {
+                ParquetError::with_descr(
+                    ParquetErrorReason::Parquet2(s),
+                    "Failed to write file header before raw copy with null columns",
+                )
+            })?;
+
+            let new_offset = self.parquet_file.current_offset();
+            (new_offset as i64 - rg_start as i64, bitsets)
+        } else {
+            self.parquet_file.ensure_started().map_err(|s| {
+                ParquetError::with_descr(
+                    ParquetErrorReason::Parquet2(s),
+                    "Failed to write file header before raw copy with null columns",
+                )
+            })?;
+            self.copy_buffer.clear();
+            (0i64, Vec::new())
+        };
 
         let new_offset = self.parquet_file.current_offset();
-        let offset_delta = new_offset as i64 - rg_start as i64;
 
         // Use the cached column_id → target schema position map built in
         // set_target_schema(). This avoids a HashMap allocation per row group.
@@ -1462,7 +1497,7 @@ impl ParquetUpdater {
         // NLL allows mutable access here because `old_rg` is no longer used.
         let existing_cols = self.file_metadata.row_groups[rg_idx].take_columns();
         for (old_pos, col_meta) in existing_cols.into_iter().enumerate() {
-            let id = self.old_column_id(old_pos);
+            let id = self.old_column_ids.get(old_pos).copied().flatten();
             if let Some(col_id) = id {
                 if let Some(&target_pos) = target_col_id_to_pos.get(&col_id) {
                     let source_descriptor = col_meta.descriptor();
@@ -1491,26 +1526,88 @@ impl ParquetUpdater {
                             col_id
                         ));
                     }
-                    let mut col_chunk = col_meta.into_thrift();
-                    adjust_column_chunk_offsets(&mut col_chunk, offset_delta);
-                    merged_cols[target_pos] = Some(col_chunk);
+                    if !has_dropped_columns {
+                        let mut col_chunk = col_meta.into_thrift();
+                        adjust_column_chunk_offsets(&mut col_chunk, bulk_offset_delta);
+                        merged_cols[target_pos] = Some(col_chunk);
+                        if let Some(bitset) = source_bloom_bitsets.get_mut(old_pos) {
+                            bloom_bitsets[target_pos] = bitset.take();
+                        }
+                    } else {
+                        let (source_data_offset, source_data_len) = col_meta.byte_range();
+                        let data_len_usize = usize::try_from(source_data_len).map_err(|_| {
+                            fmt_err!(
+                                InvalidLayout,
+                                "copy_row_group_with_null_columns: column chunk size {} does not fit usize",
+                                source_data_len
+                            )
+                        })?;
+                        let prev_len = self.copy_buffer.len();
+                        let dst_data_offset = new_offset + prev_len as u64;
+                        let col_offset_delta = dst_data_offset as i64 - source_data_offset as i64;
+                        self.copy_buffer.resize(prev_len + data_len_usize, 0);
+                        self.reader.seek(SeekFrom::Start(source_data_offset))?;
+                        self.reader.read_exact(&mut self.copy_buffer[prev_len..])?;
+
+                        let source_bloom_offset = col_meta
+                            .metadata()
+                            .bloom_filter_offset
+                            .filter(|&offset| offset > 0);
+                        let bloom_size = if source_bloom_offset.is_some() {
+                            parquet2::bloom_filter::total_size(&col_meta, &mut self.reader)?
+                        } else {
+                            0
+                        };
+
+                        let mut col_chunk = col_meta.into_thrift();
+                        adjust_column_chunk_offsets(&mut col_chunk, col_offset_delta);
+                        col_chunk.file_offset = 0;
+                        if let Some(bf_offset) = source_bloom_offset {
+                            if bloom_size > 0 {
+                                let bloom_size_usize = usize::try_from(bloom_size).map_err(|_| {
+                                    fmt_err!(
+                                        InvalidLayout,
+                                        "copy_row_group_with_null_columns: bloom filter size {} does not fit usize",
+                                        bloom_size
+                                    )
+                                })?;
+                                let bf_prev_len = self.copy_buffer.len();
+                                let dst_bloom_offset = new_offset + bf_prev_len as u64;
+                                self.copy_buffer.resize(bf_prev_len + bloom_size_usize, 0);
+                                self.reader.seek(SeekFrom::Start(bf_offset as u64))?;
+                                self.reader
+                                    .read_exact(&mut self.copy_buffer[bf_prev_len..])?;
+                                col_chunk.meta_data.as_mut().unwrap().bloom_filter_offset =
+                                    Some(dst_bloom_offset as i64);
+                                bloom_bitsets[target_pos] =
+                                    parquet2::bloom_filter::read_from_slice_at_offset(
+                                        0,
+                                        &self.copy_buffer[bf_prev_len..],
+                                    )
+                                    .ok()
+                                    .filter(|bitset| !bitset.is_empty())
+                                    .map(<[u8]>::to_vec);
+                            } else {
+                                col_chunk.meta_data.as_mut().unwrap().bloom_filter_offset = None;
+                            }
+                        }
+                        col_chunk.meta_data.as_mut().unwrap().path_in_schema =
+                            target_descriptor.path_in_schema.clone();
+                        merged_cols[target_pos] = Some(col_chunk);
+                    }
                     is_chunk_ascii[target_pos] = self
                         .source_chunk_ascii
                         .get(rg_idx)
                         .and_then(|is_source_chunk_ascii| is_source_chunk_ascii.get(old_pos))
                         .copied()
                         .unwrap_or(false);
-                    if let Some(bitset) = source_bloom_bitsets.get_mut(old_pos) {
-                        bloom_bitsets[target_pos] = bitset.take();
-                    }
                 }
             }
-            // else: dropped column — skip (dead bytes in raw copy)
         }
 
         // Generate null column chunk bytes for missing columns.
         // Null column bytes are appended after the existing raw data.
-        let null_chunk_offset_base = new_offset + raw_len as u64;
+        let null_chunk_offset_base = new_offset + self.copy_buffer.len() as u64;
         let mut null_bytes_buf: Vec<u8> = Vec::new();
 
         for &(target_pos, col_type) in null_columns {
@@ -2419,6 +2516,148 @@ fn extract_bloom_bitsets_from_buffer(
                 .map(|bs| bs.to_vec())
         })
         .collect()
+}
+
+/// Returns `true` when the committed Parquet file `[0, file_bytes.len())` contains
+/// any bytes between the leading `"PAR1"` header and the footer that are not covered
+/// by live column chunks, bloom filters, or page indexes referenced from the footer,
+/// or when the header/footer layout is malformed.
+pub fn has_unreferenced_parquet_bytes(file_bytes: &[u8]) -> bool {
+    const MAGIC: &[u8; 4] = b"PAR1";
+    const HEADER_LEN: u64 = 4;
+    const TRAILER_LEN: usize = 8;
+
+    let total_len = file_bytes.len();
+    if total_len < HEADER_LEN as usize + TRAILER_LEN {
+        return true;
+    }
+    if &file_bytes[..4] != MAGIC || &file_bytes[total_len - 4..] != MAGIC {
+        return true;
+    }
+    let footer_len = u32::from_le_bytes(
+        file_bytes[total_len - TRAILER_LEN..total_len - 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let Some(footer_start_usize) = total_len.checked_sub(TRAILER_LEN + footer_len) else {
+        return true;
+    };
+    if footer_start_usize < HEADER_LEN as usize {
+        return true;
+    }
+    let footer_start = footer_start_usize as u64;
+
+    let mut cursor = std::io::Cursor::new(file_bytes);
+    let Ok(metadata) = read_metadata_with_size(&mut cursor, total_len as u64) else {
+        return true;
+    };
+
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for rg in &metadata.row_groups {
+        for col in rg.columns() {
+            let (start, len) = col.byte_range();
+            let Some(end) = start.checked_add(len) else {
+                return true;
+            };
+            if start < HEADER_LEN || end > footer_start {
+                return true;
+            }
+            spans.push((start, end));
+
+            let mut chunk_end = end;
+            if let Some(bf_off) = col.metadata().bloom_filter_offset.filter(|&o| o > 0) {
+                let Ok(bf_size) = parquet2::bloom_filter::total_size(col, &mut cursor) else {
+                    return true;
+                };
+                let bf_start = bf_off as u64;
+                let Some(bf_end) = bf_start.checked_add(bf_size) else {
+                    return true;
+                };
+                if bf_start < HEADER_LEN || bf_end > footer_start {
+                    return true;
+                }
+                if bf_end > bf_start {
+                    spans.push((bf_start, bf_end));
+                    if bf_start == chunk_end {
+                        chunk_end = bf_end;
+                    }
+                }
+            }
+
+            // parquet2 writes an inline ColumnMetaData Thrift struct immediately
+            // after each column chunk's pages (and optional bloom filter) and sets
+            // ColumnChunk.file_offset to its start. Account for that exact struct
+            // when it sits right at chunk_end and matches the footer's metadata.
+            let inline_off = col.column_chunk().file_offset;
+            if inline_off > 0
+                && inline_off as u64 == chunk_end
+                && (inline_off as u64) < footer_start
+            {
+                let inline_start = inline_off as u64;
+                let rem = (footer_start - inline_start) as usize;
+                let mut inline_cursor =
+                    std::io::Cursor::new(&file_bytes[inline_start as usize..footer_start as usize]);
+                let max_bytes = rem.min(1024 * 1024) * 2 + 1024;
+                let mut prot = TCompactInputProtocol::new(&mut inline_cursor, max_bytes);
+                if let Ok(inline_meta) = ColumnMetaData::read_from_in_protocol(&mut prot) {
+                    let consumed = inline_cursor.position();
+                    if consumed > 0
+                        && inline_meta.path_in_schema == col.metadata().path_in_schema
+                        && inline_meta.total_compressed_size == col.metadata().total_compressed_size
+                        && inline_meta.num_values == col.metadata().num_values
+                    {
+                        spans.push((inline_start, inline_start + consumed));
+                    }
+                }
+            }
+
+            if let (Some(ci_off), Some(ci_len)) =
+                (col.column_index_offset(), col.column_index_length())
+            {
+                if ci_off < 0 || ci_len < 0 {
+                    return true;
+                }
+                let ci_start = ci_off as u64;
+                let Some(ci_end) = ci_start.checked_add(ci_len as u64) else {
+                    return true;
+                };
+                if ci_start < HEADER_LEN || ci_end > footer_start {
+                    return true;
+                }
+                if ci_end > ci_start {
+                    spans.push((ci_start, ci_end));
+                }
+            }
+
+            if let (Some(oi_off), Some(oi_len)) =
+                (col.offset_index_offset(), col.offset_index_length())
+            {
+                if oi_off < 0 || oi_len < 0 {
+                    return true;
+                }
+                let oi_start = oi_off as u64;
+                let Some(oi_end) = oi_start.checked_add(oi_len as u64) else {
+                    return true;
+                };
+                if oi_start < HEADER_LEN || oi_end > footer_start {
+                    return true;
+                }
+                if oi_end > oi_start {
+                    spans.push((oi_start, oi_end));
+                }
+            }
+        }
+    }
+
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut pos = HEADER_LEN;
+    for (start, end) in spans {
+        if start != pos {
+            return true;
+        }
+        pos = end;
+    }
+    pos != footer_start
 }
 
 /// Shifts all offset fields in a `ColumnChunk` by `offset_delta` and clears
@@ -12215,6 +12454,230 @@ mod tests {
             .build()?;
         let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(total_rows, n * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_row_group_with_null_columns_omits_dropped_column_bytes_and_detects_unreferenced_gaps(
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::allocator::TestAllocatorState;
+        use parquet2::compression::CompressionOptions;
+
+        let n = 64usize;
+        let ts: Vec<i64> = (0..n).map(|i| (i as i64 + 1) * 1_000_000).collect();
+        let keep_vals: Vec<i32> = (0..n).map(|i| i as i32 * 7).collect();
+        let removed_marker = "REMOVED_COL_PAYLOAD_MARKER_9876543210_ABCDEF";
+        let mut removed_data = Vec::new();
+        let mut removed_aux = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = format!("{removed_marker}_{i:04}");
+            let bytes = s.as_bytes();
+            let offset = removed_data.len() as u64;
+            removed_data.extend_from_slice(bytes);
+            let mut entry = [0u8; 16];
+            let header = ((bytes.len() as u32) << 4) | 0b10; // non-inlined ASCII
+            entry[0..4].copy_from_slice(&header.to_le_bytes());
+            entry[4..10].copy_from_slice(&bytes[..6]);
+            entry[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
+            removed_aux.push(entry);
+        }
+
+        let source_partition = Partition {
+            table: "t_drop".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    n,
+                    ts.as_ptr() as *const u8,
+                    std::mem::size_of_val(ts.as_slice()),
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    true,
+                    true,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    1,
+                    "keep",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    n,
+                    keep_vals.as_ptr() as *const u8,
+                    std::mem::size_of_val(keep_vals.as_slice()),
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    2,
+                    "removed_col",
+                    ColumnTypeTag::Varchar.into_type().code(),
+                    0,
+                    n,
+                    removed_data.as_ptr(),
+                    removed_data.len(),
+                    removed_aux.as_ptr() as *const u8,
+                    removed_aux.len() * 16,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            ],
+        };
+
+        let mut src_file = tempfile::NamedTempFile::new()?;
+        ParquetWriter::new(src_file.as_file_mut())
+            .with_compression(WriterCompression::Explicit(
+                CompressionOptions::Uncompressed,
+            ))
+            .finish(source_partition)?;
+
+        let src_bytes = std::fs::read(src_file.path())?;
+        assert!(
+            src_bytes
+                .windows(removed_marker.len())
+                .any(|w| w == removed_marker.as_bytes()),
+            "source uncompressed parquet file should contain removed column payload before rewrite"
+        );
+        assert!(
+            !super::has_unreferenced_parquet_bytes(&src_bytes),
+            "freshly written parquet file must have no unreferenced bytes"
+        );
+
+        let target_partition = Partition {
+            table: "t_drop".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    n,
+                    ts.as_ptr() as *const u8,
+                    std::mem::size_of_val(ts.as_slice()),
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    true,
+                    true,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    1,
+                    "keep",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    n,
+                    keep_vals.as_ptr() as *const u8,
+                    std::mem::size_of_val(keep_vals.as_slice()),
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            ],
+        };
+
+        let dst_file = tempfile::NamedTempFile::new()?;
+        let src_len = src_file.as_file().metadata()?.len();
+        let alloc_state = TestAllocatorState::new();
+        let mut updater = super::ParquetUpdater::new(
+            alloc_state.allocator(),
+            src_file.reopen()?,
+            src_len,
+            dst_file.reopen()?,
+            0,
+            None,
+            true,
+            false,
+            WriterCompression::Explicit(CompressionOptions::Uncompressed),
+            None,
+            None,
+            DEFAULT_BLOOM_FILTER_FPP,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        updater.set_target_schema(&target_partition)?;
+        updater.copy_row_group_with_null_columns(0, &[])?;
+        updater.end(None)?;
+
+        let rewritten_bytes = std::fs::read(dst_file.path())?;
+        assert!(
+            !rewritten_bytes
+                .windows(removed_marker.len())
+                .any(|w| w == removed_marker.as_bytes()),
+            "rewritten parquet file must omit bytes of dropped column"
+        );
+        assert!(
+            !super::has_unreferenced_parquet_bytes(&rewritten_bytes),
+            "rewritten parquet file after column drop must have no unreferenced bytes"
+        );
+
+        let decoded_batches: Vec<_> =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(rewritten_bytes.clone()))?
+                .build()?
+                .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(decoded_batches.len(), 1);
+        assert_eq!(decoded_batches[0].num_columns(), 2);
+        assert_eq!(decoded_batches[0].num_rows(), n);
+
+        // Replacing row group 0 in-place leaves the superseded row group bytes unreferenced
+        // before the new row group; has_unreferenced_parquet_bytes must detect them.
+        let replaced_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(replaced_file.path(), &rewritten_bytes)?;
+        let replaced_len = replaced_file.as_file().metadata()?.len();
+        let mut in_place = super::ParquetUpdater::new(
+            alloc_state.allocator(),
+            replaced_file.reopen()?,
+            replaced_len,
+            replaced_file.reopen()?,
+            replaced_len,
+            None,
+            true,
+            false,
+            WriterCompression::Explicit(CompressionOptions::Uncompressed),
+            None,
+            None,
+            DEFAULT_BLOOM_FILTER_FPP,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        in_place.replace_row_group(&target_partition, 0, 0)?;
+        in_place.end(None)?;
+        let replaced_bytes = std::fs::read(replaced_file.path())?;
+        assert!(
+            super::has_unreferenced_parquet_bytes(&replaced_bytes),
+            "in-place replaced parquet file must report unreferenced bytes"
+        );
+
         Ok(())
     }
 }

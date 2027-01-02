@@ -138,6 +138,11 @@ public final class SerialScanSource implements BatchSource {
     }
 
     @Override
+    public MorselScan getMorselScan() {
+        return scan;
+    }
+
+    @Override
     public void beginOpen(BatchOpen batchOpen) throws SqlException {
         final SqlExecutionContext executionContext = batchOpen.getExecutionContext();
         reader.beginOpen(batchOpen);

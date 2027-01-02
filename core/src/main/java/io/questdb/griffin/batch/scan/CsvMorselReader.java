@@ -202,6 +202,7 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
                     isClaimedEof,
                     scan.getDelimiter(),
                     scan.hasQuotes(),
+                    scan.isDetectUnexpectedQuotes(),
                     scan.getFileColumnCount(),
                     batchRows,
                     outDesc.getAddress()

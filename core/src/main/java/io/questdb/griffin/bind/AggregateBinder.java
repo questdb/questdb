@@ -2642,14 +2642,19 @@ final class AggregateBinder implements Mutable {
             }
         }
         if (node.type == ExpressionNode.LITERAL && !node.isWildcard()
+                && FunctionBinder.qualifierEnd(node, null) < 0
                 && FunctionBinder.findColumn(node, inputSchema, sourceAlias(source)) < 0) {
             final CharSequence name = GenericLexer.unquote(node.token);
             for (int i = 0; i < selectLimit; i++) {
-                final CharSequence alias = ctx.selectAlias(model, i);
-                if (alias != null && Chars.equalsIgnoreCase(alias, name)) {
+                final CharSequence alias = ctx.selectName(model, i);
+                if (alias != null && isNameSpelling(alias, name)) {
                     final int aliasColId = resolveWindowAggregateAlias(i, model, windowBinder, overrides, executionContext);
                     if (aliasColId >= 0) {
                         return quotedColumnReference(windowBasePlan.getOutput(), aliasColId, node.position);
+                    }
+                    final ExpressionNode rewritten = overrides.asts.getQuick(i);
+                    if (rewritten != null && !rewritten.isWildcard()) {
+                        return ExpressionNode.deepClone(ctx.bindingExpressions, rewritten);
                     }
                     return node;
                 }

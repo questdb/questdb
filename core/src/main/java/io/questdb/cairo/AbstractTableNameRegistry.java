@@ -99,6 +99,16 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     }
 
     @Override
+    public boolean hasActiveTableOfType(TableToken.Type type) {
+        for (ReverseTableMapItem entry : dirNameToTableTokenMap.values()) {
+            if (!entry.isDropped() && entry.getToken().getType() == type) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
     public boolean isTableDropped(TableToken tableToken) {
         if (tableToken.isWal()) {
             return isWalTableDropped(tableToken.getDirName());

@@ -3516,4 +3516,109 @@ mod tests {
             .unwrap_err();
         assert!(err2.is_fallback);
     }
+
+    #[test]
+    fn late_quoted_fields_past_sniff_window_and_mixed_tsv_quotes() {
+        use crate::csv_read::sniffer::sniff_sample_with_eof;
+
+        let tas = TestAllocatorState::new();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new(tas.allocator(), &specs).unwrap();
+        let tier = Tier::detect();
+
+        let assert_late_quote_rejected = |bufs: &mut CsvBatchBuffers, data: &[u8], delim: u8| {
+            let sample_end = data.len().min(256 * 1024);
+            let sniffed = sniff_sample_with_eof(
+                &data[..sample_end],
+                SniffOptions { delimiter: Some(delim), has_header: Some(false) },
+                false,
+            )
+            .unwrap();
+            assert!(!sniffed.has_quotes);
+            assert!(sniffed.detect_unexpected_quotes());
+
+            let mut cur = 0usize;
+            let mut saw_err = None;
+            while cur < data.len() {
+                match bufs.parse_batch_with_quote_check(
+                    data,
+                    &mut cur,
+                    data.len(),
+                    true,
+                    sniffed.delimiter,
+                    sniffed.has_quotes,
+                    sniffed.detect_unexpected_quotes(),
+                    2,
+                    4096,
+                    tier,
+                ) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        saw_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let err = saw_err.expect("expected unexpected-quote error");
+            assert!(
+                err.message.contains("unexpected quoted field"),
+                "unexpected error: {:?}",
+                err.message
+            );
+        };
+
+        // 1. Late multiline quoted field past 256 KiB in TSV.
+        let mut late_multi = Vec::with_capacity(280 * 1024);
+        let mut row_id = 0usize;
+        while late_multi.len() < 260 * 1024 {
+            late_multi.extend_from_slice(format!("{row_id}\tplain_{row_id:08}\n").as_bytes());
+            row_id += 1;
+        }
+        late_multi.extend_from_slice(format!("{row_id}\t\"a\n{}\tb\"\n", row_id + 1).as_bytes());
+        assert_late_quote_rejected(&mut bufs, &late_multi, b'\t');
+
+        // 2. Late embedded-delimiter quoted field past 256 KiB in TSV.
+        let mut late_delim = Vec::with_capacity(280 * 1024);
+        row_id = 0;
+        while late_delim.len() < 260 * 1024 {
+            late_delim.extend_from_slice(format!("{row_id}\tplain_{row_id:08}\n").as_bytes());
+            row_id += 1;
+        }
+        late_delim.extend_from_slice(format!("{row_id}\t\"a\tb\"\n").as_bytes());
+        assert_late_quote_rejected(&mut bufs, &late_delim, b'\t');
+
+        // 3. Comma-delimited CSV with stray literal quote in sniff window and late quoted field.
+        let mut stray_late_csv = Vec::with_capacity(280 * 1024);
+        stray_late_csv.extend_from_slice(b"0,12\" monitor\n");
+        row_id = 1;
+        while stray_late_csv.len() < 260 * 1024 {
+            stray_late_csv.extend_from_slice(format!("{row_id},plain_{row_id:08}\n").as_bytes());
+            row_id += 1;
+        }
+        stray_late_csv.extend_from_slice(format!("{row_id},\"a,b\"\n").as_bytes());
+        assert_late_quote_rejected(&mut bufs, &stray_late_csv, b',');
+
+        // 4. TSV mixing stray literal quote and structural multiline quoted field in sniff window
+        //    must enable quote mode rather than silently splitting the multiline row.
+        let tsv_mixed_multi = b"1\t12\" monitor\n2\t\"a\nb\"\n";
+        let sniffed_multi = sniff_sample(
+            tsv_mixed_multi,
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+        )
+        .unwrap();
+        assert!(
+            sniffed_multi.has_quotes,
+            "TSV with structural multiline quoted field must enable quote mode"
+        );
+    }
 }

@@ -33,6 +33,8 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -96,6 +98,13 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     default Progress drainBeforeError(BatchView output) {
         output.setRowCount(0);
         return Progress.NEED_INPUT;
+    }
+
+    /**
+     * Estimated post-operator row count from a read-only sample over {@code scan}, or -1 if unsupported.
+     */
+    default long estimateFilteredRows(MorselScan scan, long inputBound, SqlExecutionContext context) {
+        return -1;
     }
 
     /**

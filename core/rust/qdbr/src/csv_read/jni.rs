@@ -414,6 +414,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     is_eof: jboolean,
     delimiter: jbyte,
     has_quotes: jboolean,
+    detect_unexpected_quotes: jboolean,
     num_file_cols: jint,
     max_rows: jint,
     out_desc_addr: *mut jlong,
@@ -443,13 +444,14 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     };
 
     let mut cursor = cursor_offset as usize;
-    let rows = match buffers.parse_batch(
+    let rows = match buffers.parse_batch_with_quote_check(
         input,
         &mut cursor,
         end_offset as usize,
         is_eof != 0,
         delimiter as u8,
         has_quotes != 0,
+        detect_unexpected_quotes != 0,
         num_file_cols as usize,
         max_rows as usize,
         Tier::detect(),

@@ -140,7 +140,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         .$(", compileMetaVersion=").$(metadataVersion)
                         .$(", writerMetaVersion=").$(writer.getMetadataVersion())
                         .$(']').$();
-                writer.close();
+                if (!writerSource.hasPendingWriter(tableToken, writer)) {
+                    writer.close();
+                }
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;

@@ -2980,6 +2980,17 @@ impl DirectParquetSink {
             .sum()
     }
 
+    pub fn total_allocated_bytes(&self) -> usize {
+        self.partitions
+            .iter()
+            .map(|p| {
+                // SAFETY: called outside concurrent partition mutations.
+                let part = unsafe { p.as_ref_unchecked() };
+                part.capacity_bytes().max(part.buffered_bytes())
+            })
+            .sum()
+    }
+
     pub fn partition_count(&self) -> usize {
         self.partitions.len()
     }
@@ -7625,6 +7636,19 @@ mod jni_bridge {
         }
         // SAFETY: valid sink pointer.
         unsafe { (*sink_ptr).total_buffered_bytes() as jlong }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetAllocatedBytes(
+        _env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+    ) -> jlong {
+        if sink_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: valid sink pointer.
+        unsafe { (*sink_ptr).total_allocated_bytes() as jlong }
     }
 
     /// Writes `4 * partition_count` longs into `out_ptr`: `[flushed_rows, buffered_rows, buffered_bytes, flags]`.

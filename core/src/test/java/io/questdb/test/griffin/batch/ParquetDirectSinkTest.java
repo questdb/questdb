@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
@@ -78,6 +79,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -100,6 +102,7 @@ import java.lang.management.ThreadMXBean;
 import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -2574,15 +2577,22 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     }
 
     private void driveLiveViewToQuiescence(LiveViewRefreshJob job, String viewName) {
+        driveLiveViewToQuiescence(engine, job, viewName);
+    }
+
+    private void driveLiveViewToQuiescence(CairoEngine targetEngine, LiveViewRefreshJob job, String viewName) {
+        if (currentMicros < 0L) {
+            setCurrentMicros(targetEngine.getConfiguration().getMicrosecondClock().getTicks());
+        }
         for (int pass = 0; pass < 256; pass++) {
             setCurrentMicros(currentMicros + 250_000L);
-            drainWalQueue();
+            drainWalQueue(targetEngine);
             boolean progressed = false;
             for (int j = 0; j < 64 && job.run(); j++) {
                 progressed = true;
             }
-            drainWalQueue();
-            final LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance(viewName);
+            drainWalQueue(targetEngine);
+            final LiveViewInstance inst = targetEngine.getLiveViewRegistry().getViewInstance(viewName);
             if (!progressed && (inst == null || inst.getStateReader().getSeedState() != LiveViewState.SEED_STATE_SEEDING)) {
                 return;
             }
@@ -3959,6 +3969,228 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
         } finally {
             ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
         }
+    }
+
+    @Test
+    public void testDirectCommitDeclinedWhenLiveOrMatViewRefreshDisabled() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(8L);
+            // 1. Live view exists on a Parquet WAL table; while live view refresh is disabled
+            //    (live.view.refresh.worker.count=0), bulk INSERT must go through WAL instead of
+            //    direct Parquet commit so the view sees all rows upon re-enable.
+            final CharSequence lvRoot = temp.newFolder("lv_refresh_disabled").getAbsolutePath();
+            final CairoConfiguration enabledLvCfg = new DefaultTestCairoConfiguration(lvRoot) {
+                @Override
+                public MicrosecondClock getMicrosecondClock() {
+                    return testMicrosClock;
+                }
+            };
+            try (CairoEngine e1 = new CairoEngine(enabledLvCfg);
+                 SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(e1, 1)) {
+                e1.load();
+                e1.buildViewGraphs();
+                ctx1.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx1.setQueryEngine(QueryEngine.BATCH);
+                e1.execute("CREATE TABLE t_lv_off (id INT, sym SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL", ctx1);
+                e1.execute("INSERT INTO t_lv_off VALUES (1, 'a', 10, '2024-01-01T00:00:00Z')", ctx1);
+                drainWalQueue(e1);
+                e1.execute("""
+                        CREATE LIVE VIEW lv_off FLUSH EVERY 100ms START FROM BEGINNING AS
+                        SELECT ts, sym, v, sum(v) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS sv
+                        FROM t_lv_off
+                        """, ctx1);
+                try (LiveViewRefreshJob lvJob = new LiveViewRefreshJob(0, e1, 1)) {
+                    driveLiveViewToQuiescence(e1, lvJob, "lv_off");
+                }
+                assertQuery("SELECT count() cnt, sum(v) sv FROM lv_off")
+                        .withEngine(e1)
+                        .withContext(ctx1)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("cnt\tsv\n1\t10\n");
+            }
+
+            // Restart with live view refresh disabled (live.view.refresh.worker.count=0):
+            // LiveViewRegistry is NOT loaded, yet TableNameRegistry knows an active LIVE_VIEW exists.
+            final CairoConfiguration disabledLvCfg = new DefaultTestCairoConfiguration(lvRoot) {
+                @Override
+                public int getLiveViewRefreshWorkerCount() {
+                    return 0;
+                }
+
+                @Override
+                public MicrosecondClock getMicrosecondClock() {
+                    return testMicrosClock;
+                }
+            };
+            try (CairoEngine e2 = new CairoEngine(disabledLvCfg);
+                 SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(e2, 1)) {
+                e2.load();
+                e2.buildViewGraphs();
+                ctx2.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx2.setQueryEngine(QueryEngine.BATCH);
+                Assert.assertTrue("expected engine to detect unmonitored live view", e2.hasUnmonitoredViews());
+                e2.execute("""
+                        INSERT INTO t_lv_off
+                        SELECT (x + 1)::INT, 'a'::SYMBOL, 10L, timestamp_sequence('2024-01-02T00:00:00Z', 60_000_000L)
+                        FROM long_sequence(20)
+                        """, ctx2);
+                drainWalQueue(e2);
+                final TableToken baseTok = e2.verifyTableName("t_lv_off");
+                // Must have gone through WAL (seqTxn >= 2), not bypassed via direct Parquet commit.
+                Assert.assertTrue("expected WAL seqTxn to advance when live view refresh is disabled",
+                        e2.getTableSequencerAPI().getTxnTracker(baseTok).getSeqTxn() >= 2L);
+            }
+
+            // Restart with live view refresh re-enabled and verify the live view catches up to all 21 rows.
+            try (CairoEngine e3 = new CairoEngine(enabledLvCfg);
+                 SqlExecutionContextImpl ctx3 = new SqlExecutionContextImpl(e3, 1)) {
+                e3.load();
+                e3.buildViewGraphs();
+                ctx3.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx3.setQueryEngine(QueryEngine.BATCH);
+                try (LiveViewRefreshJob lvJob = new LiveViewRefreshJob(0, e3, 1)) {
+                    driveLiveViewToQuiescence(e3, lvJob, "lv_off");
+                }
+                assertQuery("SELECT count() cnt, sum(v) sv FROM lv_off")
+                        .withEngine(e3)
+                        .withContext(ctx3)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("cnt\tsv\n21\t210\n");
+            }
+
+            // 2. Materialized view exists on a Parquet WAL table; while cairo.mat.view.enabled=false,
+            //    bulk INSERT must decline direct Parquet commit so WAL txn advances for later refresh.
+            final CharSequence mvRoot = temp.newFolder("mv_refresh_disabled").getAbsolutePath();
+            final CairoConfiguration enabledMvCfg = new DefaultTestCairoConfiguration(mvRoot);
+            try (CairoEngine e1 = new CairoEngine(enabledMvCfg);
+                 SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(e1, 1)) {
+                e1.load();
+                e1.buildViewGraphs();
+                ctx1.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx1.setQueryEngine(QueryEngine.BATCH);
+                e1.execute("CREATE TABLE t_mv_off (id INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL", ctx1);
+                e1.execute("INSERT INTO t_mv_off VALUES (1, 5, '2024-02-01T00:00:00Z')", ctx1);
+                drainWalAndMatViewQueues(e1);
+                e1.execute("CREATE MATERIALIZED VIEW mv_off AS (SELECT ts, count() AS cnt, sum(v) AS sv FROM t_mv_off SAMPLE BY 1d) PARTITION BY DAY", ctx1);
+                drainWalAndMatViewQueues(e1);
+                assertQuery("SELECT sum(cnt) c, sum(sv) s FROM mv_off")
+                        .withEngine(e1)
+                        .withContext(ctx1)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("c\ts\n1\t5\n");
+            }
+
+            final CairoConfiguration disabledMvCfg = new DefaultTestCairoConfiguration(mvRoot) {
+                @Override
+                public boolean isMatViewEnabled() {
+                    return false;
+                }
+            };
+            try (CairoEngine e2 = new CairoEngine(disabledMvCfg);
+                 SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(e2, 1)) {
+                e2.load();
+                e2.buildViewGraphs();
+                ctx2.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx2.setQueryEngine(QueryEngine.BATCH);
+                Assert.assertTrue("expected engine to detect unmonitored mat view", e2.hasUnmonitoredViews());
+                e2.execute("""
+                        INSERT INTO t_mv_off
+                        SELECT (x + 1)::INT, 5L, timestamp_sequence('2024-02-02T00:00:00Z', 60_000_000L)
+                        FROM long_sequence(20)
+                        """, ctx2);
+                drainWalQueue(e2);
+                final TableToken mvBaseTok = e2.verifyTableName("t_mv_off");
+                Assert.assertTrue("expected WAL seqTxn to advance when mat view is disabled",
+                        e2.getTableSequencerAPI().getTxnTracker(mvBaseTok).getSeqTxn() >= 2L);
+            }
+
+            try (CairoEngine e3 = new CairoEngine(enabledMvCfg);
+                 SqlExecutionContextImpl ctx3 = new SqlExecutionContextImpl(e3, 1)) {
+                e3.load();
+                e3.buildViewGraphs();
+                ctx3.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                ctx3.setQueryEngine(QueryEngine.BATCH);
+                e3.execute("REFRESH MATERIALIZED VIEW mv_off INCREMENTAL", ctx3);
+                drainWalAndMatViewQueues(e3);
+                assertQuery("SELECT sum(cnt) c, sum(sv) s FROM mv_off")
+                        .withEngine(e3)
+                        .withContext(ctx3)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("c\ts\n21\t105\n");
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentUnorderedDirectParquetLoadsShareRssBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            final int loaders = 4;
+            final int rowsPerLoad = 40_000;
+            final int extraCols = 24;
+            final StringBuilder ddlCols = new StringBuilder("id LONG");
+            final StringBuilder selectCols = new StringBuilder("x id");
+            for (int c = 0; c < extraCols; c++) {
+                ddlCols.append(", c").append(c).append(" LONG");
+                selectCols.append(", x % ").append(3 + c).append(" c").append(c);
+            }
+            for (int i = 0; i < loaders; i++) {
+                execute("CREATE TABLE t_conc_pq_" + i + " (" + ddlCols + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+            }
+
+            final long prevRssLimit = Unsafe.getRssMemLimit();
+            final long baseRss = Unsafe.getRssMemUsed();
+            // Tight process RSS budget (96 MiB above baseline) shared by 4 simultaneous unordered loads
+            // (~8 MiB raw per load * 4 = ~32 MiB raw plus vector growth, sort, and Parquet encode buffers).
+            Unsafe.setRssMemLimit(baseRss + (96L << 20));
+            try {
+                final CyclicBarrier barrier = new CyclicBarrier(loaders);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final Thread[] threads = new Thread[loaders];
+                for (int i = 0; i < loaders; i++) {
+                    final int idx = i;
+                    threads[i] = new Thread(() -> {
+                        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                            ctx.setQueryEngine(QueryEngine.BATCH);
+                            barrier.await();
+                            engine.execute(
+                                    "INSERT INTO t_conc_pq_" + idx + " SELECT " + selectCols
+                                            + ", ('2024-01-01'::TIMESTAMP::LONG + (x * 7919 % " + rowsPerLoad + ") * "
+                                            + (10L * 86_400_000_000L / rowsPerLoad) + ")::TIMESTAMP ts "
+                                            + "FROM long_sequence(" + rowsPerLoad + ")",
+                                    ctx
+                            );
+                        } catch (Throwable t) {
+                            failure.compareAndSet(null, t);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    threads[i].start();
+                }
+                for (Thread t : threads) {
+                    t.join();
+                }
+                if (failure.get() != null) {
+                    throw new AssertionError("concurrent direct parquet load failed", failure.get());
+                }
+            } finally {
+                Unsafe.setRssMemLimit(prevRssLimit);
+            }
+
+            drainWalQueue();
+            for (int i = 0; i < loaders; i++) {
+                assertQuery("SELECT count() c FROM t_conc_pq_" + i)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("c\n" + rowsPerLoad + "\n");
+            }
+            assertNoStagingDirsUnderDbRoot();
+        });
     }
 
     private java.nio.file.Path findFirstParquetFile(String tableName) throws Exception {

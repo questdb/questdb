@@ -71,7 +71,7 @@ impl SniffedSchema {
     /// chosen for literal-quote data (`saw_unquoted_quote == true`).
     #[inline]
     pub fn detect_unexpected_quotes(&self) -> bool {
-        !self.has_quotes && !self.saw_unquoted_quote
+        !self.has_quotes && (!self.saw_unquoted_quote || self.delimiter != b'\t')
     }
 }
 
@@ -195,6 +195,7 @@ struct SampleRow {
 struct SampleParseResult {
     rows: Vec<SampleRow>,
     saw_quoted_field: bool,
+    saw_structural_quoted_field: bool,
     saw_unquoted_quote: bool,
     end_offset: usize,
 }
@@ -212,6 +213,7 @@ fn parse_sample_rows(
     let mut pos = start;
     let len = sample.len();
     let mut saw_quoted_field = false;
+    let mut saw_structural_quoted_field = false;
     let mut saw_unquoted_quote = false;
 
     while pos < len && rows.len() < max_rows {
@@ -228,6 +230,7 @@ fn parse_sample_rows(
                 pos += 1;
                 let mut val = Vec::new();
                 let mut closed = false;
+                let mut field_has_structural = false;
                 while pos < len {
                     let b = sample[pos];
                     pos += 1;
@@ -240,6 +243,9 @@ fn parse_sample_rows(
                             break;
                         }
                     } else {
+                        if b == delimiter || b == b'\n' {
+                            field_has_structural = true;
+                        }
                         val.push(b);
                     }
                 }
@@ -250,6 +256,7 @@ fn parse_sample_rows(
                         || (pos == len && is_full_file));
                 if valid_after_close {
                     saw_quoted_field = true;
+                    saw_structural_quoted_field |= field_has_structural;
                     fields.push(SampleField { bytes: val, was_quoted: true });
                     // Advance past delimiter or line ending.
                     if pos < len && sample[pos] == delimiter {
@@ -275,6 +282,7 @@ fn parse_sample_rows(
                     return Ok(SampleParseResult {
                         rows,
                         saw_quoted_field,
+                        saw_structural_quoted_field,
                         saw_unquoted_quote,
                         end_offset: pos,
                     });
@@ -290,6 +298,7 @@ fn parse_sample_rows(
                         return Ok(SampleParseResult {
                             rows,
                             saw_quoted_field,
+                            saw_structural_quoted_field,
                             saw_unquoted_quote,
                             end_offset: pos,
                         });
@@ -343,6 +352,7 @@ fn parse_sample_rows(
     Ok(SampleParseResult {
         rows,
         saw_quoted_field,
+        saw_structural_quoted_field,
         saw_unquoted_quote,
         end_offset: pos,
     })
@@ -356,16 +366,17 @@ fn scan_sample_quotes(
     delimiter: u8,
     is_full_file: bool,
     saw_quoted_field: &mut bool,
+    saw_structural_quoted_field: &mut bool,
     saw_unquoted_quote: &mut bool,
 ) {
-    let is_decided = |quoted: bool, unquoted: bool| {
+    let is_decided = |quoted: bool, structural: bool| {
         if delimiter == b'\t' {
-            unquoted
+            structural
         } else {
             quoted
         }
     };
-    if rest.is_empty() || is_decided(*saw_quoted_field, *saw_unquoted_quote) {
+    if rest.is_empty() || is_decided(*saw_quoted_field, *saw_structural_quoted_field) {
         return;
     }
     if memchr::memchr(b'"', rest).is_none() {
@@ -373,11 +384,12 @@ fn scan_sample_quotes(
     }
     let len = rest.len();
     let mut pos = 0usize;
-    while pos < len && !is_decided(*saw_quoted_field, *saw_unquoted_quote) {
+    while pos < len && !is_decided(*saw_quoted_field, *saw_structural_quoted_field) {
         if rest[pos] == b'"' {
             let field_start = pos;
             pos += 1;
             let mut closed = false;
+            let mut field_has_structural = false;
             while pos < len {
                 let b = rest[pos];
                 pos += 1;
@@ -388,6 +400,8 @@ fn scan_sample_quotes(
                         closed = true;
                         break;
                     }
+                } else if b == delimiter || b == b'\n' {
+                    field_has_structural = true;
                 }
             }
             let valid_after_close = closed
@@ -397,6 +411,7 @@ fn scan_sample_quotes(
                     || (pos == len && is_full_file));
             if valid_after_close {
                 *saw_quoted_field = true;
+                *saw_structural_quoted_field |= field_has_structural;
                 if pos < len && rest[pos] == delimiter {
                     pos += 1;
                 } else {
@@ -540,6 +555,7 @@ pub fn sniff_sample_with_eof(
     let SampleParseResult {
         rows,
         mut saw_quoted_field,
+        mut saw_structural_quoted_field,
         mut saw_unquoted_quote,
         end_offset,
     } = parse_sample_rows(sample, bom_offset, delimiter, MAX_SAMPLE_ROWS, is_full_file)?;
@@ -549,6 +565,7 @@ pub fn sniff_sample_with_eof(
             delimiter,
             is_full_file,
             &mut saw_quoted_field,
+            &mut saw_structural_quoted_field,
             &mut saw_unquoted_quote,
         );
     }
@@ -668,11 +685,12 @@ pub fn sniff_sample_with_eof(
         .map_or(64, |v| v.max(16));
 
     // Reconcile quote mode with the SIMD scanner:
-    // - TSV enables RFC-4180 quotes only when properly quoted fields exist and no literal
-    //   unquoted `"` bytes were seen (so unquoted titles starting with `"` parse verbatim).
+    // - TSV enables RFC-4180 quotes when properly quoted fields exist without literal unquoted
+    //   `"` bytes, or when a properly quoted field embeds a delimiter or newline (preventing
+    //   silent record splitting when mixed with a stray quote).
     // - Non-TSV disables quotes only when literal unquoted `"` bytes exist with no quoted fields.
     let has_quotes = if delimiter == b'\t' {
-        saw_quoted_field && !saw_unquoted_quote
+        (saw_quoted_field && !saw_unquoted_quote) || saw_structural_quoted_field
     } else {
         !saw_unquoted_quote || saw_quoted_field
     };

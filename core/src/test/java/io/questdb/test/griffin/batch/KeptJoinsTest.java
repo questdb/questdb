@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.IntList;
@@ -265,6 +266,66 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                 }
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
+            }
+        });
+    }
+
+    @Test
+    public void testKeptThreeTableJoinWithLimitHandlesBuildSideFlipColumnCountChange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_flip_a (k INT, a_v LONG)");
+            execute("CREATE TABLE t_flip_b (k INT, b_v LONG, b_extra VARCHAR)");
+            execute("CREATE TABLE t_flip_c (k INT, c_v LONG, c_d1 INT, c_d2 INT)");
+            execute("INSERT INTO t_flip_a SELECT x::INT % 20, x FROM long_sequence(50)");
+            execute("INSERT INTO t_flip_b SELECT x::INT % 20, x * 2, 'b_' || x FROM long_sequence(400)");
+            execute("INSERT INTO t_flip_c SELECT x::INT % 20, x * 3, x::INT, x::INT + 1 FROM long_sequence(500)");
+
+            final String sql = """
+                    SELECT a.k, a.a_v, b.b_v, b.b_extra, c.c_v
+                    FROM t_flip_a a
+                    JOIN t_flip_b b ON a.k = b.k
+                    JOIN t_flip_c c ON b.k = c.k
+                    LIMIT 10
+                    """;
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compile(sql, compiler, sqlExecutionContext)) {
+                    // Execution 1: t_flip_a (50 rows, 2 cols) is smaller than t_flip_b (400 rows, 3 cols).
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertNotNull(cursor.getRecord());
+                            count++;
+                        }
+                        Assert.assertEquals(10, count);
+                    }
+
+                    // Grow t_flip_a well past t_flip_b so the kept plan flips its build side
+                    // (switching the upstream batch feeding SlicedInput between 2-col and 3-col batches).
+                    execute("INSERT INTO t_flip_a SELECT x::INT % 20, x + 1000 FROM long_sequence(2_000)");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertNotNull(cursor.getRecord());
+                            count++;
+                        }
+                        Assert.assertEquals(10, count);
+                    }
+
+                    // Flip back by growing t_flip_b past t_flip_a.
+                    execute("INSERT INTO t_flip_b SELECT x::INT % 20, x * 2, 'b2_' || x FROM long_sequence(4_000)");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertNotNull(cursor.getRecord());
+                            count++;
+                        }
+                        Assert.assertEquals(10, count);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
             }
         });
     }

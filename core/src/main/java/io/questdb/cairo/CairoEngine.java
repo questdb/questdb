@@ -2745,6 +2745,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return matViewStateStore;
     }
 
+    /**
+     * Returns true when view refresh of a kind is disabled while at least one view of that kind
+     * exists in the registry. Callers that bypass the WAL sequencer must fall back to WAL when
+     * this holds, because disabled refresh leaves views unregistered or stateless.
+     */
+    public boolean hasUnmonitoredViews() {
+        return (!configuration.isLiveViewRefreshEnabled() && tableNameRegistry.hasActiveTableOfType(TableToken.Type.LIVE_VIEW))
+                || (!configuration.isMatViewEnabled() && tableNameRegistry.hasActiveTableOfType(TableToken.Type.MAT_VIEW));
+    }
+
     public Queue<MatViewTimerTask> getMatViewTimerQueue() {
         return matViewTimerQueue;
     }

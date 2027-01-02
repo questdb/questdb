@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.SegmentRows;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
@@ -47,6 +48,10 @@ import org.jetbrains.annotations.Nullable;
 public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     // Small exact/bounded input threshold where building is cheap even against a filtered peer.
     static final int SMALL_BUILD_ROWS = 65_536;
+    // Tiny exact input threshold below which sampling the filtered peer is unnecessary.
+    static final int TINY_EXACT_BUILD_ROWS = 4_096;
+    // Minimum raw row bound on a filtered input before open-time filter sampling is worthwhile.
+    static final int SMALL_SAMPLE_MIN_ROWS = 4_096;
     // Minimum peer upper bound paired with SMALL_BUILD_ROWS when both inputs are filtered.
     static final int LARGE_BOUND_ROWS = 256_000;
     // Minimum ratio between bounds/sizes to override planner order when at least one side is filtered.
@@ -89,11 +94,38 @@ public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietClose
             long slaveBound,
             boolean isPlannedMasterBuilt
     ) {
+        return chooseMasterBuilt(masterBound, masterReported, -1, slaveReported, slaveBound, -1, isPlannedMasterBuilt);
+    }
+
+    /**
+     * Open-time build-side selection incorporating optional post-filter row estimates for filtered inputs.
+     * When effective post-filter sizes are known for both sides (exact or sampled), builds the smaller side;
+     * otherwise falls back to the 3-tier anti-seesaw bound comparison.
+     */
+    public static boolean chooseMasterBuilt(
+            long masterBound,
+            long masterReported,
+            long masterEstimated,
+            long slaveReported,
+            long slaveBound,
+            long slaveEstimated,
+            boolean isPlannedMasterBuilt
+    ) {
         // Tier 1: both inputs report exact pre-dynamic-filter sizes.
         if (masterReported >= 0 && slaveReported >= 0) {
             return isPlannedMasterBuilt ? masterReported <= slaveReported : masterReported < slaveReported;
         }
-        // Tier 2: exact master vs filtered/unknown slave.
+        // When post-filter estimates are available for the filtered side(s), compare effective sizes directly.
+        final long effectiveMaster = masterReported >= 0
+                ? masterReported
+                : (masterEstimated >= 0 ? clampToBound(masterEstimated, masterBound) : -1);
+        final long effectiveSlave = slaveReported >= 0
+                ? slaveReported
+                : (slaveEstimated >= 0 ? clampToBound(slaveEstimated, slaveBound) : -1);
+        if (effectiveMaster >= 0 && effectiveSlave >= 0) {
+            return isPlannedMasterBuilt ? effectiveMaster <= effectiveSlave : effectiveMaster < effectiveSlave;
+        }
+        // Tier 2: exact master vs filtered/unknown slave (no selectivity estimate available).
         if (masterReported >= 0) {
             if (slaveBound >= 0 && slaveBound <= masterReported) {
                 return false;
@@ -103,7 +135,7 @@ public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietClose
             }
             return isPlannedMasterBuilt;
         }
-        // Tier 2: exact slave vs filtered/unknown master.
+        // Tier 2: exact slave vs filtered/unknown master (no selectivity estimate available).
         if (slaveReported >= 0) {
             if (masterBound >= 0 && masterBound <= slaveReported) {
                 return true;
@@ -113,18 +145,43 @@ public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietClose
             }
             return isPlannedMasterBuilt;
         }
-        // Tier 3: both inputs are filtered/unknown; flip only on a decisive bound gap.
-        if (masterBound >= 0 && slaveBound >= 0) {
-            if (masterBound < slaveBound && (masterBound <= slaveBound / DECISIVE_RATIO
-                    || (masterBound <= SMALL_BUILD_ROWS && slaveBound > LARGE_BOUND_ROWS))) {
+        // Tier 3: both inputs are filtered/unknown; use effective estimate where available, else upper bound.
+        final long mMetric = effectiveMaster >= 0 ? effectiveMaster : masterBound;
+        final long sMetric = effectiveSlave >= 0 ? effectiveSlave : slaveBound;
+        if (mMetric >= 0 && sMetric >= 0) {
+            if (mMetric < sMetric && (mMetric <= sMetric / DECISIVE_RATIO
+                    || (mMetric <= SMALL_BUILD_ROWS && sMetric > LARGE_BOUND_ROWS))) {
                 return true;
             }
-            if (slaveBound < masterBound && (slaveBound <= masterBound / DECISIVE_RATIO
-                    || (slaveBound <= SMALL_BUILD_ROWS && masterBound > LARGE_BOUND_ROWS))) {
+            if (sMetric < mMetric && (sMetric <= mMetric / DECISIVE_RATIO
+                    || (sMetric <= SMALL_BUILD_ROWS && mMetric > LARGE_BOUND_ROWS))) {
                 return false;
             }
         }
         return isPlannedMasterBuilt;
+    }
+
+    static boolean needsFilterEstimate(long masterBound, long masterReported, long slaveReported, long slaveBound) {
+        if (masterReported >= 0 && slaveReported >= 0) {
+            return false;
+        }
+        if (masterReported >= 0) {
+            if (masterReported <= TINY_EXACT_BUILD_ROWS) {
+                return false;
+            }
+            return slaveBound < 0 || slaveBound > masterReported;
+        }
+        if (slaveReported >= 0) {
+            if (slaveReported <= TINY_EXACT_BUILD_ROWS) {
+                return false;
+            }
+            return masterBound < 0 || masterBound > slaveReported;
+        }
+        return true;
+    }
+
+    private static long clampToBound(long estimate, long bound) {
+        return bound >= 0 ? Math.min(estimate, bound) : estimate;
     }
 
     @Override
@@ -155,11 +212,28 @@ public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietClose
     }
 
     private void choose(BatchOpen open) {
+        final long masterBound = master.get().rowBound();
+        final long masterReported = master.get().preDynamicFilterReportedSize();
+        final long slaveReported = slave.get().preDynamicFilterReportedSize();
+        final long slaveBound = slave.get().rowBound();
+        long masterEstimated = -1;
+        long slaveEstimated = -1;
+        if (needsFilterEstimate(masterBound, masterReported, slaveReported, slaveBound)) {
+            final SqlExecutionContext ctx = open.getExecutionContext();
+            if (masterReported < 0 && masterBound > SMALL_SAMPLE_MIN_ROWS) {
+                masterEstimated = master.get().estimateFilteredRows(ctx);
+            }
+            if (slaveReported < 0 && slaveBound > SMALL_SAMPLE_MIN_ROWS) {
+                slaveEstimated = slave.get().estimateFilteredRows(ctx);
+            }
+        }
         isMasterBuilt = chooseMasterBuilt(
-                master.get().rowBound(),
-                master.get().preDynamicFilterReportedSize(),
-                slave.get().preDynamicFilterReportedSize(),
-                slave.get().rowBound(),
+                masterBound,
+                masterReported,
+                masterEstimated,
+                slaveReported,
+                slaveBound,
+                slaveEstimated,
                 isPlannedMasterBuilt
         );
         isChosen = true;

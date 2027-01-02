@@ -259,6 +259,7 @@ public final class CsvNativeDecoder {
             boolean isEof,
             byte delimiter,
             boolean hasQuotes,
+            boolean detectUnexpectedQuotes,
             int numFileCols,
             int maxRows,
             long outDescAddr
@@ -310,6 +311,8 @@ public final class CsvNativeDecoder {
             final byte delimiter = Unsafe.getByte(ptr);
             final boolean hasHeader = Unsafe.getByte(ptr + 1) != 0;
             final boolean hasQuotes = Unsafe.getByte(ptr + 2) != 0;
+            final boolean sawUnquotedQuote = Unsafe.getByte(ptr + 3) != 0;
+            final boolean detectUnexpectedQuotes = !hasQuotes && (!sawUnquotedQuote || delimiter != '\t');
             final int colCount = Unsafe.getInt(ptr + 4);
             final long dataStartOffset = Unsafe.getLong(ptr + 8);
             final long estimatedRowBytes = Unsafe.getLong(ptr + 16);
@@ -382,6 +385,7 @@ public final class CsvNativeDecoder {
                     delimiter,
                     hasHeader,
                     hasQuotes,
+                    detectUnexpectedQuotes,
                     dataStartOffset,
                     estimatedRowBytes,
                     metadata
@@ -416,6 +420,7 @@ public final class CsvNativeDecoder {
             byte delimiter,
             boolean hasHeader,
             boolean hasQuotes,
+            boolean detectUnexpectedQuotes,
             long dataStartOffset,
             long estimatedRowBytes,
             GenericRecordMetadata metadata

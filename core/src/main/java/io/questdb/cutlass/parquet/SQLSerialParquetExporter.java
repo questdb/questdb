@@ -974,6 +974,12 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         if (parquetMeta == null || !parquetMeta.isWrittenByQuestDB()) {
             return "no_parquet_meta";
         }
+        if (parquetMeta.getUnusedBytes() > 0) {
+            return "unused_bytes";
+        }
+        if (parquetMeta.getParquetFileSize() != committedSize) {
+            return "file_size";
+        }
         final TableReaderMetadata readerMeta = reader.getMetadata();
         if (parquetMeta.getDesignatedTimestampColumnIndex() != readerMeta.getTimestampIndex()) {
             return "designated_timestamp";
@@ -1000,6 +1006,9 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                     && (parquetMeta.getColumnMaxRepLevel(i) == 0) != task.isRawArrayEncoding()) {
                 return "array_encoding";
             }
+        }
+        if (PartitionEncoder.hasUnreferencedBytes(decoder.getFileAddr(), committedSize)) {
+            return "unreferenced_bytes";
         }
         return null;
     }

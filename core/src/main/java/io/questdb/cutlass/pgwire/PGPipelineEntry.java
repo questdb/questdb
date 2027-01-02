@@ -349,7 +349,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 selectCache.put(selectCacheKey(sqlText), tas);
             }
             tas = null;
-        } else if (tai != null) {
+        } else if (tai != null && !tai.isShared()) {
             taiCache.put(selectCacheKey.insertKey(sqlText), tai);
             // make sure we don't close insert operation when the pipeline entry is closed
             tai = null;
@@ -382,8 +382,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // this makes it easier to check if a particular field has been cleared or not.
         // One exception to this rule are fields which are guarded by !isCopy condition
 
+        tai = Misc.free(tai);
         if (!isCopy) {
-            tai = Misc.free(tai);
             operation = Misc.free(operation);
             if (compiledQuery != null) {
                 Misc.free(compiledQuery.getUpdateOperation());
@@ -391,7 +391,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         } else {
             // if we are a copy, we do not own operations -> we cannot close them
             // so we just null them out and let the original entry close them
-            tai = null;
             operation = null;
             compiledQuery = null;
         }
@@ -1762,9 +1761,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         this.sqlText = blueprint.sqlText;
         this.sqlType = blueprint.sqlType;
         this.sqlTextHasSecret = blueprint.sqlTextHasSecret;
-        this.tai = blueprint.tai;
-        if (blueprint.tai != null
-                || blueprint.operation != null
+        this.tai = blueprint.tai != null ? blueprint.tai.acquire() : null;
+        if (blueprint.operation != null
                 || (blueprint.compiledQuery != null && blueprint.compiledQuery.getUpdateOperation() != null)) {
             final PGPipelineEntry root = blueprint.borrowedFrom != null ? blueprint.borrowedFrom : blueprint;
             this.borrowedFrom = root;
@@ -2137,6 +2135,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 engine.getMetrics().pgWireMetrics().markStart();
                 try {
                     for (int attempt = 1; ; attempt++) {
+                        if (tai == null) {
+                            compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
+                        }
                         final InsertOperation insertOp = tai.getInsert();
                         InsertMethod m;
                         boolean isRetryable = true;
@@ -4021,6 +4022,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             case CompiledQuery.INSERT:
             case CompiledQuery.INSERT_AS_SELECT:
                 final InsertOperation insertOp = cq.popInsertOperation();
+                tai = Misc.free(tai);
                 tai = taiPool.pop();
                 sqlTag = sqlType == CompiledQuery.INSERT ? TAG_INSERT : TAG_INSERT_AS_SELECT;
                 tai.of(

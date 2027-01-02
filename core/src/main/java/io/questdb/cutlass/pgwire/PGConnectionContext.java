@@ -423,6 +423,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
     }
 
+    @Override
+    public boolean hasPendingWriter(TableToken tableToken, TableWriterAPI writer) {
+        return pendingWriters.get(tableToken) == writer
+                || pendingWriters.get(writer.getTableToken()) == writer;
+    }
+
     public NetworkSqlExecutionCircuitBreaker getCircuitBreaker() {
         return circuitBreaker;
     }
@@ -2075,10 +2081,20 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void rollbackAndClosePendingWriters() {
-        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-            final TableWriterAPI m = pendingWriter.value;
-            m.rollback();
-            Misc.free(m);
+        try {
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                final TableWriterAPI m = pendingWriter.value;
+                if (m != null) {
+                    pendingWriter.value = null;
+                    try {
+                        m.rollback();
+                    } finally {
+                        Misc.free(m);
+                    }
+                }
+            }
+        } finally {
+            pendingWriters.clear();
         }
     }
 

@@ -97,6 +97,7 @@ import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.function.ToLongFunction;
@@ -119,6 +120,7 @@ import java.util.function.ToLongFunction;
 public final class ParquetPartitionSink {
     public static final long DEFAULT_MIN_INSERT_ROWS = 8_192L;
 
+    private static final AtomicInteger ACTIVE_DIRECT_SINKS = new AtomicInteger();
     private static final int APPEND_MEMORY_CAP = 5;
     private static final int APPEND_OK = 0;
     private static final int APPEND_OVERLAP = 1;
@@ -137,6 +139,8 @@ public final class ParquetPartitionSink {
     private static final long MIN_STREAMING_LIMIT_BYTES = 1024L * 1024L;
     private static final long MIN_STREAM_FLUSH_BYTES = 512L * 1024L;
     private static final int PARTITION_ENCODE_RESULT_BYTES = 40;
+    private static final AtomicLong SHARED_ALLOCATED_BYTES = new AtomicLong();
+    private static final AtomicLong SHARED_RESERVED_BYTES = new AtomicLong();
     private static final int SMALL_SORT_INLINE_ROW_THRESHOLD = 4_096;
     private static final AtomicLong SPILLED_RUN_COUNT = new AtomicLong();
     private static final AtomicLong SPILLED_SINK_COUNT = new AtomicLong();
@@ -823,6 +827,22 @@ public final class ParquetPartitionSink {
     }
 
     private static long resolveHardMemCapBytes(long effectiveMemoryLimit) {
+        return resolveHardMemCapBytes(
+                effectiveMemoryLimit,
+                Math.max(1, ACTIVE_DIRECT_SINKS.get()),
+                SHARED_RESERVED_BYTES.get(),
+                SHARED_ALLOCATED_BYTES.get(),
+                0L
+        );
+    }
+
+    private static long resolveHardMemCapBytes(
+            long effectiveMemoryLimit,
+            int activeSinks,
+            long reservedByOthers,
+            long totalAllocatedBySinks,
+            long myAllocatedBytes
+    ) {
         final long spillOverride = spillThresholdOverride;
         if (spillOverride > 0) {
             return spillOverride;
@@ -831,7 +851,12 @@ public final class ParquetPartitionSink {
             // Tight sub-MiB trackers (e.g. OOM enforcement tests) let MemoryTracker fail directly.
             return Long.MAX_VALUE;
         }
-        final long machineCap = resolveMachineHardMemCapBytes();
+        final long machineCap = resolveMachineHardMemCapBytes(
+                activeSinks,
+                reservedByOthers,
+                totalAllocatedBySinks,
+                myAllocatedBytes
+        );
         if (effectiveMemoryLimit >= MIN_STREAMING_LIMIT_BYTES) {
             // Keep headroom below the query memory limit so Mode-3 spill and
             // merge scratch buffers never breach the tracker, while allowing
@@ -841,32 +866,55 @@ public final class ParquetPartitionSink {
         return machineCap;
     }
 
-    private static long resolveMachineHardMemCapBytes() {
+    private static long resolveMachineHardMemCapBytes(
+            int activeSinks,
+            long reservedByOthers,
+            long totalAllocatedBySinks,
+            long myAllocatedBytes
+    ) {
+        final int concurrency = Math.max(1, activeSinks);
+        final long rssUsed = Unsafe.getRssMemUsed();
+        final long nonSinkRss = Math.max(0L, rssUsed - Math.max(0L, totalAllocatedBySinks));
         final long rssLimit = Unsafe.getRssMemLimit();
         if (rssLimit > 0) {
-            final long freeEstimate = rssLimit - Unsafe.getRssMemUsed();
-            final long scaled = freeEstimate > 0 ? (freeEstimate >>> 2) : 0L;
-            return Math.max(DEFAULT_STREAM_FLUSH_BYTES, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, scaled));
+            final long baseFree = Math.max(0L, rssLimit - nonSinkRss);
+            final long fairShare = (baseFree >>> 2) / concurrency;
+            final long currentFree = Math.max(0L, rssLimit - rssUsed);
+            final long headroomShare = Math.max(0L, currentFree + myAllocatedBytes) / (concurrency + 2L);
+            final long target = Math.min(fairShare, headroomShare);
+            final long floor = concurrency > 1
+                    ? MIN_STREAM_FLUSH_BYTES
+                    : Math.min(DEFAULT_STREAM_FLUSH_BYTES, Math.max(MIN_STREAM_FLUSH_BYTES, baseFree >>> 3));
+            return Math.max(floor, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, target));
         }
         final long totalPhys = Os.getMemorySizeFromMXBean();
         if (totalPhys <= 0) {
-            return DEFAULT_HARD_MEM_CAP_BYTES;
+            return Math.max(MIN_STREAM_FLUSH_BYTES, DEFAULT_HARD_MEM_CAP_BYTES / concurrency);
         }
         final long jvmMax = Runtime.getRuntime().maxMemory();
         final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
-        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed();
-        if (freeEstimate <= 0) {
-            return DEFAULT_HARD_MEM_CAP_BYTES;
+        final long baseFree = totalPhys - jvmReserve - nonSinkRss;
+        if (baseFree <= 0) {
+            return Math.max(MIN_STREAM_FLUSH_BYTES, DEFAULT_HARD_MEM_CAP_BYTES / concurrency);
         }
-        final long scaled = freeEstimate >>> 2;
-        return Math.max(DEFAULT_HARD_MEM_CAP_BYTES, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, scaled));
+        final long scaled = (baseFree >>> 2) / concurrency;
+        final long floor = concurrency == 1 && reservedByOthers == 0L
+                ? DEFAULT_HARD_MEM_CAP_BYTES
+                : MIN_STREAM_FLUSH_BYTES;
+        return Math.max(floor, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, scaled));
     }
 
-    private static long resolveMachineRamSpillBudgetBytes(long rawSpillBudgetBytes) {
+    private static long resolveMachineRamSpillBudgetBytes(
+            long rawSpillBudgetBytes,
+            int activeSinks,
+            long otherReservedBytes
+    ) {
+        final int concurrency = Math.max(1, activeSinks);
+        final long reserved = Math.max(0L, otherReservedBytes);
         final long rssLimit = Unsafe.getRssMemLimit();
         if (rssLimit > 0) {
-            final long headroom = rssLimit - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
-            return headroom > 0 ? (headroom / 5L) * 2L : 0L;
+            final long headroom = rssLimit - Unsafe.getRssMemUsed() - reserved - rawSpillBudgetBytes;
+            return headroom > 0 ? ((headroom / 5L) * 2L) / concurrency : 0L;
         }
         final long totalPhys = Os.getMemorySizeFromMXBean();
         if (totalPhys <= 0) {
@@ -874,8 +922,8 @@ public final class ParquetPartitionSink {
         }
         final long jvmMax = Runtime.getRuntime().maxMemory();
         final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
-        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
-        return freeEstimate > 0 ? (freeEstimate / 20L) * 9L : 0L;
+        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed() - reserved - rawSpillBudgetBytes;
+        return freeEstimate > 0 ? ((freeEstimate / 20L) * 9L) / concurrency : 0L;
     }
 
     private static long resolveRamSpillBudgetBytes(
@@ -883,11 +931,27 @@ public final class ParquetPartitionSink {
             long effectiveMemoryLimit,
             @Nullable MemoryTracker activeMemoryTracker
     ) {
+        return resolveRamSpillBudgetBytes(
+                rawSpillBudgetBytes,
+                effectiveMemoryLimit,
+                activeMemoryTracker,
+                Math.max(1, ACTIVE_DIRECT_SINKS.get()),
+                SHARED_RESERVED_BYTES.get()
+        );
+    }
+
+    private static long resolveRamSpillBudgetBytes(
+            long rawSpillBudgetBytes,
+            long effectiveMemoryLimit,
+            @Nullable MemoryTracker activeMemoryTracker,
+            int activeSinks,
+            long otherReservedBytes
+    ) {
         // Keep tight test spill caps pure-disk so disk-spill tests stay deterministic.
         if (spillThresholdOverride > 0 && spillThresholdOverride < 16L * 1024L * 1024L) {
             return 0L;
         }
-        final long machineBudget = resolveMachineRamSpillBudgetBytes(rawSpillBudgetBytes);
+        final long machineBudget = resolveMachineRamSpillBudgetBytes(rawSpillBudgetBytes, activeSinks, otherReservedBytes);
         if (effectiveMemoryLimit > 0L) {
             // RAM spill blocks stay pinned in the query's MemoryTracker until Stage-2 merge completes.
             // Under tight query memory limits, spill directly to disk so Stage-2 merge keeps full headroom.
@@ -999,6 +1063,8 @@ public final class ParquetPartitionSink {
             long resultOutPtr,
             long cancelFlagAddr
     ) throws CairoException;
+
+    public static native long nativeGetAllocatedBytes(long sinkPtr);
 
     public static native long nativeGetBufferedBytes(long sinkPtr);
 
@@ -1372,7 +1438,7 @@ public final class ParquetPartitionSink {
         private final ObjList<@Nullable SymbolMapReader> existingSymReaders;
         private final BitSet existingSymNullFlags;
         private final IntList expectedSymbolCounts;
-        private final long hardMemCapBytes;
+        private final boolean isDynamicHardCap;
         private final boolean isStreamingMemoryCapEnabled;
         private final ObjList<CharSequenceIntHashMap> localSymMaps;
         private final ObjList<DirectIntList> localSymScratch;
@@ -1402,6 +1468,7 @@ public final class ParquetPartitionSink {
         private long cancelFlagAddr;
         private long descBufAddr;
         private long descBufSize;
+        private long hardMemCapBytes;
         private boolean hasSpilledPartitions;
         private boolean hasStreamedPartitions;
         private boolean hasUnretainedTracker;
@@ -1409,12 +1476,16 @@ public final class ParquetPartitionSink {
         private @Nullable GenericRecordMetadata indexFsyncMeta;
         private boolean isInputUnsortedOrCrossOoo;
         private boolean isParquetStaged;
+        private boolean isRegisteredActiveSink;
         private boolean isSpillConfigured;
         private boolean isStagingCreated;
         private boolean isStagingFilesSynced;
         private boolean isStagingInitialized;
+        private long reservedMemBytes;
+        private long reservedRamSpillBytes;
         private @Nullable MemoryTracker retainedMemoryTracker;
         private long sinkPtr;
+        private long trackedAllocatedBytes;
         private @Nullable long[] snapshotColNameTxns;
         private int snapshotFlushMode;
         private long snapshotMetadataVersion;
@@ -1498,24 +1569,46 @@ public final class ParquetPartitionSink {
             final long spillOverride = spillThresholdOverride;
             if (spillOverride > 0) {
                 this.isStreamingMemoryCapEnabled = true;
+                this.isDynamicHardCap = false;
                 this.streamFlushBytes = Math.max(16L * 1024L, spillOverride >>> 1);
                 this.hardMemCapBytes = spillOverride;
             } else if (limit > 0 && limit < MIN_STREAMING_LIMIT_BYTES) {
                 // Tight sub-MiB trackers (e.g. OOM enforcement tests) let MemoryTracker fail directly.
                 this.isStreamingMemoryCapEnabled = false;
+                this.isDynamicHardCap = false;
                 this.streamFlushBytes = DEFAULT_STREAM_FLUSH_BYTES;
                 this.hardMemCapBytes = Long.MAX_VALUE;
             } else if (limit >= MIN_STREAMING_LIMIT_BYTES) {
                 this.isStreamingMemoryCapEnabled = true;
+                this.isDynamicHardCap = true;
                 this.streamFlushBytes = Math.max(
                         MIN_STREAM_FLUSH_BYTES,
                         Math.min(MAX_STREAM_FLUSH_BYTES, limit / 5L)
                 );
-                this.hardMemCapBytes = resolveHardMemCapBytes(limit);
+                this.isRegisteredActiveSink = true;
+                final int active = ACTIVE_DIRECT_SINKS.incrementAndGet();
+                this.hardMemCapBytes = resolveHardMemCapBytes(
+                        limit,
+                        active,
+                        SHARED_RESERVED_BYTES.get(),
+                        SHARED_ALLOCATED_BYTES.get(),
+                        0L
+                );
+                updateReservation(this.hardMemCapBytes);
             } else {
                 this.isStreamingMemoryCapEnabled = true;
+                this.isDynamicHardCap = true;
                 this.streamFlushBytes = DEFAULT_STREAM_FLUSH_BYTES;
-                this.hardMemCapBytes = resolveHardMemCapBytes(0L);
+                this.isRegisteredActiveSink = true;
+                final int active = ACTIVE_DIRECT_SINKS.incrementAndGet();
+                this.hardMemCapBytes = resolveHardMemCapBytes(
+                        0L,
+                        active,
+                        SHARED_RESERVED_BYTES.get(),
+                        SHARED_ALLOCATED_BYTES.get(),
+                        0L
+                );
+                updateReservation(this.hardMemCapBytes);
             }
 
             final int colCount = plan.targetColTypes.size();
@@ -1659,6 +1752,13 @@ public final class ParquetPartitionSink {
             if (sinkPtr != 0) {
                 nativeDestroy(sinkPtr);
                 sinkPtr = 0;
+            }
+            updateTrackedAllocated(0L);
+            reservedRamSpillBytes = 0L;
+            updateReservation(0L);
+            if (isRegisteredActiveSink) {
+                isRegisteredActiveSink = false;
+                ACTIVE_DIRECT_SINKS.decrementAndGet();
             }
             cleanupStagingDir();
             stagedRoot = Misc.free(stagedRoot);
@@ -2122,7 +2222,26 @@ public final class ParquetPartitionSink {
                     }
                 }
 
-                final int status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
+                int status;
+                try {
+                    status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
+                } catch (CairoException e) {
+                    if (e.isOutOfMemory()
+                            && isStreamingMemoryCapEnabled
+                            && !hasStreamedPartitions
+                            && nativeGetBufferedBytes(sinkPtr) > 0) {
+                        if (totalRows < streamStartThreshold) {
+                            return APPEND_MEMORY_CAP;
+                        }
+                        if (!ensureStagingInitialized()) {
+                            return APPEND_OVERLAP;
+                        }
+                        spillBufferedPartitions(breaker);
+                        status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
+                    } else {
+                        throw e;
+                    }
+                }
                 if (status != APPEND_OK) {
                     return status;
                 }
@@ -2822,8 +2941,11 @@ public final class ParquetPartitionSink {
                 SqlExecutionCircuitBreaker breaker
         ) {
             final long bufferedBytes = nativeGetBufferedBytes(sinkPtr);
+            final long allocatedBytes = nativeGetAllocatedBytes(sinkPtr);
+            updateTrackedAllocated(allocatedBytes);
+            final long effectiveBytes = Math.max(bufferedBytes, allocatedBytes);
             if (hasSpilledPartitions) {
-                if (isOverHardMemoryCap(bufferedBytes)) {
+                if (isOverHardMemoryCap(effectiveBytes)) {
                     spillBufferedPartitions(breaker);
                 }
                 return APPEND_OK;
@@ -2831,9 +2953,9 @@ public final class ParquetPartitionSink {
 
             if (!hasStreamedPartitions && isInputUnsortedOrCrossOoo) {
                 if (totalRows < streamStartThreshold) {
-                    return isOverHardMemoryCap(bufferedBytes) ? APPEND_MEMORY_CAP : APPEND_OK;
+                    return isOverHardMemoryCap(effectiveBytes) ? APPEND_MEMORY_CAP : APPEND_OK;
                 }
-                if (isOverHardMemoryCap(bufferedBytes)) {
+                if (isOverHardMemoryCap(effectiveBytes)) {
                     if (!ensureStagingInitialized()) {
                         return APPEND_OVERLAP;
                     }
@@ -2843,10 +2965,11 @@ public final class ParquetPartitionSink {
             }
 
             final int partCount = nativeGetPartitionCount(sinkPtr);
-            final boolean isTrackerTight = isTrackerPressureOver(bufferedBytes, effectiveMemoryLimit / 3L);
-            final boolean isShouldTryFlush = bufferedBytes >= streamFlushBytes
-                    || (partCount >= 2 && bufferedBytes >= (streamFlushBytes >>> 1))
-                    || isTrackerTight;
+            final boolean isTrackerTight = isTrackerPressureOver(effectiveBytes, effectiveMemoryLimit / 3L);
+            final boolean isShouldTryFlush = effectiveBytes >= streamFlushBytes
+                    || (partCount >= 2 && effectiveBytes >= (streamFlushBytes >>> 1))
+                    || isTrackerTight
+                    || isOverHardMemoryCap(effectiveBytes);
 
             if (!isShouldTryFlush) {
                 return APPEND_OK;
@@ -2854,7 +2977,7 @@ public final class ParquetPartitionSink {
 
             if (totalRows < streamStartThreshold) {
                 // Below minInsertRows, never create a staging directory; only cap runaway RAM.
-                return isOverHardMemoryCap(bufferedBytes) ? APPEND_MEMORY_CAP : APPEND_OK;
+                return isOverHardMemoryCap(effectiveBytes) ? APPEND_MEMORY_CAP : APPEND_OK;
             }
 
             final long summariesBytes = (long) partCount * 4L * Long.BYTES;
@@ -2939,7 +3062,10 @@ public final class ParquetPartitionSink {
             // Rule 3: Unsorted input exceeding memory budget enters Mode 3 (bounded-memory LZ4
             // sorted-run spill + streaming K-way merge) whenever no Mode-2 stream has opened yet;
             // only if Mode-2 streaming already began on earlier partitions do we fall back to WAL.
-            final long afterFlushBytes = nativeGetBufferedBytes(sinkPtr);
+            final long afterFlushBuffered = nativeGetBufferedBytes(sinkPtr);
+            final long afterFlushAllocated = nativeGetAllocatedBytes(sinkPtr);
+            updateTrackedAllocated(afterFlushAllocated);
+            final long afterFlushBytes = Math.max(afterFlushBuffered, afterFlushAllocated);
             if (isOverHardMemoryCap(afterFlushBytes)) {
                 if (!hasStreamedPartitions) {
                     if (!ensureStagingInitialized()) {
@@ -3205,11 +3331,17 @@ public final class ParquetPartitionSink {
                                 .put("could not create direct parquet spill directory [path=").put(spillPath).put(']');
                     }
                     spillSink.put(spillPath);
+                    refreshDynamicHardMemCap();
+                    final long otherReserved = Math.max(0L, SHARED_RESERVED_BYTES.get() - reservedMemBytes);
                     final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(
                             hardMemCapBytes,
                             effectiveMemoryLimit,
-                            activeMemoryTracker
+                            activeMemoryTracker,
+                            Math.max(1, ACTIVE_DIRECT_SINKS.get()),
+                            otherReserved
                     );
+                    reservedRamSpillBytes = ramSpillBudgetBytes;
+                    updateReservation(hardMemCapBytes + reservedRamSpillBytes);
                     nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes, ramSpillBudgetBytes, 0);
                 }
                 isSpillConfigured = true;
@@ -3220,6 +3352,7 @@ public final class ParquetPartitionSink {
             } catch (CairoException e) {
                 ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, breaker, cancelAddr);
             }
+            updateTrackedAllocated(nativeGetAllocatedBytes(sinkPtr));
             if (nativeHasSpilled(sinkPtr)) {
                 SPILLED_RUN_COUNT.incrementAndGet();
                 if (!hasSpilledPartitions) {
@@ -3571,13 +3704,54 @@ public final class ParquetPartitionSink {
         }
 
         private boolean isOverHardMemoryCap(long bufferedBytes) {
+            refreshDynamicHardMemCap();
             if (bufferedBytes >= hardMemCapBytes) {
                 return true;
+            }
+            if (isDynamicHardCap && bufferedBytes >= MIN_STREAM_FLUSH_BYTES) {
+                final long rssLimit = Unsafe.getRssMemLimit();
+                if (rssLimit > 0L && (rssLimit - Unsafe.getRssMemUsed()) < Math.max(MIN_STREAM_FLUSH_BYTES << 1, rssLimit >>> 3)) {
+                    return true;
+                }
             }
             final long minAvail = hasStreamedPartitions
                     ? effectiveMemoryLimit / 5L
                     : effectiveMemoryLimit / 2L;
             return isTrackerPressureOver(bufferedBytes, minAvail);
+        }
+
+        private void refreshDynamicHardMemCap() {
+            if (!isDynamicHardCap) {
+                return;
+            }
+            final long otherReserved = Math.max(0L, SHARED_RESERVED_BYTES.get() - reservedMemBytes);
+            final long newCap = resolveHardMemCapBytes(
+                    effectiveMemoryLimit,
+                    Math.max(1, ACTIVE_DIRECT_SINKS.get()),
+                    otherReserved,
+                    SHARED_ALLOCATED_BYTES.get(),
+                    trackedAllocatedBytes
+            );
+            hardMemCapBytes = newCap;
+            updateReservation(newCap + reservedRamSpillBytes);
+        }
+
+        private void updateReservation(long newTargetBytes) {
+            final long clamped = Math.max(0L, newTargetBytes);
+            final long delta = clamped - reservedMemBytes;
+            if (delta != 0L) {
+                SHARED_RESERVED_BYTES.addAndGet(delta);
+                reservedMemBytes = clamped;
+            }
+        }
+
+        private void updateTrackedAllocated(long newAllocatedBytes) {
+            final long clamped = Math.max(0L, newAllocatedBytes);
+            final long delta = clamped - trackedAllocatedBytes;
+            if (delta != 0L) {
+                SHARED_ALLOCATED_BYTES.addAndGet(delta);
+                trackedAllocatedBytes = clamped;
+            }
         }
 
         private boolean isTrackerPressureOver(long bufferedBytes, long minAvail) {
@@ -3607,12 +3781,17 @@ public final class ParquetPartitionSink {
         }
 
         private long remainingQueryBudgetBytes() {
+            final long rssLimit = Unsafe.getRssMemLimit();
+            final long rssBudget = rssLimit > 0L
+                    ? Math.max(MIN_STREAM_FLUSH_BYTES, Math.max(0L, rssLimit - Unsafe.getRssMemUsed()) / Math.max(1, ACTIVE_DIRECT_SINKS.get()))
+                    : 0L;
             if (effectiveMemoryLimit < MIN_STREAMING_LIMIT_BYTES) {
-                return 0L;
+                return rssBudget;
             }
-            return activeMemoryTracker != null
+            final long queryBudget = activeMemoryTracker != null
                     ? Math.max(MIN_STREAM_FLUSH_BYTES, activeMemoryTracker.getAvailableBytes())
                     : effectiveMemoryLimit;
+            return rssBudget > 0L ? Math.min(queryBudget, rssBudget) : queryBudget;
         }
 
         private void appendProjectedSymbolValue(int colIdx, int globalKey, String sym) {

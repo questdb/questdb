@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.ParquetStatsRequest;
 import io.questdb.griffin.batch.scan.ScanAccess;
+import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -203,6 +204,50 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             }
         }
         return false;
+    }
+
+    /**
+     * Estimates post-filter rows for a statically filtered pipeline using a cheap read-only sample, or -1 if unavailable.
+     */
+    public long estimateFilteredRows(SqlExecutionContext context) {
+        if (reportedSize >= 0) {
+            return reportedSize;
+        }
+        final MorselScan scan = source.getMorselScan();
+        if (scan == null) {
+            return -1;
+        }
+        final long baseBound = scan.preDynamicFilterReportedSize() >= 0
+                ? scan.preDynamicFilterReportedSize()
+                : scan.rowBound();
+        if (baseBound <= 0) {
+            return baseBound;
+        }
+        long estimated = scan.isIndexed() ? scan.estimateRows() : baseBound;
+        boolean hasEstimate = scan.isIndexed() && estimated >= 0;
+        if (estimated < 0) {
+            estimated = baseBound;
+        }
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            final BatchOperator stage = operators.getQuick(i);
+            if (stage.isDynamicFilter()) {
+                continue;
+            }
+            if (stage.traits().rows() == BatchTraits.Rows.SAME) {
+                return hasEstimate ? estimated : -1;
+            }
+            final long stageEst = stage.estimateFilteredRows(scan, baseBound, context);
+            if (stageEst < 0) {
+                return -1;
+            }
+            if (!hasEstimate) {
+                estimated = stageEst;
+                hasEstimate = true;
+            } else {
+                estimated = stageEst == 0 ? 0 : Math.max(1L, Math.round((double) estimated * stageEst / baseBound));
+            }
+        }
+        return hasEstimate ? estimated : -1;
     }
 
     @Override

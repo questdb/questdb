@@ -85,7 +85,9 @@ public class InsertOperationImpl implements InsertOperation {
                             // used "old" table name in SQL text
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
             ) {
-                writer.close();
+                if (!writerSource.hasPendingWriter(tableToken, writer)) {
+                    writer.close();
+                }
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;

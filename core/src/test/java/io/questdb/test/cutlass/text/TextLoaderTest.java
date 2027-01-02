@@ -5152,6 +5152,71 @@ public class TextLoaderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLexerRestartResetsLastQuotePosAcrossReparseAndClear() throws Exception {
+        assertNoLeak(textLoader -> {
+            // 1. No-header CSV where the first chunk ends inside a quoted field:
+            //    analyzeAndPrepareTable parses the block once and restarts the lexer to load rows.
+            final String noHeaderCsv = "v16,v89\nv1,v2\nv3,v4\n\"de\",\"x\"";
+            textLoader.configureDestination(new Utf8String("t_restart_1"), false, Atomicity.SKIP_COL, PartitionBy.NONE, null, null);
+            textLoader.setForceHeaders(false);
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            playText0(textLoader, noHeaderCsv, noHeaderCsv.length(), NOOP_TRANSFORMER);
+            Assert.assertEquals(0, textLoader.getErrorLineCount());
+            Assert.assertEquals(4, textLoader.getWrittenLineCount());
+            assertQuery("SELECT f0, f1 FROM t_restart_1")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            f0\tf1
+                            v16\tv89
+                            v1\tv2
+                            v3\tv4
+                            de\tx
+                            """);
+
+            // 2. Reusing the same TextLoader after clear() on a valid CSV with header must
+            //    not retain stale quote positions from the preceding import.
+            textLoader.clear();
+            textLoader.configureDestination(new Utf8String("t_restart_2"), false, Atomicity.SKIP_COL, PartitionBy.NONE, null, null);
+            textLoader.setForceHeaders(true);
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            final String withHeaderCsv = "a,b\nalpha,beta\ngamma,delta\n";
+            playText0(textLoader, withHeaderCsv, withHeaderCsv.length(), NOOP_TRANSFORMER);
+            Assert.assertEquals(0, textLoader.getErrorLineCount());
+            Assert.assertEquals(2, textLoader.getWrittenLineCount());
+            assertQuery("SELECT a, b FROM t_restart_2")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            a\tb
+                            alpha\tbeta
+                            gamma\tdelta
+                            """);
+
+            // 3. No-header import into an existing table with GEOHASH column and trailing quoted row.
+            textLoader.clear();
+            execute("CREATE TABLE t_geo_restart (n VARCHAR, d GEOHASH(2c), c VARCHAR)");
+            textLoader.configureDestination(new Utf8String("t_geo_restart"), false, Atomicity.SKIP_ALL, PartitionBy.NONE, null, null);
+            textLoader.setForceHeaders(false);
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            final String geoCsv = "anna,gb,c1\nbert,bb,c2\ncarl,cc,c3\n\"dora\",dd,\"d4\"";
+            playText0(textLoader, geoCsv, geoCsv.length(), NOOP_TRANSFORMER);
+            Assert.assertEquals(0, textLoader.getErrorLineCount());
+            Assert.assertEquals(4, textLoader.getWrittenLineCount());
+            assertQuery("SELECT n, d, c FROM t_geo_restart")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            n\td\tc
+                            anna\tgb\tc1
+                            bert\tbb\tc2
+                            carl\tcc\tc3
+                            dora\tdd\td4
+                            """);
+        });
+    }
+
     // A view `test` with REFRESH LIMIT 1 HOUR over a base row at 1970-01-01T02:00: its frozen zone ends at 01:00.
     private static void createBackfillableMatView() throws Exception {
         execute("CREATE TABLE base_price (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");

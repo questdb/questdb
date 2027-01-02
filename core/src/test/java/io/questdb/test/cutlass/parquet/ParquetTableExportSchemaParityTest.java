@@ -45,6 +45,7 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -363,6 +364,71 @@ public class ParquetTableExportSchemaParityTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("c\ts\n20\t210\n");
+        });
+    }
+
+    @Test
+    public void testCopyTableParquetSkipsDirectCopyWhenDroppedColumnsOrDedupReplacedRowsExist() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Dropped column followed by an O3 insert that rewrites the Parquet partition:
+            //    neither the rewritten partition nor the exported file may contain dropped column bytes.
+            execute("CREATE TABLE t_drop_exp (id INT, removed_col VARCHAR, keep_col VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t_drop_exp VALUES
+                        (1, 'DROPPED_COL_MARKER_ALPHA_987654', 'keep_1', '2024-01-01T00:01:00Z'),
+                        (2, 'DROPPED_COL_MARKER_BETA_123456', 'keep_2', '2024-01-01T00:02:00Z'),
+                        (3, 'next_day_row', 'keep_3', '2024-01-02T00:01:00Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE t_drop_exp CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE t_drop_exp DROP COLUMN removed_col");
+            // Late insert into the Parquet partition triggers copy_row_group_with_null_columns rewrite.
+            execute("INSERT INTO t_drop_exp VALUES (4, 'keep_4', '2024-01-01T00:00:30Z')");
+            drainWalQueue();
+
+            runExport("COPY t_drop_exp TO 'drop_exp_out' WITH FORMAT PARQUET");
+            final String pDrop = exportRoot + File.separator + "drop_exp_out" + File.separator + "2024-01-01.parquet";
+            final String dropRaw = new String(Files.readAllBytes(java.nio.file.Path.of(pDrop)), StandardCharsets.ISO_8859_1);
+            Assert.assertFalse("exported parquet must not retain dropped column values", dropRaw.contains("DROPPED_COL_MARKER_ALPHA_987654"));
+            Assert.assertFalse("exported parquet must not retain dropped column values", dropRaw.contains("DROPPED_COL_MARKER_BETA_123456"));
+            assertQuery("SELECT id, keep_col FROM read_parquet('" + pDrop + "') ORDER BY id")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tkeep_col
+                            1\tkeep_1
+                            2\tkeep_2
+                            4\tkeep_4
+                            """);
+
+            // 2. DEDUP UPSERT replacing rows in a Parquet partition leaves superseded row groups
+            //    with unused_bytes > 0 in data.parquet; COPY TO must re-encode instead of direct-copying.
+            execute("CREATE TABLE t_dedup_exp (id INT, note VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, id)");
+            execute("""
+                    INSERT INTO t_dedup_exp VALUES
+                        (1, 'SUPERSEDED_ROW_MARKER_OLD_11111', '2024-01-01T00:01:00Z'),
+                        (2, 'KEEP_ROW_MARKER_22222', '2024-01-01T00:02:00Z'),
+                        (3, 'next_day', '2024-01-02T00:01:00Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE t_dedup_exp CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("INSERT INTO t_dedup_exp VALUES (1, 'UPDATED_ROW_MARKER_NEW_99999', '2024-01-01T00:01:00Z')");
+            drainWalQueue();
+
+            runExport("COPY t_dedup_exp TO 'dedup_exp_out' WITH FORMAT PARQUET");
+            final String pDedup = exportRoot + File.separator + "dedup_exp_out" + File.separator + "2024-01-01.parquet";
+            final String dedupRaw = new String(Files.readAllBytes(java.nio.file.Path.of(pDedup)), StandardCharsets.ISO_8859_1);
+            Assert.assertFalse("exported parquet must not retain superseded dedup row values", dedupRaw.contains("SUPERSEDED_ROW_MARKER_OLD_11111"));
+            assertQuery("SELECT id, note FROM read_parquet('" + pDedup + "') ORDER BY id")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tnote
+                            1\tUPDATED_ROW_MARKER_NEW_99999
+                            2\tKEEP_ROW_MARKER_22222
+                            """);
         });
     }
 

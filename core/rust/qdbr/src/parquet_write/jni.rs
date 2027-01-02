@@ -1026,6 +1026,24 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEncoder_hasUnreferencedBytes(
+    _env: JNIEnv,
+    _class: JClass,
+    file_addr: jlong,
+    file_size: jlong,
+) -> jboolean {
+    if file_addr == 0 || file_size <= 0 {
+        return 1;
+    }
+    let Ok(len) = usize::try_from(file_size) else {
+        return 1;
+    };
+    // SAFETY: Caller passes a valid mmap address and committed size covering [file_addr, file_addr + len).
+    let file_bytes = unsafe { slice::from_raw_parts(file_addr as *const u8, len) };
+    u8::from(crate::parquet_write::update::has_unreferenced_parquet_bytes(file_bytes))
+}
+
 /// Whether the rows of a partition, given as for `encodePartition`, are in the key order of a
 /// dedup version within each designated timestamp: its non-timestamp keys are the columns with
 /// the `key_count` ids at `key_ids_ptr`, in that order, see `dedup_sort::is_dedup_key_ordered`.

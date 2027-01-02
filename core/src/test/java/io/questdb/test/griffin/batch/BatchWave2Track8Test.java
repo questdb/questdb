@@ -528,6 +528,67 @@ public class BatchWave2Track8Test extends AbstractCairoTest {
         Assert.assertTrue(JoinSides.chooseMasterBuilt(399_999, -1, -1, 100_000, true));
         Assert.assertFalse(JoinSides.chooseMasterBuilt(4_000_000, -1, -1, 4_000_000, false));
         Assert.assertTrue(JoinSides.chooseMasterBuilt(4_000_000, -1, -1, 4_000_000, true));
+
+        // Selective filter estimate overrides raw pre-filter upper bound in both directions.
+        // Master exact = 50_000 vs slave raw bound = 500_000 with selective estimate = 5_000 -> build slave.
+        Assert.assertFalse(JoinSides.chooseMasterBuilt(50_000, 50_000, -1, -1, 500_000, 5_000, true));
+        // Symmetric: master raw bound = 500_000 with selective estimate = 5_000 vs slave exact = 50_000 -> build master.
+        Assert.assertTrue(JoinSides.chooseMasterBuilt(500_000, -1, 5_000, 50_000, 50_000, -1, false));
+        // Non-selective filter estimate (250_000 > 50_000 * 4) -> build smaller exact side.
+        Assert.assertTrue(JoinSides.chooseMasterBuilt(50_000, 50_000, -1, -1, 500_000, 250_000, false));
+        // Both filtered with decisive estimate gap -> build smaller estimated side.
+        Assert.assertFalse(JoinSides.chooseMasterBuilt(500_000, -1, 200_000, -1, 500_000, 10_000, true));
+        Assert.assertTrue(JoinSides.chooseMasterBuilt(500_000, -1, 10_000, -1, 500_000, 200_000, false));
+    }
+
+    @Test
+    public void testSelectiveFilteredLargeTableIsChosenAsBuildSide() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool("w2-join-sel", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            // Mid-sized unfiltered table (60k rows with 256-byte payload => ~15 MiB if built)
+            db.execute("""
+                    CREATE TABLE mid_unfiltered AS (
+                        SELECT
+                            (x % 2_000)::INT k,
+                            x v,
+                            rpad('m', 256, 'm')::VARCHAR payload
+                        FROM long_sequence(60_000)
+                    )""", ctx);
+            // Large table (200k rows) with 1% selective predicate (p = 0 => 2,000 rows)
+            db.execute("""
+                    CREATE TABLE big_filtered AS (
+                        SELECT
+                            (x % 2_000)::INT k,
+                            x v,
+                            (x % 100)::INT p
+                        FROM long_sequence(200_000)
+                    )""", ctx);
+
+            final String midFirstSql = "SELECT count(), sum(m.v), sum(b.v), min(length(m.payload)) "
+                    + "FROM mid_unfiltered m JOIN big_filtered b ON m.k = b.k WHERE b.p = 0";
+            final String bigFirstSql = "SELECT count(), sum(m.v), sum(b.v), min(length(m.payload)) "
+                    + "FROM big_filtered b JOIN mid_unfiltered m ON b.k = m.k WHERE b.p = 0";
+            final String serialMidFirstSql = "SELECT /*+ parallel(1) */ count(), sum(m.v), sum(b.v), min(length(m.payload)) "
+                    + "FROM mid_unfiltered m JOIN big_filtered b ON m.k = b.k WHERE b.p = 0";
+            final String serialBigFirstSql = "SELECT /*+ parallel(1) */ count(), sum(m.v), sum(b.v), min(length(m.payload)) "
+                    + "FROM big_filtered b JOIN mid_unfiltered m ON b.k = m.k WHERE b.p = 0";
+
+            final String expected = runSql(compiler, ctx, QueryEngine.LEGACY, midFirstSql);
+
+            // Under a 6 MiB query memory limit, building mid_unfiltered (60k * 256B > 15 MiB)
+            // exceeds memory, whereas building the selectively filtered big_filtered (2,000 rows) fits easily.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
+            try {
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                assertBatchEquals(compiler, ctx, midFirstSql, expected);
+                assertBatchEquals(compiler, ctx, bigFirstSql, expected);
+                assertBatchEquals(compiler, ctx, serialMidFirstSql, expected);
+                assertBatchEquals(compiler, ctx, serialBigFirstSql, expected);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+        }, configuration, LOG));
     }
 
     @Test

@@ -41,6 +41,7 @@ import io.questdb.cutlass.text.ParallelCsvFileImporter;
 import io.questdb.cutlass.text.SerialCsvFileImporter;
 import io.questdb.cutlass.text.TextImportException;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.engine.functions.table.ReadCsvRecordCursorFactory;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -481,6 +482,103 @@ public class CsvImportAndReadHardeningTest extends AbstractCairoTest {
                     armOverwrite.set(false);
                 }
                 assertQuery("SELECT count() FROM t_ow_ser").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            });
+
+            // 4. Concurrent mid-file overwrite combined with append growth must fail cleanly
+            //    (never silently mix old and new rows) for both small (<= 256 KiB) and large (> 256 KiB) files.
+            final StringBuilder large = new StringBuilder("id,val\n");
+            for (int i = 1; i <= 25_000; i++) {
+                large.append(i).append(",orig_").append(i).append("_padding_0123456789abcdef\n");
+            }
+            final String largeContent = large.toString();
+            Assert.assertTrue("expected large file > 256 KiB", largeContent.length() > ReadCsvRecordCursorFactory.FileIdentity.FULL_HASH_MAX_BYTES);
+
+            final AtomicBoolean armMidOverwriteAndGrow = new AtomicBoolean();
+            final AtomicBoolean midOverwrittenAndGrown = new AtomicBoolean();
+            final AtomicLong mixFd = new AtomicLong(-1L);
+            final FilesFacade midOverwriteGrowFf = new TestFilesFacadeImpl() {
+                @Override
+                public long openRODirect(LPSZ name) {
+                    final long fd = super.openRODirect(name);
+                    if (Utf8s.endsWithAscii(name, "growing.csv")) {
+                        mixFd.set(fd);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
+                    if (Utf8s.endsWithAscii(name, "growing.csv")) {
+                        mixFd.set(fd);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long read(long fd, long buf, long len, long offset) {
+                    final long n = super.read(fd, buf, len, offset);
+                    if (armMidOverwriteAndGrow.get() && fd == mixFd.get() && len > 8_192 && midOverwrittenAndGrown.compareAndSet(false, true)) {
+                        try (RandomAccessFile raf = new RandomAccessFile(csvFile, "rw")) {
+                            final long fileLen = raf.length();
+                            // Overwrite the middle well outside the first/last 4 KiB and append a line at EOF.
+                            raf.seek(fileLen / 2L);
+                            raf.write("ZZZZZZZZ".getBytes(StandardCharsets.US_ASCII));
+                            raf.seek(fileLen);
+                            raf.write("999999,appended_after_mid_overwrite\n".getBytes(StandardCharsets.UTF_8));
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                    return n;
+                }
+            };
+            assertMemoryLeak(midOverwriteGrowFf, () -> {
+                final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+                try {
+                    for (String content : new String[]{initialContent, largeContent}) {
+                        for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                            sqlExecutionContext.setQueryEngine(qe);
+                            TestUtils.writeStringToFile(csvFile, content);
+                            armMidOverwriteAndGrow.set(false);
+                            midOverwrittenAndGrown.set(false);
+                            try (RecordCursorFactory factory = select("SELECT count() c FROM read_csv('growing.csv')")) {
+                                armMidOverwriteAndGrow.set(true);
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    while (cursor.hasNext()) {
+                                        // drain until verification fails
+                                    }
+                                    Assert.fail("expected CairoException on concurrent mid-file overwrite + growth for " + qe + " (len=" + content.length() + ")");
+                                } catch (CairoException expected) {
+                                    TestUtils.assertContains(expected.getFlyweightMessage(), "changed while it was read");
+                                } finally {
+                                    armMidOverwriteAndGrow.set(false);
+                                }
+                            }
+                            Assert.assertTrue("expected mid-overwrite+grow hook to fire for " + qe, midOverwrittenAndGrown.get());
+                        }
+
+                        // Serial COPY must also reject concurrent mid-file overwrite + growth and roll back.
+                        TestUtils.writeStringToFile(csvFile, content);
+                        midOverwrittenAndGrown.set(false);
+                        armMidOverwriteAndGrow.set(true);
+                        final String tbl = "t_mix_ser_" + content.length();
+                        execute("CREATE TABLE " + tbl + " (id INT, val VARCHAR)");
+                        try (SerialCsvFileImporter importer = new SerialCsvFileImporter(engine)) {
+                            importer.of(tbl, "growing.csv", 3L, (byte) ',', null, null, true, () -> false, Atomicity.SKIP_ALL);
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected TextImportException on concurrent mid-file overwrite + growth (len=" + content.length() + ")");
+                        } catch (TextImportException expected) {
+                            TestUtils.assertContains(expected.getMessage(), "modified concurrently");
+                        } finally {
+                            armMidOverwriteAndGrow.set(false);
+                        }
+                        assertQuery("SELECT count() FROM " + tbl).noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                    }
+                } finally {
+                    armMidOverwriteAndGrow.set(false);
+                    sqlExecutionContext.setQueryEngine(prevEngine);
+                }
             });
         } finally {
             inputRoot = oldInputRoot;

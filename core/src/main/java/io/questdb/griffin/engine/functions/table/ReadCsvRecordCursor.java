@@ -66,6 +66,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
     private final BatchView batchView;
     private final int[] columnLayouts;
     private final byte delimiter;
+    private final boolean detectUnexpectedQuotes;
     private final FilesFacade ff;
     private final int fileColumnCount;
     private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
@@ -103,7 +104,8 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
             ReadCsvRecordCursorFactory.FileIdentity fileIdentity,
             byte delimiter,
             boolean hasHeader,
-            boolean hasQuotes
+            boolean hasQuotes,
+            boolean detectUnexpectedQuotes
     ) {
         this.ff = ff;
         this.fileColumnCount = fileMetadata.getColumnCount();
@@ -111,6 +113,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         this.delimiter = delimiter;
         this.hasHeader = hasHeader;
         this.hasQuotes = hasQuotes;
+        this.detectUnexpectedQuotes = detectUnexpectedQuotes;
 
         final int projCount = projectedMetadata.getColumnCount();
         this.columnLayouts = new int[projCount];
@@ -493,6 +496,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
                     true,
                     delimiter,
                     hasQuotes,
+                    detectUnexpectedQuotes,
                     fileColumnCount,
                     BatchRuntime.BATCH_ROW_COUNT,
                     descAddr
@@ -558,6 +562,9 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
                 freeSpace = readBufCap - bufValidLen;
             }
             final long want = Math.min(freeSpace, Math.min(DEFAULT_WINDOW_BYTES, remaining));
+            if (nextFileOffset > 0 && !fileIdentity.hasFullContentHash()) {
+                verifyUnchanged();
+            }
             final long n = ff.read(fd, readBuf + bufValidLen, want, nextFileOffset);
             if (n < 0) {
                 throw CairoException.critical(ff.errno())

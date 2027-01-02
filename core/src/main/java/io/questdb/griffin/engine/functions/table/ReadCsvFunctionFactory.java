@@ -202,6 +202,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             final byte finalDelim;
             final boolean hasResolvedHeader;
             final boolean hasResolvedQuotes;
+            final boolean detectUnexpectedQuotes;
             final long finalDataStart;
             final long finalEstimatedRowBytes;
             final GenericRecordMetadata finalMeta;
@@ -219,8 +220,11 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
 
             final byte candidateDelim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
+            final int candidateQuoteFlags = candidateDelim != '\t'
+                    ? 0
+                    : scanFirstLineQuoteFlags(bufAddr, bomLen, sampleLen, (byte) '\t', false);
             final boolean isCandidateQuotes = candidateDelim != '\t'
-                    || ((scanFirstLineQuoteFlags(bufAddr, bomLen, sampleLen, (byte) '\t', false) & (HEADER_FLAG_MALFORMED | FLAG_HAS_QUOTED)) == FLAG_HAS_QUOTED);
+                    || ((candidateQuoteFlags & (HEADER_FLAG_MALFORMED | FLAG_HAS_QUOTED)) == FLAG_HAS_QUOTED);
             final boolean hasCompleteSampleRow = isFullFile
                     || CsvNativeDecoder.findFirstUnquotedNewline(
                     bufAddr + bomLen,
@@ -236,6 +240,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 finalDelim = candidateDelim;
                 hasResolvedHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
                 hasResolvedQuotes = isCandidateQuotes;
+                detectUnexpectedQuotes = !hasResolvedQuotes && (candidateQuoteFlags & HEADER_FLAG_MALFORMED) == 0;
                 if (hasResolvedHeader && hasResolvedQuotes
                         && hasMalformedHeaderQuote(bufAddr, bomLen, sampleLen, explicitDelim)) {
                     throw SqlException.$(argPos.getQuick(0), "unterminated quoted field in CSV header");
@@ -285,6 +290,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 finalDelim = sniffed.delimiter();
                 hasResolvedHeader = sniffed.hasHeader();
                 hasResolvedQuotes = sniffed.hasQuotes();
+                detectUnexpectedQuotes = sniffed.detectUnexpectedQuotes();
                 finalDataStart = sniffed.dataStartOffset();
                 finalEstimatedRowBytes = sniffed.estimatedRowBytes();
                 if (hasResolvedHeader && hasResolvedQuotes
@@ -302,6 +308,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     finalDelim,
                     hasResolvedHeader,
                     hasResolvedQuotes,
+                    detectUnexpectedQuotes,
                     finalDataStart,
                     finalEstimatedRowBytes
             ));
@@ -624,6 +631,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 delim,
                 hasHeader,
                 hasQuotes,
+                false,
                 dataStartOffset,
                 64
         ));

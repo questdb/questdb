@@ -44,6 +44,7 @@ public class TypesAndInsert extends AbstractSelfReturningObject<TypesAndInsert> 
     private final LongList pgOutParameterTypes = new LongList();
     private boolean closing;
     private InsertOperation insert;
+    private int refCount = 1;
     private String sqlTag;
     private short sqlType;
 
@@ -51,15 +52,27 @@ public class TypesAndInsert extends AbstractSelfReturningObject<TypesAndInsert> 
         super(parentPool);
     }
 
+    public TypesAndInsert acquire() {
+        assert refCount > 0 && !closing : "acquiring released TypesAndInsert [refCount=" + refCount + ']';
+        refCount++;
+        return this;
+    }
+
     @Override
     public void close() {
         if (!closing) {
+            if (--refCount > 0) {
+                return;
+            }
+            assert refCount == 0 : "TypesAndInsert closed more times than acquired [refCount=" + refCount + ']';
             closing = true;
-            super.close();
             insert = Misc.free(insert);
             pgInParameterTypeOIDs.clear();
             pgOutParameterTypes.clear();
-            Misc.free(insert);
+            sqlTag = null;
+            sqlType = 0;
+            refCount = 1;
+            super.close();
             closing = false;
         }
     }
@@ -85,6 +98,10 @@ public class TypesAndInsert extends AbstractSelfReturningObject<TypesAndInsert> 
         return sqlType;
     }
 
+    public boolean isShared() {
+        return refCount > 1;
+    }
+
     public void of(
             InsertOperation insert,
             short sqlType,
@@ -92,10 +109,13 @@ public class TypesAndInsert extends AbstractSelfReturningObject<TypesAndInsert> 
             @Transient IntList pgInParameterTypeOIDs,
             @Transient LongList pgOutParameterTypes
     ) {
+        assert refCount == 1 : "mutating shared TypesAndInsert [refCount=" + refCount + ']';
         this.insert = insert;
         this.sqlType = sqlType;
         this.sqlTag = sqlTag;
+        this.pgInParameterTypeOIDs.clear();
         this.pgInParameterTypeOIDs.addAll(pgInParameterTypeOIDs);
+        this.pgOutParameterTypes.clear();
         this.pgOutParameterTypes.addAll(pgOutParameterTypes);
     }
 }

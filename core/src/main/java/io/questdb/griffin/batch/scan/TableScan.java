@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
@@ -68,6 +69,7 @@ import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.vm.NullMemoryCMR;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryPendingException;
@@ -525,6 +527,168 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public TableScan getFrameScan() {
         return this;
+    }
+
+    /**
+     * Evaluates {@code sampler} on up to {@code maxSlices} evenly spaced native row slices
+     * (each up to {@code sliceRows} rows) without advancing this scan's cursor state.
+     * Returns the total number of sampled rows, or 0 if the scan cannot be sampled in place.
+     */
+    public long sampleNativeSlices(
+            IntHashSet readColumns,
+            int maxSlices,
+            int sliceRows,
+            NativeSliceSampler sampler
+    ) {
+        if (!(openCursor instanceof TablePageFrameCursor tc)
+                || tc.hasIntervalFilter()
+                || liveView != null
+                || isCountOnly
+                || columnIndexes == null
+                || columnSizeShifts == null
+                || maxSlices <= 0
+                || sliceRows <= 0) {
+            return 0;
+        }
+        final TableReader reader = tc.getTableReader();
+        if (reader == null) {
+            return 0;
+        }
+        final int partCount = reader.getPartitionCount();
+        long totalRows = 0;
+        long nativeRows = 0;
+        for (int p = 0; p < partCount; p++) {
+            final long rows = reader.getPartitionRowCountFromMetadata(p);
+            if (rows > 0) {
+                totalRows += rows;
+                if (reader.getPartitionFormat(p) == PartitionFormat.NATIVE) {
+                    nativeRows += rows;
+                }
+            }
+        }
+        if (nativeRows <= 0 || nativeRows < (totalRows >>> 1)) {
+            return 0;
+        }
+        final int slices = (int) Math.min(maxSlices, Math.max(1L, nativeRows / sliceRows));
+        final int colCount = metadata.getColumnCount();
+        final BatchView batch = new BatchView(colCount);
+        long sampled = 0;
+        int curPart = 0;
+        long curNativeOffset = 0;
+        for (int s = 0; s < slices; s++) {
+            final long targetOffset = (long) (((s + 0.5) * nativeRows) / slices);
+            while (curPart < partCount) {
+                if (reader.getPartitionFormat(curPart) == PartitionFormat.NATIVE) {
+                    final long pRows = reader.getPartitionRowCountFromMetadata(curPart);
+                    if (pRows > 0) {
+                        if (targetOffset < curNativeOffset + pRows) {
+                            break;
+                        }
+                        curNativeOffset += pRows;
+                    }
+                }
+                curPart++;
+            }
+            if (curPart >= partCount) {
+                break;
+            }
+            final long partRows = reader.openPartition(curPart);
+            if (partRows <= 0) {
+                continue;
+            }
+            final long localRow = Math.min(partRows - 1, Math.max(0L, targetOffset - curNativeOffset));
+            long sliceLo = Math.max(0L, localRow - (sliceRows >>> 1));
+            final long sliceHi = Math.min(partRows, sliceLo + sliceRows);
+            final int base = reader.getColumnBase(curPart);
+            for (int i = 0; i < colCount; i++) {
+                if (!readColumns.contains(i)) {
+                    continue;
+                }
+                final int colIdx = columnIndexes.getQuick(i);
+                final int primaryIdx = TableReader.getPrimaryColumnIndex(base, colIdx);
+                final MemoryR colMem = reader.getColumn(primaryIdx);
+                if (!(colMem instanceof NullMemoryCMR)) {
+                    final long top = reader.getColumnTop(base, colIdx);
+                    if (top > sliceLo && top < sliceHi) {
+                        sliceLo = top;
+                    }
+                }
+            }
+            if (sliceHi <= sliceLo) {
+                continue;
+            }
+            boolean isSliceValid = true;
+            for (int i = 0; i < colCount; i++) {
+                final ColumnView view = batch.getColumn(i);
+                if (!readColumns.contains(i)) {
+                    view.ofUnread();
+                    continue;
+                }
+                final int colIdx = columnIndexes.getQuick(i);
+                final int primaryIdx = TableReader.getPrimaryColumnIndex(base, colIdx);
+                final MemoryR colMem = reader.getColumn(primaryIdx);
+                final int colType = metadata.getColumnType(i);
+                final long top = colMem instanceof NullMemoryCMR
+                        ? sliceHi
+                        : reader.getColumnTop(base, colIdx);
+                final long loAdj = sliceLo - top;
+                final long hiAdj = sliceHi - top;
+                if (hiAdj <= 0) {
+                    view.ofAbsent();
+                    continue;
+                }
+                final int sh = columnSizeShifts.getQuick(i);
+                if (sh > -1) {
+                    final long address = colMem.getPageAddress(0);
+                    if (address == 0) {
+                        isSliceValid = false;
+                        break;
+                    }
+                    final long offset = loAdj << sh;
+                    final long size = (hiAdj - loAdj) << sh;
+                    final SymbolTable symbolTable = ColumnType.isSymbol(colType) ? openCursor.getSymbolTable(i) : null;
+                    view.of(ColumnView.LAYOUT_FIXED, address + offset, size, 0, 0, symbolTable);
+                    view.isNativePage = true;
+                    view.mapIdentity(0, 1);
+                } else {
+                    final MemoryR auxCol = reader.getColumn(primaryIdx + 1);
+                    if (auxCol instanceof NullMemoryCMR) {
+                        view.ofAbsent();
+                        continue;
+                    }
+                    final long auxAddress = auxCol.getPageAddress(0);
+                    if (auxAddress == 0) {
+                        isSliceValid = false;
+                        break;
+                    }
+                    final ColumnTypeDriver driver = ColumnType.getDriver(colType);
+                    final long auxOffsetLo = driver.getAuxVectorOffset(loAdj);
+                    final long auxOffsetHi = driver.getAuxVectorOffset(hiAdj);
+                    final long dataSize = driver.getDataVectorSizeAt(auxAddress, hiAdj - 1);
+                    final long dataAddress = dataSize > 0 ? colMem.getPageAddress(0) : 0;
+                    if (dataSize > 0 && dataAddress == 0) {
+                        isSliceValid = false;
+                        break;
+                    }
+                    view.of(ColumnView.layoutOf(colType, false), dataAddress, dataSize, auxAddress + auxOffsetLo, auxOffsetHi - auxOffsetLo, null);
+                    view.isNativePage = true;
+                    view.mapIdentity(0, 1);
+                }
+            }
+            if (!isSliceValid) {
+                continue;
+            }
+            final int rows = (int) (sliceHi - sliceLo);
+            batch.setRowCount(rows);
+            sampler.onSlice(batch);
+            sampled += rows;
+        }
+        return sampled;
+    }
+
+    @FunctionalInterface
+    public interface NativeSliceSampler {
+        void onSlice(BatchView batch);
     }
 
     @Override

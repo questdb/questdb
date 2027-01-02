@@ -51,6 +51,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     public final static String LOCKED = "pool is locked";
     public final static String NO_LOCK_REASON = "unknown";
     public final static String POOL_SIZE = "pool size exceeded";
+    private static final long DISPOSING = -2L;
     private static final long LOCK_OWNER = Unsafe.getFieldOffset(Entry.class, "lockOwner");
     private static final int NEXT_ALLOCATED = 1;
     private static final int NEXT_LOCKED = 2;
@@ -124,7 +125,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             for (int i = 0; i < segmentSize; i++) {
                 final long owner = Unsafe.arrayGetVolatile(e.allocations, i);
                 // same thread, don't need to order reads
-                if (owner != UNALLOCATED && (owner != thread || e.getTenant(i) != null)) {
+                if (owner != UNALLOCATED && owner != DISPOSING && (owner != thread || e.getTenant(i) != null)) {
                     sink.add(owner);
                 }
             }
@@ -604,14 +605,15 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         final int index = tenant.getIndex();
         final long owner = Unsafe.arrayGetVolatile(e.allocations, index);
 
-        if (owner != UNALLOCATED) {
+        if (owner != UNALLOCATED && owner != DISPOSING && e.getTenant(index) == tenant
+                && Unsafe.cas(e.allocations, index, owner, DISPOSING)) {
             LOG.debug().$("table is expelled [table=").$(tableToken)
                     .$(", at=").$(e.index).$(':').$(index)
                     .$(", thread=").$(thread)
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_OUT_OF_POOL_CLOSE, e.index, index);
             e.assignTenant(index, null);
-            Unsafe.cas(e.allocations, index, owner, UNALLOCATED);
+            Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
         }
     }
 
@@ -748,7 +750,14 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         final int index = tenant.getIndex();
         final long owner = Unsafe.arrayGetVolatile(e.allocations, index);
 
-        if (owner != UNALLOCATED) {
+        if (owner != UNALLOCATED && owner != DISPOSING) {
+            if (e.getTenant(index) != tenant) {
+                if (isClosed()) {
+                    return false;
+                }
+                throw CairoException.critical(0).put("double close [table=").put(tableToken)
+                        .put(", index=").put(index).put(']');
+            }
             // Check if entry is being locked or dropped by checking the first entry's lockOwner
             LOG.debug().$("table is back [table=").$(tableToken)
                     .$(", at=").$(e.index).$(':').$(index)
@@ -756,16 +765,29 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_RETURN, e.index, index);
 
-            // Fast path: if already dropped or declined by pool policy, dispose while we still hold
-            // exclusive ownership of the slot so no concurrent get0() can borrow it first.
+            // Fast path: if already dropped or declined by pool policy, claim disposal ownership
+            // via CAS before clearing the slot so a racing double-close cannot clobber another holder.
             if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
+                if (!Unsafe.cas(e.allocations, index, owner, DISPOSING)) {
+                    if (isClosed()) {
+                        return false;
+                    }
+                    throw CairoException.critical(0).put("double close [table=").put(tableToken)
+                            .put(", index=").put(index).put(']');
+                }
                 disposeOnReturn(e, index, tenant, tableToken);
                 return false;
             }
 
-            // release the entry for anyone to pick up
+            // release the entry for anyone to pick up, verifying the slot owner did not change
             e.releaseOrAcquireTimes[index] = clock.getTicks();
-            Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+            if (!Unsafe.cas(e.allocations, index, owner, UNALLOCATED)) {
+                if (isClosed()) {
+                    return false;
+                }
+                throw CairoException.critical(0).put("double close [table=").put(tableToken)
+                        .put(", index=").put(index).put(']');
+            }
             VarHandle.fullFence();
             if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
                 // Table was dropped or pool policy flipped concurrently (e.g. node demoted to replica)

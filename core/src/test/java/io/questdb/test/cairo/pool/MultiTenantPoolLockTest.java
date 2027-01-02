@@ -170,6 +170,44 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDoubleReturnToPoolThrowsAndPreservesReusedSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant first = pool.get(TOKEN);
+                // First close returns the tenant to the pool cleanly.
+                first.close();
+
+                // Second close of the already-returned idle tenant must fail with double close
+                // and leave the slot intact.
+                try {
+                    first.close();
+                    Assert.fail("expected double close error");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "double close");
+                }
+
+                // Re-acquiring gets the pooled slot, and replacing/expelling an unpoolable tenant
+                // must reject a stale return from the old instance without clobbering the new holder.
+                pool.setPoolable(false);
+                final TestTenant unpoolable = pool.get(TOKEN);
+                unpoolable.close();
+                Assert.assertTrue(unpoolable.isClosed);
+                Assert.assertEquals(1, unpoolable.closeCount.get());
+
+                pool.setPoolable(true);
+                final TestTenant replacement = pool.get(TOKEN);
+                Assert.assertNotSame(unpoolable, replacement);
+                // Returning the stale expelled instance directly must NOT release replacement's slot.
+                Assert.assertFalse(pool.returnTenant(unpoolable));
+                Assert.assertEquals(1, pool.getBusyCount());
+                replacement.close();
+                Assert.assertEquals(0, pool.getBusyCount());
+                assertEverySlotFree(pool);
+            }
+        });
+    }
+
+    @Test
     public void testLockThatThrowsLeavesEntryUnlocked() throws Exception {
         // The second idle tenant fails to close inside lock(): the lock throws, hands back the two slots it took and
         // unlocks the entry. The tenant that failed to close leaves its slot, and the one past it stays pooled.

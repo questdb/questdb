@@ -134,6 +134,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
         this.fieldMax = -1;
         this.inQuote = false;
         this.delayedOutQuote = false;
+        this.lastQuotePos = -1;
         this.lineCount = 0;
         this.lineRollBufCur = lineRollBufPtr;
         this.useLineRollBuf = false;

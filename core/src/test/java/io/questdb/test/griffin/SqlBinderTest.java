@@ -1188,6 +1188,160 @@ public class SqlBinderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowAliasCollidingWithHiddenAggregateNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_win_alias (k INT, v INT, s STRING)");
+            execute("""
+                    INSERT INTO t_win_alias VALUES
+                        (1, 10, 'a'),
+                        (1, 20, 'b'),
+                        (2, 30, 'c'),
+                        (3, 40, 'd'),
+                        (3, 50, 'e'),
+                        (3, 60, 'f')
+                    """);
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(qe);
+
+                    // Explicit alias "count" on a window over aggregate count(*) must resolve to the window, not hidden count(*).
+                    assertQuery("""
+                            SELECT k, sum(count(*)) OVER (ORDER BY k) AS count, count * 10 AS scaled
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tcount\tscaled
+                                    1\t2.0\t20.0
+                                    2\t3.0\t30.0
+                                    3\t6.0\t60.0
+                                    """);
+
+                    // Explicit alias "sum" referenced in a later SELECT item and ORDER BY -sum LIMIT 1.
+                    assertQuery("""
+                            SELECT k, sum(sum(v)) OVER (ORDER BY k) AS sum, sum + 1 AS plus1
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY -sum
+                            LIMIT 1
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tplus1
+                                    3\t210.0\t211.0
+                                    """);
+
+                    // SELECT DISTINCT with window alias "sum" referenced in ORDER BY.
+                    assertQuery("""
+                            SELECT DISTINCT k, sum(sum(v)) OVER (ORDER BY k) AS sum
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY -sum
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum
+                                    3\t210.0
+                                    2\t60.0
+                                    1\t30.0
+                                    """);
+
+                    // Unaliased window expression whose implicit name ("sum") collides with inner aggregate sum(v).
+                    assertQuery("""
+                            SELECT k, sum(sum(v)) OVER (ORDER BY k), sum * 2 AS doubled
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tdoubled
+                                    1\t30.0\t60.0
+                                    2\t60.0\t120.0
+                                    3\t210.0\t420.0
+                                    """);
+
+                    // Window alias "max" referenced inside another expression.
+                    assertQuery("""
+                            SELECT k, max(sum(v)) OVER (ORDER BY k) AS max, max + 5 AS shifted
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tmax\tshifted
+                                    1\t30\t35
+                                    2\t30\t35
+                                    3\t150\t155
+                                    """);
+
+                    // Percentage over window-of-aggregate aliased as "count" referenced by later SELECT item.
+                    assertQuery("""
+                            SELECT k, count(*) * 100.0 / sum(count(*)) OVER () AS count, round(count) AS pct
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tcount\tpct
+                                    1\t33.333333333333336\t33.0
+                                    2\t16.666666666666668\t17.0
+                                    3\t50.0\t50.0
+                                    """);
+
+                    // Non-window expression over aggregate aliased as "sum" alongside a window over aggregate.
+                    assertQuery("""
+                            SELECT k, sum(v) * 10 AS sum, sum + 1 AS next_sum, rank() OVER (ORDER BY sum(v)) AS r
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tnext_sum\tr
+                                    1\t300\t301\t1
+                                    2\t300\t301\t1
+                                    3\t1500\t1501\t3
+                                    """);
+
+                    if (qe == QueryEngine.BATCH) {
+                        // Scalar subquery over aggregate aliased as "sum" alongside a window over aggregate.
+                        assertQuery("""
+                                SELECT k, sum(v) * (SELECT max(k) FROM t_win_alias) AS sum, sum + 1 AS next_sum, rank() OVER (ORDER BY sum(v)) AS r
+                                FROM t_win_alias
+                                GROUP BY k
+                                ORDER BY k
+                                """)
+                                .noLeakCheck()
+                                .sizeMayVary()
+                                .returns("""
+                                        k\tsum\tnext_sum\tr
+                                        1\t90\t91\t1
+                                        2\t90\t91\t1
+                                        3\t450\t451\t3
+                                        """);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
     private static String cteChain(int length) {
         final StringBuilder sql = new StringBuilder("WITH t0 AS (SELECT x FROM long_sequence(1))");
         for (int i = 1; i <= length; i++) {

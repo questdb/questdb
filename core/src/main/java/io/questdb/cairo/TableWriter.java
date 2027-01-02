@@ -2580,7 +2580,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 return false;
             }
         }
-        if (engine.getDependentViewGraph().hasDependentViews(
+        if (engine.hasUnmonitoredViews()
+                || engine.getDependentViewGraph().hasDependentViews(
                 tableToken,
                 engine.getMatViewStateStore(),
                 engine.getLiveViewRegistry()

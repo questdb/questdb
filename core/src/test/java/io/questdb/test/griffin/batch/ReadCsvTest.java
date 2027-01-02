@@ -1640,6 +1640,81 @@ public class ReadCsvTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateQuotedFieldsPastSniffWindowAndMixedQuoteFiles() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. TSV with >256 KiB of plain rows followed by multiline and escaped quoted fields:
+            //    must reject cleanly instead of splitting the multiline field into extra rows.
+            final StringBuilder tsvPad = new StringBuilder(360 * 1024);
+            for (int i = 0; i < 20_000; i++) {
+                tsvPad.append(i).append("\tplain_value_").append(i).append('\n');
+            }
+            writeCsv("late_multi.tsv", tsvPad + "20000\t\"a\n20001\tb\"\n20002\t\"He said \"\"hi\"\"\"\n");
+            assertExecutionFailsAllModes(
+                    "SELECT count(*) FROM read_csv('late_multi.tsv', '\\t', false)",
+                    "unexpected quoted field"
+            );
+
+            // 2. TSV with >256 KiB of plain rows followed by a quoted field with an embedded tab.
+            writeCsv("late_delim.tsv", tsvPad + "20000\t\"a\tb\"\n");
+            assertExecutionFailsAllModes(
+                    "SELECT count(*) FROM read_csv('late_delim.tsv', '\\t', false)",
+                    "unexpected quoted field"
+            );
+
+            // 3. Comma CSV with >256 KiB of plain rows followed by multiline and escaped quoted fields:
+            //    non-TSV defaults to quoted mode and parses all 20,002 rows accurately.
+            final StringBuilder csvPad = new StringBuilder(360 * 1024);
+            for (int i = 0; i < 20_000; i++) {
+                csvPad.append(i).append(",plain_value_").append(i).append('\n');
+            }
+            writeCsv("late_multi.csv", csvPad + "20000,\"a\n20001,b\"\n20002,\"He said \"\"hi\"\"\"\n");
+            assertAllModesExact(
+                    "SELECT count(*) c FROM read_csv('late_multi.csv', ',', false)",
+                    "c\n20002\n"
+            );
+
+            // 4. Comma CSV with an early stray quote (5" pipe) in the first 256 KiB and quoted fields past 256 KiB:
+            //    must reject cleanly instead of splitting the late quoted record.
+            final StringBuilder strayCsvPad = new StringBuilder(360 * 1024);
+            strayCsvPad.append("0,5\" pipe\n");
+            for (int i = 1; i < 20_000; i++) {
+                strayCsvPad.append(i).append(",plain_value_").append(i).append('\n');
+            }
+            writeCsv("stray_late.csv", strayCsvPad + "20000,\"a\n20001,b\"\n20002,\"He said \"\"hi\"\"\"\n");
+            assertExecutionFailsAllModes(
+                    "SELECT count(*) FROM read_csv('stray_late.csv', ',', false)",
+                    "unexpected quoted field"
+            );
+
+            // 5. TSV mixing an early stray quote and an in-sample structural multiline quoted field:
+            //    sniffer must not drop quote mode and split the multiline row into extra rows.
+            final StringBuilder tsvMixed = new StringBuilder();
+            tsvMixed.append("0\t5\" pipe\n");
+            for (int i = 1; i < 300; i++) {
+                tsvMixed.append(i).append("\tplain_value_").append(i).append('\n');
+            }
+            tsvMixed.append("300\t\"a\n301\tb\"\n302\t\"He said \"\"hi\"\"\"\n");
+            writeCsv("tsv_mixed_structural.tsv", tsvMixed.toString());
+            assertExecutionFailsAllModes(
+                    "SELECT count(*) FROM read_csv('tsv_mixed_structural.tsv', '\\t', false)",
+                    "malformed quoted field"
+            );
+
+            // 6. TSV with first quoted field past row 256 (within 256 KiB sample) parses accurately.
+            final StringBuilder midTsv = new StringBuilder();
+            for (int i = 0; i < 300; i++) {
+                midTsv.append(i).append("\tplain_value_").append(i).append('\n');
+            }
+            midTsv.append("300\t\"a\n301\tb\"\n302\t\"He said \"\"hi\"\"\"\n");
+            writeCsv("mid_tsv.tsv", midTsv.toString());
+            assertAllModesExact(
+                    "SELECT count(*) c FROM read_csv('mid_tsv.tsv', '\\t', false)",
+                    "c\n302\n"
+            );
+        });
+    }
+
+    @Test
     public void testLargeMultiWindowStreamingParallelOomAndCancellation() throws Exception {
         assertMemoryLeak(() -> {
             // > 5 MiB CSV with multiline quoted fields crossing the 4 MiB boundary, quoted bare CR,
