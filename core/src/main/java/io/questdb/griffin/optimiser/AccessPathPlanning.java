@@ -375,6 +375,24 @@ final class AccessPathPlanning implements Mutable {
         return true;
     }
 
+    private static boolean isSameProjectedOffsetChain(BoundExpression left, BoundExpression right) {
+        while (left instanceof FunctionExpression l && right instanceof FunctionExpression r) {
+            final TimestampOffsetFunctionFactory leftLayout = TimestampOffsetFunctionFactory.of(l);
+            final TimestampOffsetFunctionFactory rightLayout = TimestampOffsetFunctionFactory.of(r);
+            assert leftLayout != null && rightLayout != null && l.isProjectedOffset() && r.isProjectedOffset()
+                    : "projected offset of a call that declares no timestamp offset";
+            if (((ConstantExpression) l.argumentAt(leftLayout.getOffsetUnitIndex())).getLongValue()
+                    != ((ConstantExpression) r.argumentAt(rightLayout.getOffsetUnitIndex())).getLongValue()
+                    || ((ConstantExpression) l.argumentAt(leftLayout.getOffsetStrideIndex())).getLongValue()
+                    != ((ConstantExpression) r.argumentAt(rightLayout.getOffsetStrideIndex())).getLongValue()) {
+                return false;
+            }
+            left = l.argumentAt(leftLayout.getOffsetTimestampIndex());
+            right = r.argumentAt(rightLayout.getOffsetTimestampIndex());
+        }
+        return left instanceof ColumnExpression && right instanceof ColumnExpression;
+    }
+
     private static BoundExpression unwrapProjectedOffset(BoundExpression expression) {
         while (expression instanceof FunctionExpression call && call.isProjectedOffset()) {
             final TimestampOffsetFunctionFactory layout = TimestampOffsetFunctionFactory.of(call);
@@ -519,7 +537,7 @@ final class AccessPathPlanning implements Mutable {
         if (!isNegated
                 && leftUnwrapped instanceof ColumnExpression l && rightUnwrapped instanceof ColumnExpression r
                 && isAdvisoryTimestampColumn(l) && isAdvisoryTimestampColumn(r)) {
-            if ((op == ComparisonOperator.NOT_EQUAL
+            if ((op == ComparisonOperator.NOT_EQUAL && isSameProjectedOffsetChain(left, right)
                     || left == leftUnwrapped && right == rightUnwrapped
                     && (op == ComparisonOperator.LESS || op == ComparisonOperator.GREATER))
                     && isAdvisorySafe(conjunct)) {
@@ -1407,7 +1425,8 @@ final class AccessPathPlanning implements Mutable {
                 hasPendingOuterLatestByLowerBound = hasOuterLatestByLowerBound;
                 walk(project.getChild(), operatorPlanning.requiresInputTimestamp(project, 0, isTimestampRequired));
             }
-            case LatestByPlan latest -> walkLatestBy(latest, outerLatestByPredicate, hasOuterLatestByLowerBound, isTimestampRequired);
+            case LatestByPlan latest ->
+                    walkLatestBy(latest, outerLatestByPredicate, hasOuterLatestByLowerBound, isTimestampRequired);
             case AggregatePlan aggregate -> walkAggregate(aggregate, isTimestampRequired);
             case DomainReadPlan read -> walk(read.getProducer(), false);
             case JoinPlan join -> walkJoin(join, isTimestampRequired);
