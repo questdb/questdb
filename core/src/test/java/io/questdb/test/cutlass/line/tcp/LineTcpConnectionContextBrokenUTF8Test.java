@@ -116,6 +116,27 @@ public class LineTcpConnectionContextBrokenUTF8Test extends BaseLineTcpContextTe
     }
 
     @Test
+    public void testMalformedUtf8SymbolNonWalIsRejected() throws Exception {
+        final String table = "malformedUtf8SymbolNonWal";
+        runInContext(() -> {
+            execute("CREATE TABLE " + table + " (value SYMBOL, x LONG, timestamp TIMESTAMP) " +
+                    "TIMESTAMP(timestamp) PARTITION BY DAY BYPASS WAL");
+            recvBuffer = table + ",value=1" + (char) 0xC3 + " x=1i 1465839830100400200\n" +
+                    table + ",value=ok x=2i 1465839830100400300\n";
+            handleContextIO0();
+            closeContext();
+
+            assertQuery("SELECT value, x FROM " + table + " ORDER BY timestamp")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            value\tx
+                            ok\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testMalformedUtf8SymbolLeavesWriterHealthy() throws Exception {
         final String table = "malformedUtf8SymbolLifecycle";
         assertMalformedUtf8LeavesWriterHealthy(

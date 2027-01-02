@@ -382,8 +382,7 @@ public class JsonExtractFunction implements BinaryFunction {
         }
         assert stateA.destUtf16Sink != null;
         stateA.destUtf16Sink.clear();
-        Utf8s.utf8ToUtf16(utf8seq, stateA.destUtf16Sink);
-        return stateA.destUtf16Sink;
+        return Utf8s.utf8ToUtf16(utf8seq, stateA.destUtf16Sink) ? stateA.destUtf16Sink : null;
     }
 
     @Override
@@ -398,8 +397,7 @@ public class JsonExtractFunction implements BinaryFunction {
         assert stateB != null;
         assert stateB.destUtf16Sink != null;
         stateB.destUtf16Sink.clear();
-        Utf8s.utf8ToUtf16(utf8seq, stateB.destUtf16Sink);
-        return stateB.destUtf16Sink;
+        return Utf8s.utf8ToUtf16(utf8seq, stateB.destUtf16Sink) ? stateB.destUtf16Sink : null;
     }
 
     @Override

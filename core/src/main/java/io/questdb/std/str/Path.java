@@ -25,6 +25,7 @@
 package io.questdb.std.str;
 
 import io.questdb.ParanoiaState;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
@@ -497,7 +498,14 @@ public class Path implements Utf8Sink, DirectUtf8Sequence, Closeable {
     }
 
     public void toSink(Utf16Sink sink) {
-        Utf8s.utf8ToUtf16(headPtr, tailPtr, sink);
+        if (sink instanceof StringSink ss) {
+            Utf8s.utf8ToUtf16OrPutSafe(headPtr, tailPtr, ss);
+        } else if (!Utf8s.utf8ToUtf16(headPtr, tailPtr, sink)) {
+            throw CairoException.malformedUtf8()
+                    .put("cannot convert invalid UTF-8 path to UTF-16 [path=")
+                    .putSafe(headPtr, tailPtr)
+                    .put(']');
+        }
     }
 
     @Override

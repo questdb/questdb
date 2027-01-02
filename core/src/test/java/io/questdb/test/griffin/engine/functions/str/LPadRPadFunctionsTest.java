@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin.engine.functions.str;
 
+import io.questdb.cairo.TableWriter;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -120,6 +122,51 @@ public class LPadRPadFunctionsTest extends AbstractCairoTest {
                         defdefz\tzdefdef
                         defdefx\txdefdef
                         """);
+    }
+
+    @Test
+    public void testMalformedUtf8ReturnsNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (vc VARCHAR, fill VARCHAR)");
+            try (TableWriter w = newOffPoolWriter("t")) {
+                final Utf8String badStr = new Utf8String(new byte[]{'a', (byte) 0xE9}, false);
+                final Utf8String badFill = new Utf8String(new byte[]{'*', (byte) 0xE9}, false);
+
+                TableWriter.Row r = w.newRow();
+                r.putVarchar(0, badStr);
+                r.putVarchar(1, new Utf8String("."));
+                r.append();
+
+                r = w.newRow();
+                r.putVarchar(0, new Utf8String("ab"));
+                r.putVarchar(1, badFill);
+                r.append();
+
+                w.commit();
+            }
+
+            assertQuery("""
+                    SELECT
+                        lpad(vc, 5) l2_pad,
+                        rpad(vc, 5) r2_pad,
+                        lpad(vc, 1) l2_trim,
+                        rpad(vc, 1) r2_trim,
+                        lpad(vc, 5, '.'::VARCHAR) l3_cf,
+                        rpad(vc, 5, '.'::VARCHAR) r3_cf,
+                        lpad('ab'::VARCHAR, 5, fill) l3_cs,
+                        rpad('ab'::VARCHAR, 5, fill) r3_cs,
+                        lpad(vc, 5, fill) l3_vv,
+                        rpad(vc, 5, fill) r3_vv
+                    FROM t
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            l2_pad\tr2_pad\tl2_trim\tr2_trim\tl3_cf\tr3_cf\tl3_cs\tr3_cs\tl3_vv\tr3_vv
+                            \t\t\t\t\t\t...ab\tab...\t\t
+                               ab\tab   \ta\tb\t...ab\tab...\t\t\t\t
+                            """);
+        });
     }
 
     @Test

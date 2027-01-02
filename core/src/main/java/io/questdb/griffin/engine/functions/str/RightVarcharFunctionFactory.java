@@ -158,7 +158,8 @@ public class RightVarcharFunctionFactory implements FunctionFactory {
                 }
                 final int charLo = getCharPos(len);
                 sink.clear();
-                Utf8s.strCpy(value, charLo, len, sink);
+                final int copied = Utf8s.strCpy(value, charLo, len, sink);
+                assert copied >= 0;
                 return sink;
             }
             return null;
@@ -218,7 +219,8 @@ public class RightVarcharFunctionFactory implements FunctionFactory {
                 }
                 final int charLo = getCharPos(len, count);
                 sink.clear();
-                Utf8s.strCpy(value, charLo, len, sink);
+                final int copied = Utf8s.strCpy(value, charLo, len, sink);
+                assert copied >= 0;
                 return sink;
             }
             return null;

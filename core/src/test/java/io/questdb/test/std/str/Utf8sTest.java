@@ -28,7 +28,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.cutlass.http.client.Fragment;
+import io.questdb.cutlass.http.client.Response;
 import io.questdb.griffin.engine.functions.str.TrimType;
+import io.questdb.log.LogRecordUtf8Sink;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
@@ -41,6 +44,7 @@ import io.questdb.std.Os;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.DirectUtf16Sink;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
@@ -3217,6 +3221,224 @@ public class Utf8sTest {
         Assert.assertEquals(inputString, Utf8s.stringFromUtf8Bytes(utf8Sink.lo(), utf8Sink.hi()));
 
         Assert.assertEquals(inputString, utf8Sink.toString());
+    }
+
+    @Test
+    public void testCopyValidUtf8Bytes() {
+        final Utf8StringSink out = new Utf8StringSink();
+
+        // ASCII fast path
+        final Utf8String ascii = new Utf8String("/ctx/index.html");
+        Assert.assertTrue(Utf8s.copyValidUtf8Bytes(ascii, 4, ascii.size(), out));
+        TestUtils.assertEquals("/index.html", out);
+
+        // Empty slice
+        out.clear();
+        Assert.assertTrue(Utf8s.copyValidUtf8Bytes(ascii, 4, 4, out));
+        Assert.assertEquals(0, out.size());
+
+        // Non-ASCII prefix sliced by byte offset (2-byte, 3-byte, and 4-byte UTF-8)
+        final Utf8String prefix = new Utf8String("/caf\u00e9");
+        final Utf8String full = new Utf8String("/caf\u00e9/\u65e5\u672c\u8a9e/\ud83d\ude80.html");
+        out.clear();
+        Assert.assertTrue(Utf8s.copyValidUtf8Bytes(full, prefix.size(), full.size(), out));
+        TestUtils.assertEquals("/\u65e5\u672c\u8a9e/\ud83d\ude80.html", out);
+
+        // Multi-byte character truncated at byteHi must be rejected
+        out.clear();
+        Assert.assertFalse(Utf8s.copyValidUtf8Bytes(full, prefix.size(), prefix.size() + 2, out));
+
+        // Invalid UTF-8 trailing byte must be rejected
+        final Utf8String malformed = new Utf8String(new byte[]{'/', 'a', (byte) 0xE9, 'b'}, false);
+        out.clear();
+        Assert.assertFalse(Utf8s.copyValidUtf8Bytes(malformed, 0, malformed.size(), out));
+    }
+
+    @Test
+    public void testLogRecordUtf8SinkToSinkUtf16() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long mem = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
+            try (DirectUtf16Sink directSink = new DirectUtf16Sink(32)) {
+                final LogRecordUtf8Sink logSink = new LogRecordUtf8Sink(mem, 64);
+                logSink.put("hello \u00e9");
+
+                final StringSink ss = new StringSink();
+                logSink.toSink(ss);
+                TestUtils.assertEquals("hello \u00e9", ss);
+
+                logSink.toSink(directSink);
+                TestUtils.assertEquals("hello \u00e9", directSink);
+
+                // Inject a raw invalid byte and verify StringSink escapes while DirectUtf16Sink throws.
+                logSink.clear();
+                logSink.putAscii("ab").put((byte) 0xE9);
+
+                ss.clear();
+                logSink.toSink(ss);
+                TestUtils.assertEquals("ab\\xE9", ss);
+
+                directSink.clear();
+                try {
+                    logSink.toSink(directSink);
+                    Assert.fail("expected CairoException for malformed UTF-8 in DirectUtf16Sink");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+                }
+            } finally {
+                Unsafe.free(mem, 64, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPathToSinkMalformedUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Path p = new Path(); DirectUtf16Sink directSink = new DirectUtf16Sink(32)) {
+                p.of("/tmp/ok");
+                final StringSink ss = new StringSink();
+                p.toSink(ss);
+                TestUtils.assertEquals("/tmp/ok", ss);
+
+                p.toSink(directSink);
+                TestUtils.assertEquals("/tmp/ok", directSink);
+
+                p.put((byte) 0xE9);
+                ss.clear();
+                p.toSink(ss);
+                TestUtils.assertEquals("/tmp/ok\\xE9", ss);
+
+                directSink.clear();
+                try {
+                    p.toSink(directSink);
+                    Assert.fail("expected CairoException for malformed UTF-8 path into DirectUtf16Sink");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testResponseCopyTextToUtf16RejectsMalformedUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[] ok = "ok \u00e9".getBytes(StandardCharsets.UTF_8);
+            final byte[] bad = new byte[]{'o', 'k', (byte) 0xE9};
+            final long mem = Unsafe.malloc(Math.max(ok.length, bad.length), MemoryTag.NATIVE_DEFAULT);
+            try {
+                final long okEnd = copyBytes(mem, ok);
+                final Response okResp = singleFragmentResponse(mem, okEnd);
+                final StringSink okSink = new StringSink();
+                okResp.copyTextTo(okSink);
+                TestUtils.assertEquals("ok \u00e9", okSink);
+
+                final long badEnd = copyBytes(mem, bad);
+                final Response badResp = singleFragmentResponse(mem, badEnd);
+                try {
+                    badResp.copyTextTo(new StringSink());
+                    Assert.fail("expected CairoException for malformed UTF-8 response");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+                }
+            } finally {
+                Unsafe.free(mem, Math.max(ok.length, bad.length), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    private static Response singleFragmentResponse(long lo, long hi) {
+        final Fragment frag = new Fragment() {
+            @Override
+            public long hi() {
+                return hi;
+            }
+
+            @Override
+            public long lo() {
+                return lo;
+            }
+        };
+        return new Response() {
+            private boolean delivered;
+
+            @Override
+            public Fragment recv() {
+                if (!delivered) {
+                    delivered = true;
+                    return frag;
+                }
+                return null;
+            }
+
+            @Override
+            public Fragment recv(int timeout) {
+                return recv();
+            }
+        };
+    }
+
+    @Test
+    public void testStringFromUtf8ByteArray() {
+        Assert.assertEquals("", Utf8s.stringFromUtf8Bytes(new byte[0], 0, 0));
+        final byte[] utf8 = "xxcaf\u00e9yy".getBytes(StandardCharsets.UTF_8);
+        Assert.assertEquals("caf\u00e9", Utf8s.stringFromUtf8Bytes(utf8, 2, utf8.length - 4));
+
+        final byte[] bad = new byte[]{'x', 'a', (byte) 0xE9, 'b'};
+        try {
+            Utf8s.stringFromUtf8Bytes(bad, 1, 3);
+            Assert.fail("expected CairoException for malformed byte[] slice");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isMalformedUtf8());
+            TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+        }
+    }
+
+    @Test
+    public void testUtf8SplitStringToStringRejectsMalformedUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[] bad = new byte[]{'a', 'b', (byte) 0xE9};
+            final long mem = Unsafe.malloc(bad.length, MemoryTag.NATIVE_DEFAULT);
+            try {
+                copyBytes(mem, bad);
+                final Utf8SplitString split = new Utf8SplitString();
+                split.of(mem, mem, mem + bad.length, bad.length, false);
+                try {
+                    split.toString();
+                    Assert.fail("expected CairoException for malformed Utf8SplitString");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+                }
+            } finally {
+                Unsafe.free(mem, bad.length, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testUtf8ToUtf16OrPutSafeDirectPointer() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[] valid = "line1\n\u20ac".getBytes(StandardCharsets.UTF_8);
+            final byte[] bad = new byte[]{'a', 'b', (byte) 0xE9, 'c'};
+            final long mem = Unsafe.malloc(Math.max(valid.length, bad.length), MemoryTag.NATIVE_DEFAULT);
+            try {
+                final StringSink sink = new StringSink();
+                sink.put("pre:");
+                long end = copyBytes(mem, valid);
+                Utf8s.utf8ToUtf16OrPutSafe(mem, end, sink);
+                TestUtils.assertEquals("pre:line1\n\u20ac", sink);
+
+                sink.clear();
+                sink.put("pre:");
+                end = copyBytes(mem, bad);
+                Utf8s.utf8ToUtf16OrPutSafe(mem, end, sink);
+                TestUtils.assertEquals("pre:ab\\xE9c", sink);
+            } finally {
+                Unsafe.free(mem, Math.max(valid.length, bad.length), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
     }
 
     private static byte b(int n) {

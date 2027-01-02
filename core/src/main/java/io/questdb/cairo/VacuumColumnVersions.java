@@ -280,8 +280,9 @@ public class VacuumColumnVersions implements Closeable {
                 int dotIndex = Utf8s.indexOfAscii(fileNameSink, '.');
                 if (dotIndex > 0) {
                     columnNameSink.clear();
-                    Utf8s.utf8ToUtf16(fileNameSink, 0, dotIndex, columnNameSink);
-                    int name2Index = resolveName2Index(columnNameSink, tableReader);
+                    int name2Index = Utf8s.utf8ToUtf16(fileNameSink, 0, dotIndex, columnNameSink)
+                            ? resolveName2Index(columnNameSink, tableReader)
+                            : -1;
                     if (name2Index < 0) {
                         // Unknown file. Can be a column file that was deleted but not purged.
                         if (!Utf8s.containsAscii(fileNameSink, ".d.")

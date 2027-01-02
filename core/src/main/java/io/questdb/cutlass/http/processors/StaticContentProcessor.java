@@ -63,6 +63,7 @@ import io.questdb.tasks.TelemetryTask;
 import java.io.Closeable;
 
 import static io.questdb.cutlass.http.HttpConstants.*;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MOVED_PERM;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 
@@ -135,7 +136,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
         final Utf8Sequence url = headers.getUrl();
         logInfoWithFd(context).$("incoming [url=").$safe(url).$(']').$();
 
-        if (Utf8s.containsAscii(url, "..")) {
+        if (Utf8s.containsAscii(url, "..") || Utf8s.indexOfAscii(url, '\0') != -1) {
             logInfoWithFd(context).$("URL abuse: ").$safe(url).$();
             sendStatusTextContent(context, HTTP_NOT_FOUND);
             return;
@@ -156,7 +157,11 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
 
         if (Utf8s.startsWith(url, webConsoleContextPath)) {
             utf8Sink.clear();
-            Utf8s.strCpy(url, webConsoleContextPath.size(), url.size(), utf8Sink);
+            if (!Utf8s.copyValidUtf8Bytes(url, webConsoleContextPath.size(), url.size(), utf8Sink)) {
+                logInfoWithFd(context).$("malformed UTF-8 URL: ").$safe(url).$();
+                sendStatusTextContent(context, HTTP_BAD_REQUEST);
+                return;
+            }
             final PrefixedPath path = prefixedPath.rewind();
             final LPSZ lpsz = path.concat(utf8Sink).$();
             if (ff.exists(lpsz)) {

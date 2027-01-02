@@ -2091,7 +2091,9 @@ public final class PostingIndexUtils {
             return;
         }
         fileName.clear();
-        Utf8s.utf8ToUtf16Z(pUtf8NameZ, fileName);
+        if (!Utf8s.utf8ToUtf16Z(pUtf8NameZ, fileName)) {
+            return;
+        }
         parseSealedFileName(fileName, columnName, postingColumnNameTxn, visitor);
     }
 

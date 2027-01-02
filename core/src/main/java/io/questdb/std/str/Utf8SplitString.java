@@ -25,7 +25,6 @@
 package io.questdb.std.str;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
@@ -145,9 +144,7 @@ public class Utf8SplitString implements DirectUtf8Sequence, Mutable {
 
     @Override
     public @NotNull String toString() {
-        Utf16Sink utf16Sink = Misc.getThreadLocalSink();
-        Utf8s.utf8ToUtf16(this, utf16Sink);
-        return utf16Sink.toString();
+        return Utf8s.stringFromUtf8Bytes(this);
     }
 
     @Override

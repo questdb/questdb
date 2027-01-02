@@ -181,7 +181,9 @@ public class PgAttrDefFunctionFactory implements FunctionFactory {
         // check and stays listed.
         private boolean isVisibleTableDir(long pUtf8NameZ) {
             dirNameSink.clear();
-            Utf8s.utf8ToUtf16Z(pUtf8NameZ, dirNameSink);
+            if (!Utf8s.utf8ToUtf16Z(pUtf8NameZ, dirNameSink)) {
+                return true;
+            }
             final TableToken tableToken = engine.getTableTokenByDirName(dirNameSink);
             return tableToken == null || securityContext.isTableVisible(tableToken);
         }

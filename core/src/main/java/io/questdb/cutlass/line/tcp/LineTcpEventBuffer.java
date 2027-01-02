@@ -286,7 +286,7 @@ public class LineTcpEventBuffer {
             if (value.isAscii()) {
                 tempSink.put(value);
             } else {
-                Utf8s.utf8ToUtf16(value, tempSink);
+                Utf8s.utf8ToUtf16Unchecked(value, tempSink);
             }
             final int length = tempSink.length();
             Unsafe.putByte(address, LineTcpParser.ENTITY_TYPE_TAG);

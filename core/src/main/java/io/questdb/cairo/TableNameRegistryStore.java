@@ -80,8 +80,9 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 long pUtf8NameZ = ff.findName(findPtr);
                 if (ff.findType(findPtr) == DT_FILE) {
                     nameSink.clear();
-                    boolean validUtf8 = Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink);
-                    assert validUtf8 : "invalid UTF-8 in file name";
+                    if (!Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink)) {
+                        continue;
+                    }
                     if (Chars.startsWith(nameSink, TABLE_REGISTRY_NAME_FILE) && nameSink.length() > TABLE_REGISTRY_NAME_FILE.length() + 1) {
                         try {
                             int version = Numbers.parseInt(nameSink, TABLE_REGISTRY_NAME_FILE.length() + 1, nameSink.length());

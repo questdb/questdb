@@ -590,7 +590,9 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                     do {
                         partitionName.clear();
                         long name = ff.findName(pFind);
-                        Utf8s.utf8ToUtf16Z(name, partitionName);
+                        if (!Utf8s.utf8ToUtf16Z(name, partitionName)) {
+                            continue;
+                        }
                         int type = ff.findType(pFind);
                         if ((type == Files.DT_LNK || type == Files.DT_DIR) && Chars.endsWith(partitionName, TableUtils.ATTACHABLE_DIR_MARKER)) {
                             attachablePartitions.add(Chars.toString(partitionName));

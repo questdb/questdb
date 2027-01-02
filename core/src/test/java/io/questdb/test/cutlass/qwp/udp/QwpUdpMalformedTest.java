@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.qwp.udp;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.client.cutlass.qwp.client.QwpUdpSender;
 import io.questdb.client.network.NetworkFacadeImpl;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.DefaultQwpUdpReceiverConfiguration;
 import io.questdb.cutlass.qwp.server.LinuxMMQwpUdpReceiver;
 import io.questdb.cutlass.qwp.server.QwpUdpReceiver;
@@ -719,6 +720,42 @@ public class QwpUdpMalformedTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM trunc_name")
                     .noLeakCheck()
                     .returnsOnce("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8TableNameDroppedAsParseError() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpUdpReceiver receiver = receiverFactory.create(RCVR_CONF, engine)) {
+                final byte[] tableBlock = new byte[]{
+                        6, 'u', 'd', 'p', '_', 't', (byte) 0xE9, // malformed UTF-8 table name "udp_t\xE9"
+                        1,                                        // row count = 1
+                        2,                                        // column count = 2
+                        2, 'i', 'd', QwpConstants.TYPE_LONG,      // column 0: id LONG
+                        0, QwpConstants.TYPE_TIMESTAMP,           // column 1: designated timestamp
+                        0, 1, 0, 0, 0, 0, 0, 0, 0,                // id: no null bitmap + long 1
+                        0, 0x40, 0x42, 0x0F, 0, 0, 0, 0, 0        // ts: no null bitmap + 1_000_000L
+                };
+                final byte[] header = createHeader(VALID_MAGIC, (byte) 1, (byte) 0, 1, tableBlock.length);
+                final byte[] datagram = new byte[header.length + tableBlock.length];
+                System.arraycopy(header, 0, datagram, 0, header.length);
+                System.arraycopy(tableBlock, 0, datagram, header.length, tableBlock.length);
+
+                sendRawBytes(datagram);
+                sendValidRow("udp_valid", 1L, 1_000_000L);
+                drainReceiver(receiver, 2);
+
+                Assert.assertEquals(1, receiver.getDroppedParseErrorCount());
+                Assert.assertEquals(0, receiver.getDroppedStaleTableCount());
+                Assert.assertNull("malformed UTF-8 table name must not create truncated table", engine.getTableTokenIfExists("udp_t"));
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM udp_valid")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n1\n");
         });
     }
 

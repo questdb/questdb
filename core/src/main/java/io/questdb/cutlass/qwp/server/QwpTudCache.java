@@ -716,6 +716,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             key = tableUpdateDetails.keyIndex(tableNameUtf8);
         }
 
+        tableNameUtf16.clear();
+        if (!Utf8s.utf8ToUtf16(tableNameUtf8, tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(tableNameUtf8)
+                    .put(']');
+        }
+
         final int releasedIndex = releasedTables.keyIndex(tableNameUtf8);
         if (releasedIndex < 0 && releasedTables.valueAtQuick(releasedIndex) == TABLE_RELEASED) {
             // The table already counts against the limit and moves back into the
@@ -728,8 +736,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("too many distinct tables, limit: ").put(maxTables);
         }
 
-        tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(tableNameUtf8, tableNameUtf16);
         TableToken tableToken = getOrCreateTable(securityContext, tableNameUtf16, schema, cursor);
         if (tableToken == null) {
             return null;

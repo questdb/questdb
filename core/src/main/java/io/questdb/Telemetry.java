@@ -368,7 +368,10 @@ public class Telemetry<T extends AbstractTelemetryTask> implements Closeable {
                     } else if (notDots(nameUtf8Ptr)) {
                         if (topLevel) {
                             sink.clear();
-                            Utf8s.utf8ToUtf16(path, len + 1, path.size(), sink);
+                            if (!Utf8s.utf8ToUtf16(path, len + 1, path.size(), sink)) {
+                                // Invalid UTF-8 directory name cannot be a valid table, skip
+                                continue;
+                            }
                             final int tableNameLen = Chars.indexOf(sink, SYSTEM_TABLE_NAME_SUFFIX);
                             if (tableNameLen > -1) {
                                 sink.trimTo(tableNameLen);

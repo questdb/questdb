@@ -24,11 +24,11 @@
 
 package io.questdb.cutlass.qwp.protocol;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
-
-import java.nio.charset.StandardCharsets;
+import io.questdb.std.str.Utf8s;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.MAX_COLUMN_NAME_LENGTH;
 
@@ -167,12 +167,14 @@ public final class QwpSchema {
                 throw QwpParseException.headerTooShort();
             }
 
-            // Read column name bytes
-            byte[] nameBytes = new byte[nameLenInt];
-            for (int j = 0; j < nameLenInt; j++) {
-                nameBytes[j] = Unsafe.getByte(address + offset + j);
+            // Validate and decode column name bytes without intermediate byte[] allocation
+            final String columnName;
+            try {
+                columnName = Utf8s.stringFromUtf8Bytes(address + offset, address + offset + nameLenInt);
+            } catch (CairoException e) {
+                assert e.isMalformedUtf8();
+                throw QwpParseException.create(QwpParseException.ErrorCode.INVALID_UTF8, e.getFlyweightMessage());
             }
-            String columnName = new String(nameBytes, StandardCharsets.UTF_8);
             offset += nameLenInt;
 
             // Read column type
@@ -212,8 +214,14 @@ public final class QwpSchema {
                 throw QwpParseException.headerTooShort();
             }
 
-            // Read column name
-            String columnName = new String(buf, bufOffset + offset, nameLenInt, StandardCharsets.UTF_8);
+            // Validate and decode column name bytes
+            final String columnName;
+            try {
+                columnName = Utf8s.stringFromUtf8Bytes(buf, bufOffset + offset, nameLenInt);
+            } catch (CairoException e) {
+                assert e.isMalformedUtf8();
+                throw QwpParseException.create(QwpParseException.ErrorCode.INVALID_UTF8, e.getFlyweightMessage());
+            }
             offset += nameLenInt;
 
             // Read column type

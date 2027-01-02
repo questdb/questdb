@@ -719,6 +719,28 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
         return source.init(null);
     }
 
+    @Test
+    public void testGetStrNonAsciiUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final DocumentFunction document = new DocumentFunction();
+            final ObjList<CharSequence> columnNames = new ObjList<>();
+            columnNames.add("s");
+            final IntList columnTypes = new IntList();
+            columnTypes.add(ColumnType.STRING);
+            try (JsonUnnestSource source = new JsonUnnestSource(
+                    document,
+                    columnNames,
+                    columnTypes,
+                    JsonUnnestSource.DEFAULT_MAX_JSON_UNNEST_VALUE_SIZE
+            )) {
+                document.value = new Utf8String("[{\"s\":\"caf\u00e9\"}]");
+                Assert.assertEquals(1, source.init(null));
+                TestUtils.assertEquals("caf\u00e9", source.getStrA(0, 0));
+                TestUtils.assertEquals("caf\u00e9", source.getStrB(0, 0));
+            }
+        });
+    }
+
     private static JsonUnnestSource newSource(DocumentFunction document) {
         final ObjList<CharSequence> columnNames = new ObjList<>();
         columnNames.add("v");

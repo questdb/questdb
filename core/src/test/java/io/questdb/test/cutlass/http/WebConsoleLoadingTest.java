@@ -42,11 +42,15 @@ import org.junit.Test;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -116,9 +120,15 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
                     final ByteArrayOutputStream notFoundReq = new ByteArrayOutputStream();
                     notFoundReq.write("GET /bad".getBytes(StandardCharsets.US_ASCII));
                     notFoundReq.write(0x07);
-                    notFoundReq.write(0xE9);
                     notFoundReq.write("path.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                     Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(notFoundReq.toByteArray()));
+
+                    final ByteArrayOutputStream malformedUtf8Req = new ByteArrayOutputStream();
+                    malformedUtf8Req.write("GET /bad".getBytes(StandardCharsets.US_ASCII));
+                    malformedUtf8Req.write(0x07);
+                    malformedUtf8Req.write(0xE9);
+                    malformedUtf8Req.write("path.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    Assert.assertEquals("HTTP/1.1 400 Bad request", sendRawHttpAndReadStatusLine(malformedUtf8Req.toByteArray()));
 
                     final ByteArrayOutputStream abuseReq = new ByteArrayOutputStream();
                     abuseReq.write("GET /../bad".getBytes(StandardCharsets.US_ASCII));
@@ -132,9 +142,11 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
                     badEtagReq.write("etag\"\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                     Assert.assertEquals("HTTP/1.1 400 Bad request", sendRawHttpAndReadStatusLine(badEtagReq.toByteArray()));
 
-                    capture.waitFor("incoming [url=/bad\\x07\\xE9path.txt]");
+                    capture.waitFor("incoming [url=/bad\\x07path.txt]");
                     capture.waitFor("not found [path=");
-                    capture.assertLoggedRE("not found \\[path=[^\\n]*bad\\\\x07\\]");
+                    capture.assertLoggedRE("not found \\[path=[^\\n]*bad\\\\x07path\\.txt\\]");
+                    capture.waitFor("incoming [url=/bad\\x07\\xE9path.txt]");
+                    capture.waitFor("malformed UTF-8 URL: /bad\\x07\\xE9path.txt");
                     capture.waitFor("URL abuse: /../bad\\xC3abuse");
                     capture.waitFor("bad 'If-None-Match' [value=\"bad\\xE9etag\"]");
                 }
@@ -142,6 +154,89 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
                 capture.stop();
             }
         });
+    }
+
+    @Test
+    public void testMalformedUtf8AndNulByteUrlsRejected() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables()) {
+                serverMain.start();
+
+                final String malformedResp = sendRawHttpGet(concatBytes(
+                        "/index.html".getBytes(StandardCharsets.US_ASCII),
+                        new byte[]{(byte) 0xE9},
+                        "garbage".getBytes(StandardCharsets.US_ASCII)
+                ));
+                Assert.assertTrue("expected 400 Bad Request, got: " + malformedResp, malformedResp.startsWith("HTTP/1.1 400 "));
+                Assert.assertFalse("malformed URL must not serve truncated index.html", malformedResp.contains(TEST_PAYLOAD));
+
+                final String nulResp = sendRawHttpGet(concatBytes(
+                        "/index.html".getBytes(StandardCharsets.US_ASCII),
+                        new byte[]{0x00},
+                        "garbage".getBytes(StandardCharsets.US_ASCII)
+                ));
+                Assert.assertTrue("expected 404 Not Found for NUL byte URL, got: " + nulResp, nulResp.startsWith("HTTP/1.1 404 "));
+                Assert.assertFalse("NUL byte URL must not serve truncated index.html", nulResp.contains(TEST_PAYLOAD));
+
+                final String dotDotResp = sendRawHttpGet("/../index.html".getBytes(StandardCharsets.US_ASCII));
+                Assert.assertTrue("expected 404 Not Found for .. URL, got: " + dotDotResp, dotDotResp.startsWith("HTTP/1.1 404 "));
+
+                try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                    final HttpClient.Request badEtag = httpClient.newRequest("localhost", HTTP_PORT);
+                    badEtag.GET().url("/index.html").header(HEADER_IF_NONE_MATCH.toString(), "\"not-a-number\"");
+                    final HttpClient.ResponseHeaders rsp = badEtag.send();
+                    ClientHttpUtils.awaitStatusCode(rsp, "400");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNonAsciiWebConsoleContextPath() throws Exception {
+        for (String contextPath : new String[]{"/caf\u00e9", "/\u65e5\u672c\u8a9e"}) {
+            TestUtils.assertMemoryLeak(() -> {
+                final String unicodeFilePayload = "<html><body>Unicode Asset</body></html>";
+                final Path unicodeAsset = Path.of(root.toString(), "public", "\u65e5\u672c\u8a9e.html");
+                Files.writeString(unicodeAsset, unicodeFilePayload, StandardCharsets.UTF_8);
+
+                final Bootstrap bootstrap = new Bootstrap(
+                        new PropBootstrapConfiguration() {
+                            @Override
+                            public Map<String, String> getEnv() {
+                                final Map<String, String> env = new HashMap<>(super.getEnv());
+                                env.put(PropertyKey.HTTP_CONTEXT_WEB_CONSOLE.getEnvVarName(), contextPath);
+                                return Collections.unmodifiableMap(env);
+                            }
+
+                            @Override
+                            public boolean useSite() {
+                                return false;
+                            }
+                        },
+                        getServerMainArgs()
+                );
+
+                try (final ServerMain serverMain = new ServerMain(bootstrap)) {
+                    serverMain.start();
+
+                    final String indexResp = sendRawHttpGet((contextPath + "/index.html").getBytes(StandardCharsets.UTF_8));
+                    Assert.assertTrue("expected 200 OK for " + contextPath + "/index.html, got: " + indexResp, indexResp.startsWith("HTTP/1.1 200 "));
+                    Assert.assertTrue("expected index payload, got: " + indexResp, indexResp.contains(TEST_PAYLOAD));
+
+                    final String unicodeResp = sendRawHttpGet((contextPath + "/\u65e5\u672c\u8a9e.html").getBytes(StandardCharsets.UTF_8));
+                    Assert.assertTrue("expected 200 OK for unicode asset under " + contextPath + ", got: " + unicodeResp, unicodeResp.startsWith("HTTP/1.1 200 "));
+                    Assert.assertTrue("expected unicode payload, got: " + unicodeResp, unicodeResp.contains(unicodeFilePayload));
+
+                    final String malformedResp = sendRawHttpGet(concatBytes(
+                            (contextPath + "/index.html").getBytes(StandardCharsets.UTF_8),
+                            new byte[]{(byte) 0xE9},
+                            "garbage".getBytes(StandardCharsets.US_ASCII)
+                    ));
+                    Assert.assertTrue("expected 400 Bad Request for malformed suffix under " + contextPath + ", got: " + malformedResp, malformedResp.startsWith("HTTP/1.1 400 "));
+                    Assert.assertFalse("malformed URL must not serve truncated index.html", malformedResp.contains(TEST_PAYLOAD));
+                }
+            });
+        }
     }
 
     @Test
@@ -165,6 +260,20 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
         testWebConsoleRootRedirects("/context");
     }
 
+    private static byte[] concatBytes(byte[]... parts) {
+        int len = 0;
+        for (byte[] p : parts) {
+            len += p.length;
+        }
+        final byte[] out = new byte[len];
+        int pos = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, pos, p.length);
+            pos += p.length;
+        }
+        return out;
+    }
+
     private static String sendRawHttpAndReadStatusLine(byte[] rawRequest) throws Exception {
         try (Socket sock = new Socket("localhost", HTTP_PORT)) {
             sock.setSoTimeout(5_000);
@@ -173,6 +282,26 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
             out.flush();
             final BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.ISO_8859_1));
             return reader.readLine();
+        }
+    }
+
+    private static String sendRawHttpGet(byte[] rawUrlBytes) throws IOException {
+        try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+            socket.setSoTimeout(10_000);
+            final OutputStream out = socket.getOutputStream();
+            out.write("GET ".getBytes(StandardCharsets.US_ASCII));
+            out.write(rawUrlBytes);
+            out.write(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            final ByteArrayOutputStream resp = new ByteArrayOutputStream();
+            final InputStream in = socket.getInputStream();
+            final byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                resp.write(buf, 0, n);
+            }
+            return resp.toString(StandardCharsets.ISO_8859_1);
         }
     }
 

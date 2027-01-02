@@ -361,8 +361,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             return seq.asAsciiCharSequence();
         }
         strSinkA.clear();
-        Utf8s.utf8ToUtf16(seq, strSinkA);
-        return strSinkA;
+        return Utf8s.utf8ToUtf16(seq, strSinkA) ? strSinkA : null;
     }
 
     @Override
@@ -375,8 +374,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             return seq.asAsciiCharSequence();
         }
         strSinkB.clear();
-        Utf8s.utf8ToUtf16(seq, strSinkB);
-        return strSinkB;
+        return Utf8s.utf8ToUtf16(seq, strSinkB) ? strSinkB : null;
     }
 
     @Override

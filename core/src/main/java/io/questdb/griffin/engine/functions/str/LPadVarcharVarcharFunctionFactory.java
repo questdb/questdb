@@ -89,16 +89,21 @@ public class LPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
                     .put(" [maxLength=").put(maxLength)
                     .put(", requiredLength=").put(len).put(']');
         }
+        if (strLength < 0 || fillTextLength < 0) {
+            return null;
+        }
         sink.clear();
 
         if (len > strLength) {
             for (int i = 0, n = (len - strLength) / fillTextLength; i < n; i++) {
                 sink.put(fillText);
             }
-            Utf8s.strCpy(fillText, 0, (len - strLength) % fillTextLength, sink);
+            final int copied = Utf8s.strCpy(fillText, 0, (len - strLength) % fillTextLength, sink);
+            assert copied >= 0;
             sink.put(str);
         } else {
-            Utf8s.strCpy(str, 0, len, sink);
+            final int copied = Utf8s.strCpy(str, 0, len, sink);
+            assert copied >= 0;
         }
         return sink;
     }

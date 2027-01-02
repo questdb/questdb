@@ -199,7 +199,7 @@ public class LogAlertSocket implements Closeable {
     @TestOnly
     public void logResponse(int len) {
         responseSink.clear();
-        Utf8s.utf8ToUtf16(inBufferPtr, inBufferPtr + len, responseSink);
+        Utf8s.utf8ToUtf16OrPutSafe(inBufferPtr, inBufferPtr + len, responseSink);
         final int responseLen = responseSink.length();
         int contentLength = 0;
         int lineStart = 0;

@@ -1735,6 +1735,61 @@ public class TableNameRegistryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testFindLastTablesFileVersionSkipsMalformedUtf8FileName() throws Exception {
+        assertMemoryLeak(() -> {
+            final byte[] badName = "tables.d.99\u0000\u0000".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            badName[badName.length - 2] = (byte) 0xE9;
+            badName[badName.length - 1] = 0;
+            final byte[] goodName = "tables.d.3\u0000".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+            final long badPtr = io.questdb.std.Unsafe.malloc(badName.length, MemoryTag.NATIVE_DEFAULT);
+            final long goodPtr = io.questdb.std.Unsafe.malloc(goodName.length, MemoryTag.NATIVE_DEFAULT);
+            try (Path p = new Path().of(root)) {
+                for (int i = 0; i < badName.length; i++) {
+                    io.questdb.std.Unsafe.putByte(badPtr + i, badName[i]);
+                }
+                for (int i = 0; i < goodName.length; i++) {
+                    io.questdb.std.Unsafe.putByte(goodPtr + i, goodName[i]);
+                }
+                final FilesFacade ff = new io.questdb.test.std.TestFilesFacadeImpl() {
+                    private int idx;
+
+                    @Override
+                    public long findClose(long findPtr) {
+                        return 0;
+                    }
+
+                    @Override
+                    public long findFirst(io.questdb.std.str.LPSZ path) {
+                        idx = 0;
+                        return 1L;
+                    }
+
+                    @Override
+                    public long findName(long findPtr) {
+                        return idx == 0 ? badPtr : goodPtr;
+                    }
+
+                    @Override
+                    public int findNext(long findPtr) {
+                        return ++idx < 2 ? 1 : 0;
+                    }
+
+                    @Override
+                    public int findType(long findPtr) {
+                        return io.questdb.std.Files.DT_FILE;
+                    }
+                };
+                final int version = TableNameRegistryStore.findLastTablesFileVersion(ff, p, new io.questdb.std.str.StringSink());
+                Assert.assertEquals(3, version);
+            } finally {
+                io.questdb.std.Unsafe.free(badPtr, badName.length, MemoryTag.NATIVE_DEFAULT);
+                io.questdb.std.Unsafe.free(goodPtr, goodName.length, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static void padTablesDNearPageBoundary(CairoEngine localEngine, CairoConfiguration cfg, FilesFacade ff) throws Exception {
         // Use a single table renamed back and forth so padding works quickly on any OS page size
         // (4 KiB Linux, 16 KiB Apple Silicon macOS, 64 KiB Windows dwAllocationGranularity) without

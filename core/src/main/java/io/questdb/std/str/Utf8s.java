@@ -134,6 +134,53 @@ public final class Utf8s {
     }
 
     /**
+     * Validates and copies the byte range {@code [byteLo, byteHi)} of {@code seq} into {@code sink}
+     * in a single pass.
+     * <p>
+     * Unlike {@link #strCpy(Utf8Sequence, int, int, Utf8Sink)}, which takes character indices,
+     * this method slices by byte offsets. When an invalid UTF-8 sequence or a multi-byte sequence
+     * truncated at {@code byteHi} is encountered, this method returns {@code false}; the sink may
+     * hold a partial prefix and the caller must clear or discard it.
+     *
+     * @param seq    input UTF-8 sequence
+     * @param byteLo inclusive start byte offset
+     * @param byteHi exclusive end byte offset
+     * @param sink   destination sink
+     * @return {@code true} if {@code [byteLo, byteHi)} is valid UTF-8 and was copied completely,
+     * {@code false} if an invalid UTF-8 sequence was encountered
+     */
+    public static boolean copyValidUtf8Bytes(
+            @NotNull Utf8Sequence seq,
+            int byteLo,
+            int byteHi,
+            @NotNull Utf8Sink sink
+    ) {
+        assert byteLo >= 0 && byteLo <= byteHi && byteHi <= seq.size() : "byteLo=" + byteLo + ", byteHi=" + byteHi + ", size=" + seq.size();
+        if (seq.isAscii()) {
+            sink.putAscii(seq.asAsciiCharSequence(), byteLo, byteHi);
+            return true;
+        }
+        for (int i = byteLo; i < byteHi; ) {
+            final byte b = seq.byteAt(i);
+            if (b < 0) {
+                final int n = validateUtf8MultiByte(seq, i, byteHi, b);
+                if (n == -1) {
+                    return false;
+                }
+                sink.put(b);
+                for (int j = 1; j < n; j++) {
+                    sink.put(seq.byteAt(i + j));
+                }
+                i += n;
+            } else {
+                sink.putAscii((char) b);
+                i++;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Converts a direct UTF8 sequence to UTF16, returning an ASCII view when possible.
      *
      * @throws CairoException if the sequence contains malformed UTF8
@@ -1051,7 +1098,11 @@ public final class Utf8s {
     }
 
     /**
-     * Copies a substring of the given UTF-8 string.
+     * Copies a character-indexed substring of the given UTF-8 string.
+     * <p>
+     * Callers must check the return value ({@code -1} indicates invalid UTF-8 and leaves a partial
+     * prefix in {@code sink}). For byte-offset slicing, use
+     * {@link #copyValidUtf8Bytes(Utf8Sequence, int, int, Utf8Sink)} instead.
      *
      * @param seq    input UTF-8 string
      * @param charLo character start (note: not in bytes, but in actual characters)
@@ -1135,6 +1186,23 @@ public final class Utf8s {
             }
         }
         return pos;
+    }
+
+    public static String stringFromUtf8Bytes(byte @NotNull [] bytes, int offset, int length) {
+        if (length == 0) {
+            return "";
+        }
+        final Utf8String view = new Utf8String(bytes, false);
+        final StringSink r = getThreadLocalSink();
+        if (!utf8ToUtf16(view, offset, offset + length, r)) {
+            r.clear();
+            putSafe(view, offset, offset + length, r);
+            throw CairoException.malformedUtf8()
+                    .put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=")
+                    .put(r)
+                    .put(']');
+        }
+        return r.toString();
     }
 
     public static String stringFromUtf8Bytes(long lo, long hi) {
@@ -1529,6 +1597,21 @@ public final class Utf8s {
             }
         }
         return true;
+    }
+
+    /**
+     * Decodes {@code [lo, hi)} into {@code sink} as UTF-16. For valid UTF-8, this method appends
+     * every code point verbatim, including ASCII control characters. For malformed UTF-8, it
+     * rewinds {@code sink} to its prior length and delegates to {@link #putSafe(long, long, Utf16Sink)},
+     * which hex-escapes both invalid UTF-8 bytes and ASCII control characters instead of truncating
+     * at the first invalid byte.
+     */
+    public static void utf8ToUtf16OrPutSafe(long lo, long hi, @NotNull StringSink sink) {
+        final int startLen = sink.length();
+        if (!utf8ToUtf16(lo, hi, sink)) {
+            sink.clear(startLen);
+            putSafe(lo, hi, sink);
+        }
     }
 
     /**
@@ -2349,8 +2432,8 @@ public final class Utf8s {
         }
     }
 
-    private static int validateUtf8Decode2Bytes(@NotNull Utf8Sequence seq, int index) {
-        if (seq.size() - index < 2) {
+    private static int validateUtf8Decode2Bytes(@NotNull Utf8Sequence seq, int index, int hi) {
+        if (hi - index < 2) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2390,8 +2473,8 @@ public final class Utf8s {
         return 3;
     }
 
-    private static int validateUtf8Decode3Bytes(@NotNull Utf8Sequence seq, int index, byte b1) {
-        if (seq.size() - index < 3) {
+    private static int validateUtf8Decode3Bytes(@NotNull Utf8Sequence seq, int index, int hi, byte b1) {
+        if (hi - index < 3) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2426,8 +2509,8 @@ public final class Utf8s {
         return 4;
     }
 
-    private static int validateUtf8Decode4Bytes(@NotNull Utf8Sequence seq, int index, int b) {
-        if (b >> 3 != -2 || seq.size() - index < 4) {
+    private static int validateUtf8Decode4Bytes(@NotNull Utf8Sequence seq, int index, int hi, int b) {
+        if (b >> 3 != -2 || hi - index < 4) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2445,14 +2528,18 @@ public final class Utf8s {
     }
 
     private static int validateUtf8MultiByte(Utf8Sequence seq, int index, byte b) {
+        return validateUtf8MultiByte(seq, index, seq.size(), b);
+    }
+
+    private static int validateUtf8MultiByte(Utf8Sequence seq, int index, int hi, byte b) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             // we should allow 11000001, as it is a valid UTF8 byte?
-            return validateUtf8Decode2Bytes(seq, index);
+            return validateUtf8Decode2Bytes(seq, index, hi);
         }
         if (b >> 4 == -2) {
-            return validateUtf8Decode3Bytes(seq, index, b);
+            return validateUtf8Decode3Bytes(seq, index, hi, b);
         }
-        return validateUtf8Decode4Bytes(seq, index, b);
+        return validateUtf8Decode4Bytes(seq, index, hi, b);
     }
 
     private static final class RetainedStringSink {
