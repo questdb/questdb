@@ -280,8 +280,8 @@ class A {
 
     def test_java_lint_template_has_no_log_paranoia_exclusion(self):
         lint_yml = (REPO_ROOT / "ci/templates/java-lint.yml").read_text(encoding="utf-8")
-        self.assertIn("python3 find_unterminated_logs.py core/src", lint_yml)
-        self.assertNotIn("--exclude=LogParanoiaTest.java", lint_yml)
+        cmd_lines = [line.strip() for line in lint_yml.splitlines() if " find_unterminated_logs.py" in line]
+        self.assertEqual(["- bash: python3 find_unterminated_logs.py core/src"], cmd_lines)
 
     def test_ci_run_fails_on_an_unterminated_event_chain(self):
         unterminated = """\

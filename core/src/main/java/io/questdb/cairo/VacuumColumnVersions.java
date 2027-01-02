@@ -390,7 +390,7 @@ public class VacuumColumnVersions implements Closeable {
             }
 
             path2.concat(pUtf8NameZ);
-            LOG.info().$("enumerating files at ").$(path2).$();
+            LOG.info().$("enumerating files at ").$safe(path2).$();
             ff.iterateDir(path2.$(), visitTableFiles);
         } else {
             // Table root

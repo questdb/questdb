@@ -437,7 +437,7 @@ public class TableConverter {
         if (!ff.rmdir(path)) {
             LOG.error()
                     .$("could not remove sequencer dir [errno=").$(ff.errno())
-                    .$(", path=").$(path)
+                    .$(", path=").$safe(path)
                     .I$();
         }
 
@@ -455,14 +455,14 @@ public class TableConverter {
                             if (!ff.removeQuiet(path.$())) {
                                 LOG.error()
                                         .$("could not remove wal lock file [errno=").$(ff.errno())
-                                        .$(", path=").$(path)
+                                        .$(", path=").$safe(path)
                                         .I$();
                             }
                         } else {
                             if (!ff.rmdir(path)) {
                                 LOG.error()
                                         .$("could not remove wal dir [errno=").$(ff.errno())
-                                        .$(", path=").$(path)
+                                        .$(", path=").$safe(path)
                                         .I$();
                             }
                         }

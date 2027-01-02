@@ -57,6 +57,9 @@ import java.sql.SQLException;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE_NONE;
+
 public class PGErrorHandlingTest extends AbstractBootstrapTest {
 
     @Before
@@ -68,39 +71,42 @@ public class PGErrorHandlingTest extends AbstractBootstrapTest {
 
     @Test
     public void testStartupInvalidUtf8PropertyLogsSafely() throws Exception {
-        final LogCapture capture = new LogCapture();
+        Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
         TestUtils.assertMemoryLeak(() -> {
-            capture.start();
-            try (ServerMain serverMain = startWithEnvVariables()) {
-                serverMain.start();
+            final LogCapture capture = new LogCapture();
+            try {
+                capture.start();
+                try (ServerMain serverMain = startWithEnvVariables()) {
+                    serverMain.start();
 
-                final ByteArrayOutputStream body = new ByteArrayOutputStream();
-                body.write("user".getBytes(StandardCharsets.US_ASCII));
-                body.write(0);
-                body.write("admin".getBytes(StandardCharsets.US_ASCII));
-                body.write(0);
-                body.write("options".getBytes(StandardCharsets.US_ASCII));
-                body.write(0);
-                body.write(new byte[]{'b', 'a', 'd', (byte) 0xE9, 'v', 'a', 'l', (byte) 0xC3});
-                body.write(0);
-                body.write(0);
-                final byte[] payload = body.toByteArray();
+                    final ByteArrayOutputStream body = new ByteArrayOutputStream();
+                    body.write("user".getBytes(StandardCharsets.US_ASCII));
+                    body.write(0);
+                    body.write("admin".getBytes(StandardCharsets.US_ASCII));
+                    body.write(0);
+                    body.write("options".getBytes(StandardCharsets.US_ASCII));
+                    body.write(0);
+                    body.write(new byte[]{'b', 'a', 'd', (byte) 0xE9, 'v', 'a', 'l', (byte) 0xC3});
+                    body.write(0);
+                    body.write(0);
+                    final byte[] payload = body.toByteArray();
 
-                try (java.net.Socket sock = new java.net.Socket("127.0.0.1", PG_PORT)) {
-                    sock.setSoTimeout(5_000);
-                    final DataOutputStream out = new DataOutputStream(sock.getOutputStream());
-                    out.writeInt(8 + payload.length);
-                    out.writeInt(196608); // PG protocol v3.0
-                    out.write(payload);
-                    out.flush();
+                    try (java.net.Socket sock = new java.net.Socket("127.0.0.1", PG_PORT)) {
+                        sock.setSoTimeout(5_000);
+                        final DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+                        out.writeInt(8 + payload.length);
+                        out.writeInt(196608); // PG protocol v3.0
+                        out.write(payload);
+                        out.flush();
 
-                    // Server must complete startup message handling without LogError and request cleartext password.
-                    final DataInputStream in = new DataInputStream(sock.getInputStream());
-                    Assert.assertEquals('R', in.readByte());
-                    Assert.assertEquals(8, in.readInt());
-                    Assert.assertEquals(3, in.readInt()); // AuthenticationCleartextPassword
+                        // Server must complete startup message handling without LogError and request cleartext password.
+                        final DataInputStream in = new DataInputStream(sock.getInputStream());
+                        Assert.assertEquals('R', in.readByte());
+                        Assert.assertEquals(8, in.readInt());
+                        Assert.assertEquals(3, in.readInt()); // AuthenticationCleartextPassword
+                    }
+                    capture.waitFor("invalid property [name=options, value=bad\\xE9val\\xC3]");
                 }
-                capture.waitFor("invalid property [name=options, value=bad\\xE9val\\xC3]");
             } finally {
                 capture.stop();
             }

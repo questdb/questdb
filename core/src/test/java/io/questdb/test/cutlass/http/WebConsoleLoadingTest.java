@@ -51,6 +51,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE_NONE;
 import static io.questdb.cutlass.http.HttpConstants.HEADER_IF_NONE_MATCH;
 import static java.net.HttpURLConnection.*;
 
@@ -103,35 +105,39 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
 
     @Test
     public void testInvalidUtf8UrlAndIfNoneMatchLogSafely() throws Exception {
-        final LogCapture capture = new LogCapture();
+        Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
         TestUtils.assertMemoryLeak(() -> {
-            capture.start();
-            try (final TestServerMain serverMain = startWithEnvVariables()) {
-                serverMain.start();
+            final LogCapture capture = new LogCapture();
+            try {
+                capture.start();
+                try (final TestServerMain serverMain = startWithEnvVariables()) {
+                    serverMain.start();
 
-                final ByteArrayOutputStream notFoundReq = new ByteArrayOutputStream();
-                notFoundReq.write("GET /bad".getBytes(StandardCharsets.US_ASCII));
-                notFoundReq.write(0xE9);
-                notFoundReq.write("path.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(notFoundReq.toByteArray()));
+                    final ByteArrayOutputStream notFoundReq = new ByteArrayOutputStream();
+                    notFoundReq.write("GET /bad".getBytes(StandardCharsets.US_ASCII));
+                    notFoundReq.write(0x07);
+                    notFoundReq.write(0xE9);
+                    notFoundReq.write("path.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(notFoundReq.toByteArray()));
 
-                final ByteArrayOutputStream abuseReq = new ByteArrayOutputStream();
-                abuseReq.write("GET /../bad".getBytes(StandardCharsets.US_ASCII));
-                abuseReq.write(0xC3);
-                abuseReq.write("abuse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(abuseReq.toByteArray()));
+                    final ByteArrayOutputStream abuseReq = new ByteArrayOutputStream();
+                    abuseReq.write("GET /../bad".getBytes(StandardCharsets.US_ASCII));
+                    abuseReq.write(0xC3);
+                    abuseReq.write("abuse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(abuseReq.toByteArray()));
 
-                final ByteArrayOutputStream badEtagReq = new ByteArrayOutputStream();
-                badEtagReq.write("GET /index.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"bad".getBytes(StandardCharsets.US_ASCII));
-                badEtagReq.write(0xE9);
-                badEtagReq.write("etag\"\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                Assert.assertEquals("HTTP/1.1 400 Bad request", sendRawHttpAndReadStatusLine(badEtagReq.toByteArray()));
+                    final ByteArrayOutputStream badEtagReq = new ByteArrayOutputStream();
+                    badEtagReq.write("GET /index.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"bad".getBytes(StandardCharsets.US_ASCII));
+                    badEtagReq.write(0xE9);
+                    badEtagReq.write("etag\"\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    Assert.assertEquals("HTTP/1.1 400 Bad request", sendRawHttpAndReadStatusLine(badEtagReq.toByteArray()));
 
-                capture.waitFor("incoming [url=/bad\\xE9path.txt]");
-                capture.waitFor("not found [path=");
-                capture.assertLogged("bad\\xE9path.txt]");
-                capture.waitFor("URL abuse: /../bad\\xC3abuse");
-                capture.waitFor("bad 'If-None-Match' [value=\"bad\\xE9etag\"]");
+                    capture.waitFor("incoming [url=/bad\\x07\\xE9path.txt]");
+                    capture.waitFor("not found [path=");
+                    capture.assertLoggedRE("not found \\[path=[^\\n]*bad\\\\x07\\]");
+                    capture.waitFor("URL abuse: /../bad\\xC3abuse");
+                    capture.waitFor("bad 'If-None-Match' [value=\"bad\\xE9etag\"]");
+                }
             } finally {
                 capture.stop();
             }

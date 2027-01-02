@@ -201,11 +201,55 @@ public class HeapLogRecordUtf8SinkTest {
                     Assert.assertTrue(Utf8s.validateUtf8(heap) > -1);
                 }
 
-                // Oversized printable ASCII and invalid-byte Utf8Sequences must stop reading
-                // once capacity is reached (O(min(N, capacity)), never O(N)).
+                // Deterministic 4-byte UTF-8 boundary-straddle checks across all remaining-byte offsets (0..4):
+                // pins both fastLimit = limit - EOL_LENGTH - 4 (valid 4-byte UTF-8 overflowing at left==3
+                // followed by printable ASCII must latch isDone rather than writing the ASCII byte) and
+                // maxRead = rem + 4L (4-byte UTF-8 starting at rem - 1 must not be truncated mid-sequence).
+                final byte[] emojiTail = new byte[]{
+                        (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, 'Z', 'Y', 'X', 'W'
+                };
+                final int boundaryCap = 24;
+                final int boundaryPayloadMax = boundaryCap - LogRecordUtf8Sink.EOL_LENGTH;
+                for (int rem = 0; rem <= 5; rem++) {
+                    final int prefixLen = boundaryPayloadMax - rem;
+                    final byte[] input = new byte[prefixLen + emojiTail.length];
+                    for (int i = 0; i < prefixLen; i++) {
+                        input[i] = 'a';
+                    }
+                    System.arraycopy(emojiTail, 0, input, prefixLen, emojiTail.length);
+                    for (int i = 0; i < input.length; i++) {
+                        Unsafe.putByte(srcPtr + i, input[i]);
+                    }
+                    final LogRecordUtf8Sink expected = new LogRecordUtf8Sink(nativePtr, boundaryCap);
+                    // Direct (long, long)
+                    Utf8s.putSafe(srcPtr, srcPtr + input.length, expected);
+                    heap.of(boundaryCap);
+                    heap.putSafe(srcPtr, srcPtr + input.length);
+                    assertSameBytes(expected, heap, rem);
+                    // DirectUtf8Sequence
+                    expected.clear();
+                    dus.of(srcPtr, srcPtr + input.length);
+                    Utf8s.putSafe(dus, expected);
+                    heap.of(boundaryCap);
+                    heap.putSafe(dus);
+                    assertSameBytes(expected, heap, rem);
+                    // Heap Utf8Sequence
+                    expected.clear();
+                    final Utf8String heapInput = new Utf8String(input, false);
+                    Utf8s.putSafe(heapInput, expected);
+                    heap.of(boundaryCap);
+                    heap.putSafe(heapInput);
+                    assertSameBytes(expected, heap, rem);
+                }
+
+                // Oversized printable ASCII, control, and invalid-byte Utf8Sequences must stop reading
+                // once capacity / isDone is reached (O(min(N, capacity)), never O(N)).
                 final int cap = 64;
                 final int payloadMax = cap - LogRecordUtf8Sink.EOL_LENGTH;
-                for (byte fillByte : new byte[]{'a', (byte) 0xFF, '\n'}) {
+                final byte[] fillBytes = new byte[]{'a', '\n', (byte) 0xFF};
+                final int[] maxAllowedReads = new int[]{payloadMax + 1, (payloadMax / 4) + 2, payloadMax + 4};
+                for (int fIdx = 0; fIdx < fillBytes.length; fIdx++) {
+                    final byte fillByte = fillBytes[fIdx];
                     final int[] byteAtCalls = new int[1];
                     final Utf8Sequence oversized = new Utf8Sequence() {
                         @Override
@@ -226,8 +270,36 @@ public class HeapLogRecordUtf8SinkTest {
                     };
                     heap.of(cap);
                     heap.putSafe(oversized);
-                    Assert.assertTrue("expected bounded reads, got " + byteAtCalls[0], byteAtCalls[0] <= payloadMax + 4);
+                    Assert.assertTrue(
+                            "expected <= " + maxAllowedReads[fIdx] + " reads for fill=" + fillByte + ", got " + byteAtCalls[0],
+                            byteAtCalls[0] <= maxAllowedReads[fIdx]
+                    );
                     Assert.assertTrue(Utf8s.validateUtf8(heap) > -1);
+
+                    // Once isDone has latched, a subsequent putSafe must perform zero reads.
+                    byteAtCalls[0] = 0;
+                    heap.putSafe(oversized);
+                    Assert.assertEquals("putSafe must not read after isDone", 0, byteAtCalls[0]);
+                }
+
+                // Oversized direct buffer through putSafe(long, long) and putSafe(DirectUtf8Sequence).
+                final int largeLen = 4096;
+                final long largePtr = Unsafe.malloc(largeLen, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < largeLen; i++) {
+                        Unsafe.putByte(largePtr + i, (i & 1) == 0 ? (byte) 'a' : (byte) 0xFF);
+                    }
+                    final LogRecordUtf8Sink expected = new LogRecordUtf8Sink(nativePtr, cap);
+                    Utf8s.putSafe(largePtr, largePtr + largeLen, expected);
+                    heap.of(cap);
+                    heap.putSafe(largePtr, largePtr + largeLen);
+                    assertSameBytes(expected, heap, 0);
+                    heap.of(cap);
+                    dus.of(largePtr, largePtr + largeLen);
+                    heap.putSafe(dus);
+                    assertSameBytes(expected, heap, 1);
+                } finally {
+                    Unsafe.free(largePtr, largeLen, MemoryTag.NATIVE_DEFAULT);
                 }
 
                 // Null and empty inputs are no-ops.
@@ -337,6 +409,8 @@ public class HeapLogRecordUtf8SinkTest {
                 heap.of(capacity);
 
                 heap.put(prefix).put("\u20ac").put(shortUtf8).putNonAscii(tailPtr, tailPtr + 1).put("z").putAscii("w");
+                heap.putSafe(shortUtf8);
+                heap.putSafe(tailPtr, tailPtr + 1);
                 nativeSink.put(prefix).put("\u20ac").put(shortUtf8).putNonAscii(tailPtr, tailPtr + 1).put("z").putAscii("w");
 
                 Assert.assertEquals(prefix, heap.toString());

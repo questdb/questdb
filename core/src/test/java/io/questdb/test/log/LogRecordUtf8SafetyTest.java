@@ -2933,7 +2933,8 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void zeroGcHexAndPrimitives(Log log, int i, long l) {
-            log.info().$hex(i & 0xFF).$hexPadded(l).$(i).$(l).$();
+            // Include $("ok") so hasCandidateInstruction does not skip this fixture method.
+            log.info().$("ok ").$hex(i & 0xFF).$hexPadded(l).$(i).$(l).$();
         }
     }
 

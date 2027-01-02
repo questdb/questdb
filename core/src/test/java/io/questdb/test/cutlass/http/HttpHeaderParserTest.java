@@ -662,9 +662,10 @@ public class HttpHeaderParserTest {
             final byte[] suffix = "\r\n\r\n".getBytes(StandardCharsets.UTF_8);
             final int totalLen = prefix.length + 1 + mid1.length + 1 + mid2.length + 1 + suffix.length;
             final LogCapture capture = new LogCapture();
-            capture.start();
-            final long p = Unsafe.malloc(totalLen, MemoryTag.NATIVE_DEFAULT);
+            long p = 0;
             try {
+                capture.start();
+                p = Unsafe.malloc(totalLen, MemoryTag.NATIVE_DEFAULT);
                 long dst = p;
                 for (byte b : prefix) {
                     Unsafe.putByte(dst++, b);
@@ -693,7 +694,9 @@ public class HttpHeaderParserTest {
                 capture.waitFor("invalid cookie Max-Age value [value=bad\\xE9]");
                 capture.waitFor("invalid cookie Expires value [value=exp\\xC3]");
             } finally {
-                Unsafe.free(p, totalLen, MemoryTag.NATIVE_DEFAULT);
+                if (p != 0) {
+                    Unsafe.free(p, totalLen, MemoryTag.NATIVE_DEFAULT);
+                }
                 capture.stop();
             }
         });

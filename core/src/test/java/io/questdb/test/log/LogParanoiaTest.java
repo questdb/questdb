@@ -34,6 +34,8 @@ import io.questdb.log.LogWriter;
 import io.questdb.log.LogWriterConfig;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.str.DirectUtf8Sequence;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -134,6 +136,67 @@ public class LogParanoiaTest {
             }
             LOG.info().$("good record").$();
         }
+    }
+
+    @Test
+    public void testSafeDirectUtf8ExceptionReleasesRecordAndUtf8IsBounded() {
+        Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
+        final DirectUtf8Sequence throwingDirect = new DirectUtf8Sequence() {
+            @Override
+            public @NotNull CharSequence asAsciiCharSequence() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long lo() {
+                throw new IllegalStateException("direct lo boom");
+            }
+
+            @Override
+            public long ptr() {
+                return lo();
+            }
+
+            @Override
+            public int size() {
+                return 4;
+            }
+        };
+        try {
+            LOG.info().$("before-throw ").$safe(throwingDirect).$();
+            Assert.fail("expected IllegalStateException");
+        } catch (IllegalStateException e) {
+            Assert.assertEquals("direct lo boom", e.getMessage());
+        }
+        // Record must have been released on failure so the next log call does not raise LogError.
+        LOG.info().$("after-throw").$();
+
+        // AsyncLogRecord.$safe(Utf8Sequence) must delegate to bounded HeapLogRecordUtf8Sink.putSafe.
+        final int[] byteAtCalls = new int[1];
+        final Utf8Sequence oversized = new Utf8Sequence() {
+            @Override
+            public @NotNull CharSequence asAsciiCharSequence() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                byteAtCalls[0]++;
+                return 'a';
+            }
+
+            @Override
+            public int size() {
+                return 1_000_000;
+            }
+        };
+        LOG.info().$("oversized=").$safe(oversized).$();
+        Assert.assertTrue("expected bounded reads through AsyncLogRecord.$safe, got " + byteAtCalls[0], byteAtCalls[0] < 100_000);
     }
 
     @Test
