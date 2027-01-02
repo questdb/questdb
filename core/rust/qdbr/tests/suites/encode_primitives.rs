@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use arrow::array::{
     Array, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,

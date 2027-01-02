@@ -14,6 +14,7 @@ use crate::parquet_read::decode_column::{
 use crate::parquet_read::decode_progress::{
     DecodeProgress, SharedPage, WantedRows, WindowDecode, WindowPages,
 };
+#[cfg(feature = "batch-engine")]
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::page_index::{
@@ -2548,6 +2549,7 @@ impl ParquetDecoder {
     /// The chunk of column `column_idx` in row group `row_group_index` of `file`, whose
     /// dictionary may filter the rows before `row_group_hi` that
     /// [`Self::decode_row_group`] decodes as `to_column_type`.
+    #[cfg(feature = "batch-engine")]
     pub fn filter_chunk<'f>(
         &self,
         file: &'f [u8],
@@ -2580,6 +2582,7 @@ impl ParquetDecoder {
             })
     }
 
+    #[cfg(feature = "batch-engine")]
     pub(crate) fn filter_chunk_from_source<'f>(
         &self,
         source: FileSource<'f>,
@@ -2598,6 +2601,7 @@ impl ParquetDecoder {
         )
     }
 
+    #[cfg(feature = "batch-engine")]
     pub(crate) fn filter_chunk_from_source_for_rf<'f>(
         &self,
         source: FileSource<'f>,
@@ -2616,6 +2620,7 @@ impl ParquetDecoder {
         )
     }
 
+    #[cfg(feature = "batch-engine")]
     fn filter_chunk_from_source_impl<'f>(
         &self,
         source: FileSource<'f>,
@@ -3634,6 +3639,7 @@ impl ParquetDecoder {
         &[]
     }
 
+    #[cfg(feature = "batch-engine")]
     pub fn can_skip_row_group(
         &self,
         row_group_index: u32,
@@ -3663,6 +3669,7 @@ impl ParquetDecoder {
     /// - `-2`: row group survives (keep)
     /// - `-1`: row group eliminated by static `filters`
     /// - `>= 0`: row group eliminated by `rf_filters[ret as usize]`
+    #[cfg(feature = "batch-engine")]
     pub fn can_skip_row_group_with_rf(
         &self,
         row_group_index: u32,
@@ -3912,6 +3919,7 @@ impl ParquetDecoder {
 
     /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
     /// `file_data` (`mmap` mode). Returns surviving row intervals within `[0, rg_row_count)`.
+    #[cfg(feature = "batch-engine")]
     pub fn prune_row_group_pages(
         &self,
         row_group_index: u32,
@@ -3931,6 +3939,7 @@ impl ParquetDecoder {
     /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
     /// explicit-IO (or single-slice mmap) `buffers`. Returns surviving row intervals within
     /// `[0, rg_row_count)`.
+    #[cfg(feature = "batch-engine")]
     pub fn prune_row_group_pages_from_buffers(
         &self,
         row_group_index: u32,
@@ -3953,6 +3962,7 @@ impl ParquetDecoder {
     /// Evaluates static `filters` together with dynamic single-key [`RfPageFilterDesc`] runtime
     /// filters against page-level `ColumnIndex` + `OffsetIndex` metadata over mmap or explicit-IO
     /// `buffers`, recording per-RF `(pruned_pages, total_pages)` in `out_rf_page_stats`.
+    #[cfg(feature = "batch-engine")]
     #[allow(clippy::too_many_arguments)]
     pub fn prune_row_group_pages_from_buffers_with_rf(
         &self,
@@ -9962,6 +9972,7 @@ mod range_bounds_tests {
     }
 
     #[test]
+    #[cfg(feature = "batch-engine")]
     fn decode_rle_dictionary_binary_as_varchar_slice_layout_dict_and_filter() {
         use crate::allocator::TestAllocatorState;
         use crate::kernel::expr::tests::{state, Writer};

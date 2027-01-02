@@ -42,12 +42,16 @@ use parquet_format_safe::{ColumnIndex, OffsetIndex};
 use qdb_core::col_type::ColumnTypeTag;
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
+#[cfg(feature = "batch-engine")]
 use crate::kernel::expr::types::{tag as sql_tag, SqlType};
+#[cfg(feature = "batch-engine")]
 use crate::kernel::held::Shared;
+#[cfg(feature = "batch-engine")]
 use crate::kernel::runtime_filter::minmax::{
     cmp_decimal256, decimal128_to_i128, i128_to_decimal128, micro_to_exact_nano,
     nano_to_exact_micro, MinMax, MAX_MICRO_FOR_NANO, MIN_MICRO_FOR_NANO,
 };
+#[cfg(feature = "batch-engine")]
 use crate::kernel::runtime_filter::{are_key_types_compatible, FilterState, RuntimeFilter};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_chunk::ByteRange;
@@ -66,6 +70,7 @@ const MAX_MILLI_FOR_NANO: i64 = i64::MAX / 1_000_000;
 /// Single-key runtime filter descriptor passed to Parquet page-index pruning (`ColumnIndex` +
 /// `OffsetIndex`), supporting min/max range disjointness, null-page elimination, small exact-set
 /// checks, and constant-page `ExactBitset`/`SplitBloom` probes.
+#[cfg(feature = "batch-engine")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct RfPageFilterDesc {
@@ -77,6 +82,7 @@ pub struct RfPageFilterDesc {
     pub rf: *const Shared<RuntimeFilter>,
 }
 
+#[cfg(feature = "batch-engine")]
 const _: () = {
     assert!(std::mem::size_of::<RfPageFilterDesc>() == 16);
     assert!(std::mem::offset_of!(RfPageFilterDesc, parquet_col_idx) == 0);
@@ -1798,6 +1804,7 @@ pub fn prune_row_group_pages(
 /// Evaluates static `filters` together with dynamic single-key `rf_filters` against page-level
 /// `ColumnIndex` + `OffsetIndex` metadata, intersecting surviving intervals in O(P_total) and
 /// recording `(pruned_pages, total_pages)` per entry of `rf_filters` in `out_rf_page_stats`.
+#[cfg(feature = "batch-engine")]
 pub fn prune_row_group_pages_with_rf(
     rg_row_count: usize,
     filters: &[ColumnFilterPacked],
@@ -1863,6 +1870,7 @@ pub fn prune_row_group_pages_with_rf(
     Ok(finalize_surviving(surviving, rg_row_count))
 }
 
+#[cfg(feature = "batch-engine")]
 #[inline]
 fn is_date_timestamp_pair(a: SqlType, b: SqlType) -> bool {
     (a.tag() == sql_tag::DATE && b.tag() == sql_tag::TIMESTAMP)
@@ -1902,6 +1910,7 @@ fn decode_signed_be_256(bytes: &[u8]) -> [u64; 4] {
 /// a published single-key [`RuntimeFilter`] (null elimination, small exact-set range pruning,
 /// typed min/max disjointness, constant-chunk/page `ExactBitset`/`WordBloom` lookup, and
 /// row-group Parquet Bloom Filter probing). Zero false negatives.
+#[cfg(feature = "batch-engine")]
 pub(crate) fn can_skip_stats_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -> bool {
     let state = rf.state();
     if state == FilterState::Empty {
@@ -2438,7 +2447,7 @@ pub(crate) fn can_skip_stats_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -
     can_skip_bloom_by_rf(rf, stats, has_implicit_zeros)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "batch-engine"))]
 pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -> bool {
     can_skip_stats_by_rf(rf, stats)
 }
@@ -2446,6 +2455,7 @@ pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) ->
 /// Probes a row-group Parquet Bloom Filter bitset with a single-key [`RuntimeFilter`]'s small
 /// exact value set (`<= 64` distinct keys) or singleton min/max (`min == max`). Returns `true`
 /// iff every candidate key in `rf` is proven absent from `stats.bloom_bitset`.
+#[cfg(feature = "batch-engine")]
 fn can_skip_bloom_by_rf(
     rf: &RuntimeFilter,
     stats: &StatsInput<'_>,
@@ -2906,10 +2916,12 @@ fn can_skip_bloom_by_rf(
     false
 }
 
+#[cfg(feature = "batch-engine")]
 fn rf_could_contain_i64(rf: &RuntimeFilter, qdb_column_type: i32, value: i64) -> bool {
     !can_skip_signed64_page(rf, SqlType::of(qdb_column_type), value, value, true)
 }
 
+#[cfg(feature = "batch-engine")]
 fn can_skip_signed64_page(
     rf: &RuntimeFilter,
     probe_ty: SqlType,
@@ -4161,6 +4173,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "batch-engine")]
     fn rf_page_index_prunes_range_nulls_exact_gap_and_constant_pages() {
         use crate::kernel::held::{shared, Held};
         use crate::kernel::runtime_filter::{RuntimeFilterKeySpec, RuntimeFilterSpec};
@@ -4316,6 +4329,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "batch-engine")]
     fn rf_page_index_rejects_incompatible_types_and_external_narrowing_overflow() {
         use crate::allocator::TestAllocatorState;
         use crate::kernel::expr::types::SqlType;
@@ -4450,6 +4464,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "batch-engine")]
     fn rf_stats_bloom_and_extended_types_pruning() {
         use crate::allocator::TestAllocatorState;
         use crate::kernel::expr::types::SqlType;

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use arrow::array::{Array, Float64Array, ListArray};
 use common::encode::{generate_nulls, read_parquet_batches, write_parquet, ALL_NULL_PATTERNS};

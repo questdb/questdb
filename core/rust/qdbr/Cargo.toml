@@ -12,9 +12,17 @@ name = "questdbr"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["jni-exports"]
-# Rust consumers disable JVM entry points and own their decoder resources.
-jni-exports = []
+default = ["jni-exports", "batch-engine"]
+# Rust consumers (e.g. Enterprise `qdb-ent`) disable default features to link
+# only the allocator and Parquet read/write pipeline without JVM entry points
+# or the batch query execution engine.
+jni-exports = ["batch-engine"]
+batch-engine = [
+    "dep:regex-automata",
+    "dep:regex-syntax",
+    "dep:sha1",
+    "dep:sha2",
+]
 
 [dependencies]
 qdb-core = { path = "../qdb-core" }
@@ -38,7 +46,7 @@ memchr = "2"
 memmap2 = "0.9.11"
 # The automatons of regular expressions. The versions before 0.4.18 may find a
 # later match than the first of a pattern whose suffix is also inside a match.
-regex-automata = { version = "0.4.18", default-features = false, features = [
+regex-automata = { version = "0.4.18", optional = true, default-features = false, features = [
     "std",
     "syntax",
     "perf",
@@ -50,14 +58,14 @@ regex-automata = { version = "0.4.18", default-features = false, features = [
 ] }
 # The tables of Unicode: a version whose Unicode is that of the JDK, see
 # kernel/expr/ops/regex/unicode.rs.
-regex-syntax = { version = "=0.8.10", default-features = false, features = [
+regex-syntax = { version = "=0.8.10", optional = true, default-features = false, features = [
     "std",
     "unicode-bool",
     "unicode-gencat",
     "unicode-script",
 ] }
-sha1 = { version = "0.11", default-features = false }
-sha2 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", optional = true, default-features = false }
+sha2 = { version = "0.11", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -75,6 +83,16 @@ bytes = "1.11.1"
 tempfile = "3.23.0"
 rand = "0.10.1"
 criterion = "0.8.2"
+
+# Omit full DWARF for third-party dependencies (arrow, parquet, regex-automata,
+# zstd, etc.) in dev and test profiles. This cuts peak compiler/linker memory
+# and test binary sizes dramatically without affecting qdbr's own backtraces or
+# release codegen.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
 
 [profile.release]
 lto = true
@@ -112,39 +130,49 @@ harness = false
 [[bench]]
 name = "group"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "small_join"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "hash_join"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "latest"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "key_map"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "expr_ops"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "dictionary"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "index_set"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "time_join"
 harness = false
+required-features = ["batch-engine"]
 
 [[bench]]
 name = "runtime_filter"
 harness = false
+required-features = ["batch-engine"]

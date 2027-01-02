@@ -325,16 +325,7 @@ fn booleans(word: u64) -> [u8; 64] {
 }
 
 /// The 64 bits of `words` from bit `at` on. Those past the last word are 0.
-#[inline(always)]
-pub fn word_at(words: &[u64], at: usize) -> u64 {
-    let (word, shift) = (at / 64, at % 64);
-    let low = words.get(word).copied().unwrap_or(0) >> shift;
-    if shift == 0 {
-        low
-    } else {
-        low | words.get(word + 1).copied().unwrap_or(0) << (64 - shift)
-    }
-}
+pub use crate::kernel::simd::word_at;
 
 /// Where the rows stand that every conjunct since the last selection keeps.
 #[derive(Copy, Clone)]

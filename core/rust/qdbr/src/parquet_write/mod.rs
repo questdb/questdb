@@ -4,6 +4,7 @@ use qdb_core::col_type::nulls;
 pub mod array;
 pub(crate) mod decimal;
 pub mod dedup_sort;
+#[cfg(feature = "batch-engine")]
 pub mod direct_sink;
 pub(crate) mod encode;
 pub(crate) mod encoders;

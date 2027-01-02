@@ -116,48 +116,83 @@
 //! [`symbol_map`] finds the key of a text in a table's dictionary, and [`key_rows`] the rows of a
 //! frame that have one of some symbols, by an index or by the column.
 
+#[cfg(feature = "batch-engine")]
 pub mod agg;
+#[cfg(feature = "batch-engine")]
 pub mod bitmap_index;
+#[cfg(feature = "batch-engine")]
 mod boundary;
+#[cfg(feature = "batch-engine")]
 pub mod covering;
+#[cfg(feature = "batch-engine")]
 pub mod dictionary;
+#[cfg(feature = "batch-engine")]
 pub mod encode;
 pub mod error;
+#[cfg(feature = "batch-engine")]
 pub mod expr;
+#[cfg(feature = "batch-engine")]
 pub mod fill;
-#[cfg(test)]
+#[cfg(all(test, feature = "batch-engine"))]
 mod fixtures;
+#[cfg(feature = "batch-engine")]
 pub mod group;
 pub mod hash;
+#[cfg(feature = "batch-engine")]
 pub mod held;
+#[cfg(feature = "batch-engine")]
 pub mod join;
+#[cfg(feature = "batch-engine")]
 pub mod key_columns;
+#[cfg(feature = "batch-engine")]
 pub mod key_map;
+#[cfg(feature = "batch-engine")]
 pub mod key_rows;
+#[cfg(feature = "batch-engine")]
 mod key_runs;
+#[cfg(feature = "batch-engine")]
 pub mod key_spec;
+#[cfg(feature = "batch-engine")]
 pub mod latest;
+#[cfg(feature = "batch-engine")]
 pub mod levels;
 pub mod lists;
+#[cfg(feature = "batch-engine")]
 pub mod order_by;
+#[cfg(feature = "batch-engine")]
 pub mod partition;
+#[cfg(feature = "batch-engine")]
 mod per_driver;
+#[cfg(feature = "batch-engine")]
 pub mod pipeline;
+#[cfg(feature = "batch-engine")]
 pub mod prefetch;
+#[cfg(feature = "batch-engine")]
 pub mod progress;
+#[cfg(feature = "batch-engine")]
 pub mod rounds;
+#[cfg(feature = "batch-engine")]
 pub mod row_store;
+#[cfg(feature = "batch-engine")]
 pub mod runtime_filter;
+#[cfg(feature = "batch-engine")]
 pub mod sample_by;
 #[cfg(feature = "jni-exports")]
 mod series;
 pub mod simd;
+#[cfg(feature = "batch-engine")]
 pub mod sort;
+#[cfg(feature = "batch-engine")]
 pub mod symbol_map;
+#[cfg(feature = "batch-engine")]
 pub mod text_words;
+#[cfg(feature = "batch-engine")]
 pub mod time;
+#[cfg(feature = "batch-engine")]
 pub mod tokens;
+#[cfg(feature = "batch-engine")]
 pub mod unnest;
+#[cfg(feature = "batch-engine")]
 pub mod window;
 
 /// The most rows of a batch between two steps.

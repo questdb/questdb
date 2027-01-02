@@ -30,7 +30,10 @@
 //! reusing [`SimdRleStream`] and hoisted bounds checks with zero per-row 16-byte aux gather and
 //! zero string-byte access at decode time.
 
-use crate::kernel::group::dict_cache::MAX_DICT_CACHE_ENTRIES;
+/// Hard cap on cached dictionary entries per row group (1 MiB for `DictGroupCache`'s `u32`
+/// table, 32 KiB for `DictSeenBits`). Larger dictionaries fall back to materialized reads.
+pub const MAX_DICT_CACHE_ENTRIES: u32 = 262_144;
+
 #[cfg(test)]
 use crate::kernel::simd::{Isa, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};

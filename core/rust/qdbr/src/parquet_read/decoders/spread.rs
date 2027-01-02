@@ -217,7 +217,7 @@ impl<T: Copy> SimdTask for SpreadBytes<'_, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "batch-engine"))]
 mod tests {
     use super::*;
     #[cfg(unix)]

@@ -254,11 +254,13 @@ impl Simd for Avx512 {
         mask64x8::from_bitmask(lanes as u64)
     }
 
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn i64_to_f64(self, values: i64x8) -> f64x8 {
         values.cast()
     }
 
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
         // SAFETY: `Avx512` proves AVX-512DQ (`vcvttpd2qq`). Hardware returns `i64::MIN` for all

@@ -36,6 +36,7 @@ steps:
   - script: |
       cd core/rust/qdbr
       cargo clippy --all-targets --all-features -- -D warnings
+      cargo clippy --no-default-features --lib -- -D warnings
     displayName: "qdbr: cargo clippy"
     condition: ${{ parameters.shouldRun }}
   - script: |
@@ -56,15 +57,9 @@ steps:
   # kind contributes to test coverage.
   - bash: |
       set -eu
-      LINKER_FLAG=""
-      if [ "$(uname -s)" = "Linux" ]; then
-        for ld in mold lld; do
-          if printf 'int main(void){return 0;}\n' | cc "-fuse-ld=${ld}" -x c - -o /dev/null 2>/dev/null; then
-            LINKER_FLAG="-C link-arg=-fuse-ld=${ld}"
-            echo "Using Linux linker: ${ld}"
-            break
-          fi
-        done
+      LINKER_FLAG="$(bash ci/rust-linker-flags.sh core/rust/qdbr)"
+      if [ -n "${LINKER_FLAG}" ]; then
+        echo "Using Linux linker flag: ${LINKER_FLAG}"
       fi
       echo "##vso[task.setvariable variable=RUST_LINKER_FLAG]${LINKER_FLAG}"
     displayName: "Detect fast Linux linker"
@@ -76,6 +71,9 @@ steps:
       rm -rf $(Build.SourcesDirectory)/rust-lint-profraw $(Build.SourcesDirectory)/rust-lint-cargo-json
       mkdir -p $(Build.SourcesDirectory)/rust-lint-profraw $(Build.SourcesDirectory)/rust-lint-cargo-json
       LINKER_FLAG="$(RUST_LINKER_FLAG)"
+      export CARGO_INCREMENTAL=0
+      export CARGO_PROFILE_DEV_DEBUG=0
+      export CARGO_PROFILE_TEST_DEBUG=0
       export RUSTFLAGS="-C instrument-coverage -D warnings${LINKER_FLAG:+ ${LINKER_FLAG}}"
       export LLVM_PROFILE_FILE="$(Build.SourcesDirectory)/rust-lint-profraw/qdb-core-%m.profraw"
       cd core/rust/qdb-core
@@ -87,6 +85,9 @@ steps:
   - bash: |
       set -eux
       LINKER_FLAG="$(RUST_LINKER_FLAG)"
+      export CARGO_INCREMENTAL=0
+      export CARGO_PROFILE_DEV_DEBUG=0
+      export CARGO_PROFILE_TEST_DEBUG=0
       export RUSTFLAGS="-C instrument-coverage -D warnings${LINKER_FLAG:+ ${LINKER_FLAG}}"
       export LLVM_PROFILE_FILE="$(Build.SourcesDirectory)/rust-lint-profraw/qdb-parquet-meta-%m.profraw"
       cd core/rust/qdb-parquet-meta
@@ -98,11 +99,20 @@ steps:
   - bash: |
       set -eux
       LINKER_FLAG="$(RUST_LINKER_FLAG)"
+      export CARGO_INCREMENTAL=0
+      export CARGO_PROFILE_DEV_OPT_LEVEL=1
       export CARGO_PROFILE_TEST_OPT_LEVEL=1
+      export CARGO_PROFILE_DEV_DEBUG=0
+      export CARGO_PROFILE_TEST_DEBUG=0
+      export CARGO_PROFILE_DEV_CODEGEN_UNITS=16
+      export CARGO_PROFILE_TEST_CODEGEN_UNITS=16
       export RUSTFLAGS="-C instrument-coverage -D warnings${LINKER_FLAG:+ ${LINKER_FLAG}}"
       export LLVM_PROFILE_FILE="$(Build.SourcesDirectory)/rust-lint-profraw/qdbr-%m.profraw"
       cd core/rust/qdbr
-      cargo test --lib --bins --tests --no-run --message-format=json-render-diagnostics > "$(Build.SourcesDirectory)/rust-lint-cargo-json/qdbr.json"
+      # Compile unit-test and bin/integration targets in two phases so Cargo
+      # never runs two full qdbr rustc invocations concurrently in RAM.
+      cargo test --lib --no-run --message-format=json-render-diagnostics > "$(Build.SourcesDirectory)/rust-lint-cargo-json/qdbr.json"
+      cargo test --bins --tests --no-run --message-format=json-render-diagnostics >> "$(Build.SourcesDirectory)/rust-lint-cargo-json/qdbr.json"
       cargo test --lib --bins --tests --no-fail-fast
     displayName: "qdbr: cargo test (coverage)"
     condition: ${{ parameters.shouldRun }}
@@ -110,6 +120,9 @@ steps:
   - bash: |
       set -eux
       LINKER_FLAG="$(RUST_LINKER_FLAG)"
+      export CARGO_INCREMENTAL=0
+      export CARGO_PROFILE_DEV_DEBUG=0
+      export CARGO_PROFILE_TEST_DEBUG=0
       export RUSTFLAGS="-C instrument-coverage -D warnings${LINKER_FLAG:+ ${LINKER_FLAG}}"
       export LLVM_PROFILE_FILE="$(Build.SourcesDirectory)/rust-lint-profraw/parquet2-%m.profraw"
       export PARQUET2_IGNORE_PYARROW_TESTS=1
@@ -150,8 +163,9 @@ steps:
         # The executables the crate's test step built. Examples run no tests, and
         # target/debug/deps never held them, so they stay out.
         mapfile -t BINS < <(python3 -c 'import json, sys; sys.stdout.writelines(
-            m["executable"] + "\n" for m in map(json.loads, sys.stdin)
-            if m.get("executable") and "example" not in m["target"]["kind"])' \
+            exe + "\n" for exe in dict.fromkeys(
+                m["executable"] for m in map(json.loads, sys.stdin)
+                if m.get("executable") and "example" not in m["target"]["kind"]))' \
           < "$CARGO_JSON_DIR/$CRATE.json")
         if [ ${#BINS[@]} -eq 0 ]; then
           echo "No $CRATE test executables found in $CARGO_JSON_DIR/$CRATE.json"

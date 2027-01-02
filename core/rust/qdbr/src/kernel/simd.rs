@@ -85,6 +85,18 @@ pub use bytes::{has_any, Bytes};
 pub use neon::hash_lanes;
 pub use row_list::{first_rows, RowList, WORD};
 
+/// The 64 bits of `words` from bit `at` on. Those past the last word are 0.
+#[inline(always)]
+pub fn word_at(words: &[u64], at: usize) -> u64 {
+    let (word, shift) = (at / 64, at % 64);
+    let low = words.get(word).copied().unwrap_or(0) >> shift;
+    if shift == 0 {
+        low
+    } else {
+        low | words.get(word + 1).copied().unwrap_or(0) << (64 - shift)
+    }
+}
+
 use crate::kernel::error::{KernelError, KernelResult};
 use std::hint::select_unpredictable;
 use std::ops::Sub;
@@ -329,6 +341,7 @@ pub trait Simd: Bytes {
     }
 
     /// Java's `(double) long` of each lane, using native vector instructions where available.
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn i64_to_f64(self, values: i64x8) -> f64x8 {
         crate::kernel::expr::ops::cast::l2d(values)
@@ -339,6 +352,7 @@ pub trait Simd: Bytes {
     /// NaN lanes produce an unspecified (always valid, UB-free) integer: `i64::MIN` on AVX-512,
     /// `0` on AArch64 NEON and Scalar, and `cast::d2l` bits on SSE2/AVX2. Callers must mask NaN
     /// lanes separately.
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
         if cfg!(target_arch = "aarch64") {

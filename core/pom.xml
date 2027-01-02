@@ -652,6 +652,9 @@
                                     <path>${qdbr.path}</path>
                                     <release>${qdbr.release}</release>
                                     <copyTo>${project.build.directory}/classes/io/questdb/bin/${platform.dir.name}</copyTo>
+                                    <environmentVariables>
+                                        <RUSTFLAGS>${qdbr.rustflags}</RUSTFLAGS>
+                                    </environmentVariables>
                                 </configuration>
                             </execution>
                         </executions>
@@ -1088,7 +1091,9 @@
                                     <release>${qdbr.release}</release>
                                     <copyTo>${project.build.directory}/classes/io/questdb/bin/${platform.dir.name}</copyTo>
                                     <environmentVariables>
+                                        <CARGO_INCREMENTAL>0</CARGO_INCREMENTAL>
                                         <CARGO_PROFILE_DEV_OPT_LEVEL>1</CARGO_PROFILE_DEV_OPT_LEVEL>
+                                        <CARGO_PROFILE_DEV_DEBUG>0</CARGO_PROFILE_DEV_DEBUG>
                                         <RUSTFLAGS>${qdbr.rustflags}</RUSTFLAGS>
                                     </environmentVariables>
                                 </configuration>
@@ -1103,6 +1108,11 @@
                                     <path>rust/qdbr</path>
                                     <release>${qdbr.release}</release>
                                     <environmentVariables>
+                                        <CARGO_INCREMENTAL>0</CARGO_INCREMENTAL>
+                                        <CARGO_PROFILE_DEV_OPT_LEVEL>1</CARGO_PROFILE_DEV_OPT_LEVEL>
+                                        <CARGO_PROFILE_DEV_DEBUG>0</CARGO_PROFILE_DEV_DEBUG>
+                                        <CARGO_PROFILE_TEST_OPT_LEVEL>1</CARGO_PROFILE_TEST_OPT_LEVEL>
+                                        <CARGO_PROFILE_TEST_DEBUG>0</CARGO_PROFILE_TEST_DEBUG>
                                         <RUSTFLAGS>${qdbr.rustflags}</RUSTFLAGS>
                                         <LLVM_PROFILE_FILE>questdbr-cargo-test.profraw</LLVM_PROFILE_FILE>
                                     </environmentVariables>

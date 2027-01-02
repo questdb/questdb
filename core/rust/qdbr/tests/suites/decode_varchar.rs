@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use parquet::basic::LogicalType;
 use parquet::data_type::ByteArray;

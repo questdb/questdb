@@ -83,14 +83,11 @@ jobs:
           fi
           export RUSTFLAGS="${BASE_RUSTFLAGS}"
           if [ "$(uname -s)" = "Linux" ]; then
-            for ld in mold lld; do
-              if printf 'int main(void){return 0;}\n' | cc "-fuse-ld=${ld}" -x c - -o /dev/null 2>/dev/null \
-                && printf 'int f(void){return 0;}\n' | cc -shared -fPIC "-fuse-ld=${ld}" -x c - -o /dev/null 2>/dev/null; then
-                export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-fuse-ld=${ld}"
-                echo "Using Linux linker: ${ld}"
-                break
-              fi
-            done
+            LINKER_FLAG="$(bash ci/rust-linker-flags.sh core/rust/qdbr)"
+            if [ -n "${LINKER_FLAG}" ]; then
+              export RUSTFLAGS="${RUSTFLAGS} ${LINKER_FLAG}"
+              echo "Using Linux linker flag: ${LINKER_FLAG}"
+            fi
           fi
           if [ "${IS_COVERAGE}" = "true" ]; then
             (cd core/rust/qdbr && cargo build --lib --target-dir ../../target/rust-maven-plugin/qdbr)
@@ -110,6 +107,10 @@ jobs:
           ${{ if eq(parameters.isCoverage, true) }}:
             IS_COVERAGE: "true"
             CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+            # llvm-cov reads __llvm_covmap sections emitted by -C instrument-coverage and does not
+            # need DWARF debug info; omitting debug info shrinks the coverage library by ~6-8x and
+            # slashes compile/link RAM while keeping identical line/branch coverage.
+            CARGO_PROFILE_DEV_DEBUG: "0"
           ${{ else }}:
             IS_COVERAGE: "false"
             # Override Cargo.toml's Fat LTO + codegen-units=1 for PR and test CI builds;

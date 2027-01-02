@@ -11,6 +11,7 @@ use crate::parquet_read::decode_column::{
     pre_reserve_output_buffers, reconstruct_descriptor, DecodeColumnOptions,
 };
 use crate::parquet_read::decode_progress::{ChunkState, WantedRows, WindowDecode};
+#[cfg(feature = "batch-engine")]
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page_index::ValidatedOffsetIndex;
 use crate::parquet_read::row_groups::{
@@ -852,6 +853,7 @@ fn row_group_block<'a>(
 
 /// The chunk of column `column_idx` in row group `row_group_index` of the file of `source`,
 /// whose dictionary may filter the rows that [`decode_row_group`] decodes as `to_column_type`.
+#[cfg(feature = "batch-engine")]
 pub fn filter_chunk<'a>(
     source: ColumnChunkSource<'a>,
     parquet_meta_reader: &ParquetMetaReader,
@@ -921,6 +923,7 @@ pub fn filter_chunk<'a>(
 
 /// Like [`filter_chunk`], but enables UTF-8 `SYMBOL` dictionary filtering for single-key dynamic
 /// runtime filters via [`FilterChunk::new_for_rf`].
+#[cfg(feature = "batch-engine")]
 pub fn filter_chunk_for_rf<'a>(
     source: ColumnChunkSource<'a>,
     parquet_meta_reader: &ParquetMetaReader,

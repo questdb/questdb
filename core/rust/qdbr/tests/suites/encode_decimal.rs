@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use arrow::array::{Array, Decimal128Array, Decimal256Array};
 use arrow::record_batch::RecordBatch;

@@ -45,7 +45,7 @@ use parquet2::page::{DataPageHeader, DataPageHeaderExt};
 use parquet2::read::{SlicedDataPage, SlicedPage};
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::kernel::expr::filter::word_at;
+use crate::kernel::simd::word_at;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_chunk::{ByteRange, ColumnChunk};
 use crate::parquet_read::decode::{

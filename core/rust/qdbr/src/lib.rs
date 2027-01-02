@@ -23,7 +23,7 @@
  ******************************************************************************/
 
 #![feature(allocator_api)]
-#![feature(maybe_uninit_fill)]
+#![cfg_attr(feature = "batch-engine", feature(maybe_uninit_fill))]
 #![feature(portable_simd)]
 #![feature(stmt_expr_attributes)]
 // Enterprise links the crate without the entry points, which are the only users of some of it.
@@ -32,6 +32,7 @@ extern crate core;
 pub extern crate jni;
 
 pub mod allocator;
+#[cfg(feature = "batch-engine")]
 pub mod csv_read;
 #[cfg(feature = "jni-exports")]
 pub mod ffi;
@@ -44,6 +45,7 @@ pub mod parquet_read;
 pub mod parquet_write;
 #[cfg(feature = "jni-exports")]
 pub mod qwp_zstd;
+#[cfg(feature = "batch-engine")]
 pub mod spill;
 #[cfg(feature = "jni-exports")]
 mod wal_lock;

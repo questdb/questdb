@@ -327,11 +327,13 @@ impl Simd for Neon {
         !self.is_finite_f64(values)
     }
 
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn i64_to_f64(self, values: i64x8) -> f64x8 {
         values.cast()
     }
 
+    #[cfg(feature = "batch-engine")]
     #[inline(always)]
     fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
         values.cast()

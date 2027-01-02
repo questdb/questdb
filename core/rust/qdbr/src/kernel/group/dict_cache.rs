@@ -41,7 +41,7 @@ use alloc_checked::claim::Claim;
 
 /// Hard cap on cached dictionary entries per row group (1 MiB for `DictGroupCache`'s `u32`
 /// table, 32 KiB for `DictSeenBits`). Larger dictionaries fall back to materialized reads.
-pub const MAX_DICT_CACHE_ENTRIES: u32 = 262_144;
+pub use crate::parquet_read::decoders::rle_dict_codes::MAX_DICT_CACHE_ENTRIES;
 
 /// Sentinel in [`DictGroupCache::code_to_group`]: code has not yet been resolved in `KeyMap`.
 pub const UNMAPPED: u32 = u32::MAX;

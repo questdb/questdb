@@ -10,8 +10,6 @@
 //! These tests drive QuestDB's `ParquetWriter` and read the result back with the
 //! independent Arrow `parquet` reader.
 
-mod common;
-
 use std::io::Cursor;
 use std::sync::Arc;
 

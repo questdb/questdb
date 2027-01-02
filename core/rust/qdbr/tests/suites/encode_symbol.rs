@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use arrow::array::{Array, StringArray};
 use common::encode::{

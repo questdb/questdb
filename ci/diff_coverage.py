@@ -408,8 +408,21 @@ def rust_toolchain(root):
 def rust_env(root, profile_pattern):
     # RUSTFLAGS replaces the "-D warnings" from core/rust/qdbr/.cargo/config.toml, so repeat it.
     # The explicit --target keeps the flags off build scripts and proc macros.
+    flags = '-D warnings -C instrument-coverage -Zcoverage-options=branch'
+    if platform.system() == 'Linux':
+        linker_script = root / 'ci/rust-linker-flags.sh'
+        if linker_script.is_file():
+            res = subprocess.run(
+                ['bash', str(linker_script), str(root / 'core/rust/qdbr')],
+                capture_output=True, text=True, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                flags += ' ' + res.stdout.strip()
     return dict(os.environ,
-                RUSTFLAGS='-D warnings -C instrument-coverage -Zcoverage-options=branch',
+                RUSTFLAGS=flags,
+                CARGO_PROFILE_DEV_OPT_LEVEL='1',
+                CARGO_PROFILE_TEST_OPT_LEVEL='1',
+                CARGO_PROFILE_DEV_DEBUG='0',
+                CARGO_PROFILE_TEST_DEBUG='0',
                 CARGO_TARGET_DIR=str(root / 'core/rust/qdbr/target/coverage'),
                 LLVM_PROFILE_FILE=str(profile_pattern))
 

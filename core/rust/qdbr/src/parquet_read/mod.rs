@@ -22,6 +22,7 @@ pub mod decode_column;
 pub mod decode_progress;
 pub mod decoders;
 mod decompress;
+#[cfg(feature = "batch-engine")]
 pub mod dictionary_filter;
 #[cfg(feature = "jni-exports")]
 pub mod jni;

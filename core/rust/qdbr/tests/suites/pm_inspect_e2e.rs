@@ -3,7 +3,7 @@
 //! Each test creates parquet + `_pm` files in a temp directory, invokes the
 //! binary via `std::process::Command`, and asserts on stdout/stderr/exit code.
 
-mod common;
+use crate::common;
 
 use std::io::Cursor;
 use std::path::PathBuf;

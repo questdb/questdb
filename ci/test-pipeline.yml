@@ -111,18 +111,6 @@ stages:
           expectedArch: aarch64
           condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
 
-  # Verifies the shipped default query engine (legacy) on griffin + cairo and explicit buffered I/O
-  # reads (io) on the batch engine suites, reusing the release Rust artifact from BuildRustLibrary.
-  - stage: SelfHostedRunEngineAndReadModes
-    displayName: "SelfHosted legacy engine & explicit reads"
-    # succeeded(): the legs need the Rust library BuildRustLibrary published.
-    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
-    dependsOn:
-      - CheckChanges
-      - BuildRustLibrary
-    jobs:
-      - template: templates/self-hosted-batch-read-job.yml
-
   # Builds the coverage-instrumented Rust library once when a non-fork PR changes Rust code,
   # so the six coverage legs download it instead of each compiling qdbr for 18-60 minutes.
   - stage: BuildRustCoverage

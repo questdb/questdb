@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{
     encode_decode_byte_array, encode_decode_byte_array_filtered, every_other_row_filter,

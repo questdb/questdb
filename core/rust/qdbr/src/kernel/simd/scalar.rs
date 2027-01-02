@@ -92,10 +92,12 @@ impl Simd for Scalar {
         i32x16::from_array(sums)
     }
 
+    #[cfg(feature = "batch-engine")]
     fn i64_to_f64(self, values: i64x8) -> f64x8 {
         f64x8::from_array(values.to_array().map(|v| v as f64))
     }
 
+    #[cfg(feature = "batch-engine")]
     fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
         i64x8::from_array(values.to_array().map(|v| v as i64))
     }

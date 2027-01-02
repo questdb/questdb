@@ -35,8 +35,7 @@
 //! takes hundreds of cycles on the CPUs before Zen 3 that run it in microcode.
 
 use super::row_bits::RowBits;
-use crate::kernel::expr::filter::word_at;
-use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use crate::kernel::simd::{dispatch, word_at, Simd, SimdTask, Tier};
 use std::simd::u64x8;
 
 /// The words that spread at once.
