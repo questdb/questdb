@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.BatchCopier;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BufferPool;
+import io.questdb.griffin.batch.ChainTraits;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.SegmentInput;
@@ -63,6 +64,7 @@ public final class PhysicalParallelMerge extends PhysicalSegmentInput {
     private final BatchCopier copier;
     private final int drivers;
     private final boolean isAscending;
+    private final boolean isRowPreserving;
     private final RecordMetadata metadata;
     private final int timestampIndex;
     private boolean isFixed;
@@ -87,6 +89,29 @@ public final class PhysicalParallelMerge extends PhysicalSegmentInput {
         this.timestampIndex = timestampIndex;
         this.isAscending = isAscending;
         this.drivers = drivers;
+        boolean preserving = true;
+        for (int i = 0, n = branches.size(); i < n; i++) {
+            final Branch branch = branches.getQuick(i);
+            if (!ChainTraits.ofPhysical(branch.stages).isRowPreserving()
+                    || branch.table.getDictionaryConjuncts().size() > 0) {
+                preserving = false;
+                break;
+            }
+        }
+        this.isRowPreserving = preserving;
+    }
+
+    @Override
+    public boolean countsRows() {
+        return isRowPreserving;
+    }
+
+    /**
+     * Whether every branch keeps every row of its underlying table scan (no residual, filter stage, or
+     * dictionary filter), enabling exact O(1) row counts and O(K log N) rank-window LIMIT seeks.
+     */
+    public boolean isRowPreserving() {
+        return isRowPreserving;
     }
 
     @Override
@@ -121,7 +146,7 @@ public final class PhysicalParallelMerge extends PhysicalSegmentInput {
                     : null;
             try {
                 return new ParallelMergeInput(readers, tables, isAscending, ColumnType.isTimestampNano(metadata.getColumnType(timestampIndex)),
-                        isFixed, copier.fixedRowBytes(), limitBounds);
+                        isFixed, isRowPreserving, copier.fixedRowBytes(), limitBounds);
             } catch (Throwable th) {
                 Misc.free(limitBounds, th);
                 throw th;

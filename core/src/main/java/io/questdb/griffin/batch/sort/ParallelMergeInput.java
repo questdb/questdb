@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.sort;
 
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
@@ -38,13 +39,17 @@ import io.questdb.griffin.batch.SharedOpen;
 import io.questdb.griffin.batch.join.FrameTable;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.join.TableRows;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeSlices;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -54,10 +59,11 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * On {@link #prepare(int, SegmentPreparation.Host)}, {@link MergeRanges} partitions the {@code K} open
  * {@link FrameTable} branches into disjoint time ranges (or takes a 1-range owner-thread shortcut via
- * {@link SegmentPreparation.Host#useOwner()} when {@code activeDriverCount == 1} or total rows fit within
- * {@link MergeRanges#PARALLEL_MERGE_MIN_ROWS}). Each driver claims one range at a time, slices every branch to that
- * range via {@link NativeSlices}, and runs a driver-local {@link BatchMerge} whose output flows directly into any
- * fused downstream stages on the same driver.
+ * {@link SegmentPreparation.Host#useOwner()} when {@code activeDriverCount == 1} or the active window fits within
+ * {@link MergeRanges#PARALLEL_MERGE_MIN_ROWS}). When all branches are row-preserving and seekable, a downstream
+ * {@link BatchLimit} pushes its global rank window {@code [lo, hi)} via {@link #limitRows(long, long)}, allowing
+ * {@link MergeRanges} to seek to the exact {@code [t_lo, t_hi]} timestamp window in {@code O(K log N)} without
+ * materializing skipped rows.
  */
 final class ParallelMergeInput implements SegmentInput {
     private final @Nullable LimitBounds briefLimit;
@@ -66,6 +72,7 @@ final class ParallelMergeInput implements SegmentInput {
     private final ObjList<SharedOpen.Hold<SqlExecutionContext>> holds;
     private final boolean isAscending;
     private final boolean isFixed;
+    private final boolean isRowPreserving;
     private final BatchOpen.Step openTables = this::openTables;
     private final long ownedRowBytes;
     private final MergeRanges ranges;
@@ -73,22 +80,40 @@ final class ParallelMergeInput implements SegmentInput {
     private final ObjList<Reader> readers;
     private final ObjList<FrameTable> tables;
 
+    private long calculatedSize = -1;
+    private boolean canSeekExact;
+    private boolean hasCalculatedSize;
+    private boolean hasRowLimit;
     private boolean isBriefExecution;
     private boolean isPrepared;
+    private long limitHi = Long.MAX_VALUE;
+    private long limitLo;
+    private @Nullable MemoryTracker memoryTracker;
     private volatile int nextRange;
     private int openedTables;
     private @Nullable BatchTestHooks.PendingInjection pendingInjection;
+    private long preDynamicFilterReportedSize = -1;
     private int rangeCount;
+    private long reportedSize = -1;
     private long rowBound;
 
-    ParallelMergeInput(ObjList<Reader> readers, ObjList<FrameTable> tables, boolean isAscending, boolean isOutputNano,
-                       boolean isFixed, long ownedRowBytes, @Nullable LimitBounds briefLimit) {
+    ParallelMergeInput(
+            ObjList<Reader> readers,
+            ObjList<FrameTable> tables,
+            boolean isAscending,
+            boolean isOutputNano,
+            boolean isFixed,
+            boolean isRowPreserving,
+            long ownedRowBytes,
+            @Nullable LimitBounds briefLimit
+    ) {
         this.briefLimit = briefLimit;
         this.readers = readers;
         this.firstMerge = readers.size() > 0 ? readers.getQuick(0).merge : null;
         this.tables = tables;
         this.isAscending = isAscending;
         this.isFixed = isFixed;
+        this.isRowPreserving = isRowPreserving;
         this.ownedRowBytes = ownedRowBytes;
         this.ranges = new MergeRanges(tables, isAscending, isOutputNano);
         this.holds = new ObjList<>(tables.size());
@@ -107,12 +132,21 @@ final class ParallelMergeInput implements SegmentInput {
     @Override
     public void beginOpen(BatchOpen open) throws SqlException {
         ranges.reset();
+        calculatedSize = -1;
+        canSeekExact = false;
+        hasCalculatedSize = false;
+        hasRowLimit = false;
         isBriefExecution = false;
         isPrepared = false;
+        limitLo = 0;
+        limitHi = Long.MAX_VALUE;
+        memoryTracker = open.getExecutionContext().getMemoryTracker();
         nextRange = 0;
         openedTables = 0;
         pendingInjection = open.getExecutionContext().getCairoEngine().getBatchTestHooks().getPendingInjection();
+        preDynamicFilterReportedSize = -1;
         rangeCount = 0;
+        reportedSize = -1;
         rowBound = 0;
         if (briefLimit != null) {
             briefLimit.initFunctions(null, open.getExecutionContext());
@@ -127,17 +161,29 @@ final class ParallelMergeInput implements SegmentInput {
         }
     }
 
-    private void openTables(BatchOpen open) throws SqlException {
-        final SqlExecutionContext executionContext = open.getExecutionContext();
-        for (int n = tables.size(); openedTables < n; openedTables++) {
-            holds.getQuick(openedTables).attach(executionContext);
-            rowBound += tables.getQuick(openedTables).getRowCount();
+    @Override
+    public long calculateSize() {
+        if (!isRowPreserving) {
+            return -1;
         }
+        if (hasCalculatedSize) {
+            return calculatedSize;
+        }
+        long size = 0;
+        for (int b = 0, n = tables.size(); b < n; b++) {
+            size = BatchSource.unionSize(size, tables.getQuick(b).getScan().calculateSize());
+            if (size < 0) {
+                break;
+            }
+        }
+        calculatedSize = size;
+        hasCalculatedSize = true;
+        return size;
     }
 
     @Override
-    public long calculateSize() {
-        return -1;
+    public boolean canLimitRows() {
+        return canSeekExact;
     }
 
     @Override
@@ -148,6 +194,7 @@ final class ParallelMergeInput implements SegmentInput {
     @Override
     public void close() {
         Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, ranges);
         failure = Misc.freeBestEffort(failure, briefLimit);
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(failure, readers));
     }
@@ -173,6 +220,20 @@ final class ParallelMergeInput implements SegmentInput {
     }
 
     @Override
+    public boolean isExactRowLimit() {
+        // Range clipping keeps the full tie bucket at the upper boundary timestamp so BatchLimit enforces takeLeft.
+        return false;
+    }
+
+    @Override
+    public void limitRows(long lo, long hi) {
+        assert canSeekExact && !isPrepared;
+        hasRowLimit = true;
+        limitLo = Math.max(0L, lo);
+        limitHi = Math.max(limitLo, hi);
+    }
+
+    @Override
     public boolean needsPreparation(int phase) {
         return phase == 0;
     }
@@ -190,11 +251,16 @@ final class ParallelMergeInput implements SegmentInput {
     }
 
     @Override
+    public long preDynamicFilterReportedSize() {
+        return preDynamicFilterReportedSize;
+    }
+
+    @Override
     public int prepare(int phase, SegmentPreparation.Host host) {
         assert phase == 0;
         if (!isPrepared) {
             final int targetDrivers = isBriefExecution && !isFixed ? 1 : host.getActiveDriverCount();
-            rangeCount = ranges.prepare(targetDrivers, isFixed, pendingInjection);
+            rangeCount = ranges.prepare(targetDrivers, isFixed, hasRowLimit, limitLo, limitHi, memoryTracker, pendingInjection);
             isPrepared = true;
             if (rangeCount <= 1 && !isFixed) {
                 host.useOwner();
@@ -205,13 +271,22 @@ final class ParallelMergeInput implements SegmentInput {
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
-        ranges.reset();
+        failure = ranges.release(failure);
+        calculatedSize = -1;
+        canSeekExact = false;
+        hasCalculatedSize = false;
+        hasRowLimit = false;
         isBriefExecution = false;
         isPrepared = false;
+        limitLo = 0;
+        limitHi = Long.MAX_VALUE;
+        memoryTracker = null;
         nextRange = 0;
         openedTables = 0;
         pendingInjection = null;
+        preDynamicFilterReportedSize = -1;
         rangeCount = 0;
+        reportedSize = -1;
         rowBound = 0;
         if (briefLimit != null) {
             failure = briefLimit.release(failure);
@@ -224,7 +299,7 @@ final class ParallelMergeInput implements SegmentInput {
 
     @Override
     public long reportedSize() {
-        return -1;
+        return reportedSize;
     }
 
     @Override
@@ -241,12 +316,62 @@ final class ParallelMergeInput implements SegmentInput {
     public void stop() {
     }
 
+    private static boolean isBranchSeekable(TableScan scan) {
+        if (!scan.canCountRows() || !scan.canLimitRows()) {
+            return false;
+        }
+        if (!(scan.getPageFrameCursor() instanceof TablePageFrameCursor cursor)
+                || cursor.hasActivePushdownFilter()
+                || cursor.hasCustomFrames()
+                || cursor.hasInexactFrames()
+                || cursor.hasLeadFrames()) {
+            return false;
+        }
+        final TableReader reader = cursor.getTableReader();
+        if (reader == null || reader.hasAnyDelta() || reader.hasCatalogPartitions()) {
+            return false;
+        }
+        final int scanTsIndex = scan.getMetadata().getTimestampIndex();
+        if (scanTsIndex < 0) {
+            return false;
+        }
+        final int tableTsIndex = reader.getMetadata().getTimestampIndex();
+        final boolean isDesignatedTs = tableTsIndex >= 0 && tableTsIndex == cursor.getColumnMapping().getColumnIndex(scanTsIndex);
+        return !reader.hasParquetPartitions() || isDesignatedTs;
+    }
+
     private synchronized boolean claim(Reader reader) {
         if (nextRange >= rangeCount) {
             return false;
         }
         reader.range = nextRange++;
         return true;
+    }
+
+    private void openTables(BatchOpen open) throws SqlException {
+        final SqlExecutionContext executionContext = open.getExecutionContext();
+        for (int n = tables.size(); openedTables < n; openedTables++) {
+            holds.getQuick(openedTables).attach(executionContext);
+        }
+        long bound = 0;
+        long reported = isRowPreserving ? 0 : -1;
+        long preDynReported = isRowPreserving ? 0 : -1;
+        boolean seekable = isRowPreserving;
+        for (int b = 0, n = tables.size(); b < n; b++) {
+            final TableScan scan = tables.getQuick(b).getScan();
+            bound = BatchSource.unionSize(bound, scan.rowBound());
+            if (isRowPreserving) {
+                reported = BatchSource.unionSize(reported, scan.reportedSize());
+                preDynReported = BatchSource.unionSize(preDynReported, scan.preDynamicFilterReportedSize());
+                if (seekable && !isBranchSeekable(scan)) {
+                    seekable = false;
+                }
+            }
+        }
+        rowBound = bound;
+        reportedSize = reported;
+        preDynamicFilterReportedSize = preDynReported;
+        canSeekExact = seekable;
     }
 
     /**
@@ -258,6 +383,7 @@ final class ParallelMergeInput implements SegmentInput {
         private final BatchMerge merge;
         private final BufferPool pool;
         private final ObjList<SlicesHandle> slices;
+        private int batchRows = BatchRuntime.BATCH_ROW_COUNT;
         private SqlExecutionContext context;
         private ParallelMergeInput input;
         private int range;
@@ -271,6 +397,7 @@ final class ParallelMergeInput implements SegmentInput {
 
         @Override
         public void beginOpen(BatchOpen open) throws SqlException {
+            batchRows = BatchRuntime.BATCH_ROW_COUNT;
             context = open.getExecutionContext();
             pool.open(context);
             merge.beginOpen(open);
@@ -356,6 +483,18 @@ final class ParallelMergeInput implements SegmentInput {
             final boolean isAscending = input.isAscending;
             final boolean hasNulls = ranges.hasNulls(range);
             CairoException.rethrowCleanupFailure(merge.resetForNextRange(null));
+            final long residualSkip = range == 0 ? ranges.getResidualSkip() : 0L;
+            if (residualSkip > 0) {
+                merge.setSkipRows(residualSkip);
+            }
+            if (input.hasRowLimit && input.rangeCount == 1) {
+                final long cap = Math.min(batchRows, Math.max(1L, ranges.getWindowRows()));
+                merge.demand(cap, cap);
+            } else if (batchRows < BatchRuntime.BATCH_ROW_COUNT) {
+                merge.demand(batchRows, batchRows);
+            } else {
+                merge.demand(Long.MAX_VALUE, Long.MAX_VALUE);
+            }
             for (int b = 0, n = branchRows.size(); b < n; b++) {
                 final SlicesHandle handle = slices.getQuick(b);
                 final long address = handle.open(context);
@@ -373,6 +512,7 @@ final class ParallelMergeInput implements SegmentInput {
 
         @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
+            batchRows = BatchRuntime.BATCH_ROW_COUNT;
             failure = merge.release(failure);
             for (int b = 0, n = slices.size(); b < n; b++) {
                 try {
@@ -390,6 +530,11 @@ final class ParallelMergeInput implements SegmentInput {
             for (int b = 0, n = branchRows.size(); b < n; b++) {
                 branchRows.getQuick(b).getPipeline().batchByteLimit = bytes;
             }
+        }
+
+        @Override
+        public void setBatchRows(int rows) {
+            this.batchRows = Math.max(1, rows);
         }
     }
 

@@ -134,6 +134,30 @@ public interface SegmentInput extends QuietCloseable {
     }
 
     /**
+     * Whether {@link #limitRows(long, long)} can seek and bound rows directly on this input when
+     * {@link #getScan()} is null.
+     */
+    default boolean canLimitRows() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #limitRows(long, long)} bounds output to at most {@code hi - lo} rows without trailing ties,
+     * see {@link io.questdb.griffin.batch.scan.ScanAccess#isExactRowLimit()}.
+     */
+    default boolean isExactRowLimit() {
+        return true;
+    }
+
+    /**
+     * Seeks and bounds this input to global rank window {@code [lo, hi)} until the next {@link #beginOpen}.
+     * Call before the first {@link #prepare}, only when {@link #canLimitRows()} is true.
+     */
+    default void limitRows(long lo, long hi) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * Whether the drivers of any nested segment inside this input may open late, see {@link SegmentRows#canOpenLate()}.
      */
     default boolean canOpenDriversLate() {

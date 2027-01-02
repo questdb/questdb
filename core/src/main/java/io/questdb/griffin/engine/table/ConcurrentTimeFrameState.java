@@ -158,6 +158,10 @@ public class ConcurrentTimeFrameState implements Mutable, QuietCloseable {
         waitContext = context;
     }
 
+    public boolean isPartitionOpened(int partitionIndex) {
+        return partitionOpened.getVolatile(partitionIndex) != 0;
+    }
+
     public boolean tryEnsurePartitionOpened(int partitionIndex) {
         if (partitionOpened.getVolatile(partitionIndex) != 0) {
             return true;

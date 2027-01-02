@@ -37,6 +37,7 @@ import io.questdb.griffin.batch.SegmentRows;
 import io.questdb.griffin.batch.SegmentSpec;
 import io.questdb.griffin.batch.join.PhysicalJoinSides;
 import io.questdb.griffin.batch.scan.PhysicalScanInput;
+import io.questdb.griffin.batch.sort.PhysicalParallelMerge;
 import io.questdb.griffin.batch.window.PhysicalAdaptiveWindowInput;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
@@ -225,7 +226,10 @@ public final class PhysicalSegmentRows implements QuietCloseable {
      * open rows tell, none, in columns that the scan reads.
      */
     boolean isScanProjection() {
-        return input instanceof PhysicalScanInput scan && !scan.isIndexed() && traits.isProjection() && !preparations.hasWaitingGate();
+        return (input instanceof PhysicalScanInput scan && !scan.isIndexed()
+                || input instanceof PhysicalParallelMerge merge && merge.isRowPreserving())
+                && traits.isProjection()
+                && !preparations.hasWaitingGate();
     }
 
     /**

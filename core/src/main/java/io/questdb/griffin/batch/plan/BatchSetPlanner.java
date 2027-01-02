@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.plan;
 
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.ChainTraits;
 import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.PhysicalConcat;
 import io.questdb.griffin.batch.expr.PhysicalCast;
@@ -469,12 +470,17 @@ final class BatchSetPlanner {
      */
     private @Nullable PlanRows tryParallelMerge(SetOperationPlan operation, int base, int top, int orderIndex, boolean isDescending,
                                                 BatchDelivery delivery) throws SqlException {
+        final boolean isParallel = state.parallelism().isParallel();
         final LimitPlan briefLimit = delivery.limit();
         final LimitPlan runtimeBriefLimit = briefLimit != null && BatchOperatorLowering.constantBounds(briefLimit) == null
                 ? briefLimit
                 : null;
-        if (!state.parallelism().isParallel()
-                || (briefLimit != null && (runtimeBriefLimit == null || BatchOpen.canSuspend(briefLimit.getLo(), briefLimit.getHi())))
+        final boolean isConstantBriefLimit = briefLimit != null
+                && (runtimeBriefLimit == null || BatchOpen.canSuspend(briefLimit.getLo(), briefLimit.getHi()));
+        // On 1 driver, keep full scans and constant small LIMITs on PhysicalMerge, while enabling seekable
+        // row-preserving LIMIT windows (e.g. LIMIT offset, hi; LIMIT -N; bind-variable LIMITs) to use O(K log N) seek.
+        if ((!isParallel && !delivery.isLimited())
+                || isConstantBriefLimit
                 || operation.getRightBranchSort() != null
                 || orderIndex < 0
                 || state.parallelMergeDeclined.contains(operation)
@@ -556,6 +562,10 @@ final class BatchSetPlanner {
                     }
                 }
                 compiledBranch.finalMeta = currentMeta;
+                if (!isParallel && (spec.scan.getResidual() != null || !ChainTraits.ofPhysical(stages).isRowPreserving())) {
+                    freeCompiled(compiled, null);
+                    return null;
+                }
             }
         } catch (Throwable th) {
             freeCompiled(compiled, th);
@@ -624,8 +634,10 @@ final class BatchSetPlanner {
             metadata.setTimestampIndex(PhysicalProperties.timestampIndex(operation));
             node = new ExplainNode("Merge Union All")
                     .detail("order", generator.explainer.orderText(operation.getOutput(), orderIndex, isDescending, false))
-                    .output(metadata).keepRows()
-                    .choice(state.parallelism().parallel("merges time ranges in parallel"));
+                    .output(metadata).keepRows();
+            if (drivers > 1) {
+                node.choice(state.parallelism().parallel("merges time ranges in parallel"));
+            }
             merge = new PhysicalParallelMerge(branches, metadata, orderIndex, !isDescending, drivers, runtimeBriefLimit);
         } catch (Throwable th) {
             freeCompiled(compiled, th);

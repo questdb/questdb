@@ -38,6 +38,16 @@ public final class SortTestHooks {
     }
 
     @TestOnly
+    public static boolean batchMergeShouldGatherNatively(int totalRows, long stretchCount) {
+        return BatchMerge.shouldGatherNatively(totalRows, stretchCount);
+    }
+
+    @TestOnly
+    public static long mergeRangesAtOrBelow(long time, boolean isInputNs, boolean isOutputNs) {
+        return MergeRanges.atOrBelow(time, isInputNs, isOutputNs);
+    }
+
+    @TestOnly
     public static long mergeRangesBeforeBorder(long border, boolean isInputNs, boolean isOutputNs) {
         return MergeRanges.beforeBorder(border, isInputNs, isOutputNs);
     }

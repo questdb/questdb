@@ -1375,6 +1375,62 @@ public final class BatchOperatorWhiteBoxVerifiers {
                 }
             }
         }
+        // Verify MergeRanges.atOrBelow and beforeBorder exact equivalence across signed extremes & epoch 0
+        final long[] testOutThresholds = {
+                Long.MIN_VALUE,
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE / 1_000L - 1L,
+                Long.MIN_VALUE / 1_000L,
+                Long.MIN_VALUE / 1_000L + 1L,
+                -2_000L, -2L, -1L, 0L, 1L, 2L, 2_000L,
+                Long.MAX_VALUE / 1_000L - 1L,
+                Long.MAX_VALUE / 1_000L,
+                Long.MAX_VALUE / 1_000L + 1L,
+                Long.MAX_VALUE - 1,
+                Long.MAX_VALUE
+        };
+        final long[] allNsSamples = {
+                Long.MIN_VALUE,
+                Long.MIN_VALUE + 1,
+                (Long.MIN_VALUE / 1_000L) * 1_000L,
+                (Long.MIN_VALUE / 1_000L) * 1_000L + 1L,
+                -2_000_000L, -2_001L, -2_000L, -1_999L, -1_500L, -1_001L, -1_000L,
+                -999L, -500L, -1L, 0L, 1L, 500L, 999L, 1_000L, 1_001L, 1_500L, 1_999L, 2_000L, 2_000_000L,
+                (Long.MAX_VALUE / 1_000L) * 1_000L - 1L,
+                (Long.MAX_VALUE / 1_000L) * 1_000L,
+                Long.MAX_VALUE
+        };
+        for (long threshold : testOutThresholds) {
+            final long rawAtOrBelowNs = SortTestHooks.mergeRangesAtOrBelow(threshold, true, false);
+            final long rawBeforeNs = SortTestHooks.mergeRangesBeforeBorder(threshold, true, false);
+            final long rawAtOrBelowSame = SortTestHooks.mergeRangesAtOrBelow(threshold, false, false);
+            final long rawBeforeSame = SortTestHooks.mergeRangesBeforeBorder(threshold, false, false);
+            for (long ns : allNsSamples) {
+                final long outUs = SortTestHooks.mergeRangesToOutputTime(ns, true, false);
+                if ((ns <= rawAtOrBelowNs) != (outUs <= threshold)) {
+                    return "atOrBelow mismatch: ns=" + ns + ", outUs=" + outUs + ", threshold=" + threshold
+                            + ", rawAtOrBelowNs=" + rawAtOrBelowNs;
+                }
+                if (threshold > Long.MIN_VALUE && (ns <= rawBeforeNs) != (outUs < threshold)) {
+                    return "beforeBorder mismatch: ns=" + ns + ", outUs=" + outUs + ", threshold=" + threshold
+                            + ", rawBeforeNs=" + rawBeforeNs;
+                }
+                if ((ns <= rawAtOrBelowSame) != (ns <= threshold)) {
+                    return "same-unit atOrBelow mismatch: val=" + ns + ", threshold=" + threshold;
+                }
+                if (threshold > Long.MIN_VALUE && (ns <= rawBeforeSame) != (ns < threshold)) {
+                    return "same-unit beforeBorder mismatch: val=" + ns + ", threshold=" + threshold;
+                }
+            }
+        }
+        // Verify BatchMerge contiguous-run copy threshold right at avg = 8 rows per stretch
+        if (!SortTestHooks.batchMergeShouldGatherNatively(7, 1)
+                || !SortTestHooks.batchMergeShouldGatherNatively(2048, 257)
+                || SortTestHooks.batchMergeShouldGatherNatively(8, 1)
+                || SortTestHooks.batchMergeShouldGatherNatively(2048, 256)
+                || SortTestHooks.batchMergeShouldGatherNatively(2048, 8)) {
+            return "BatchMerge contiguous-run gather threshold mismatch";
+        }
         return null;
     }
 

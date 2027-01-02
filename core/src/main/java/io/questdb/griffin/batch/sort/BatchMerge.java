@@ -62,6 +62,8 @@ import org.jetbrains.annotations.Nullable;
  * so a pause leaves no output behind.
  */
 public final class BatchMerge implements BatchSource {
+    // Average stretch length at or above which bulk contiguous-run copies outperform row-by-row native gather.
+    static final int MIN_STRETCH_COPY_AVG_ROWS = 8;
     // the current batch of each source, null when the source needs its next batch or has ended
     private final ObjList<BatchView> batches = new ObjList<>();
     private final BatchCopier copier;
@@ -285,7 +287,10 @@ public final class BatchMerge implements BatchSource {
                 continue;
             }
             // ends at the last row of a source's batch, as its next batch may rank before the rows of the others
-            final long step = NativeSort.stepStreams(streams, BatchRuntime.BATCH_ROW_COUNT);
+            final int maxStepRows = demand > 0 && demand < BatchRuntime.BATCH_ROW_COUNT
+                    ? (int) demand
+                    : BatchRuntime.BATCH_ROW_COUNT;
+            final long step = NativeSort.stepStreams(streams, maxStepRows);
             final long n = Unsafe.getLong(step + NativeSort.STEP_COUNT_OFFSET);
             if (n == 0) {
                 throw CairoException.nonCritical().put("unsorted stream batch");
@@ -307,16 +312,21 @@ public final class BatchMerge implements BatchSource {
                 slice.slice(batch, lo, hi - lo);
                 return slice;
             }
+            int totalRows = 0;
+            final long end = stretch + n * NativeSort.STRETCH_SIZE;
+            for (long p = stretch; p < end; p += NativeSort.STRETCH_SIZE) {
+                totalRows += Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET) - Unsafe.getInt(p + NativeSort.STRETCH_LO_OFFSET);
+            }
             copier.clear(output);
-            if (canGatherNatively()) {
-                gatherNatively(stretch, n);
+            if (shouldGatherNatively(totalRows, n) && canGatherNatively()) {
+                gatherNatively(stretch, end, totalRows);
                 return output;
             }
-            for (long i = 0; i < n; i++, stretch += NativeSort.STRETCH_SIZE) {
-                final int source = Unsafe.getInt(stretch + NativeSort.STRETCH_STREAM_OFFSET);
-                final int hi = Unsafe.getInt(stretch + NativeSort.STRETCH_HI_OFFSET);
+            for (long p = stretch; p < end; p += NativeSort.STRETCH_SIZE) {
+                final int source = Unsafe.getInt(p + NativeSort.STRETCH_STREAM_OFFSET);
+                final int hi = Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET);
                 final BatchView batch = batches.getQuick(source);
-                copier.append(batch, Unsafe.getInt(stretch + NativeSort.STRETCH_LO_OFFSET), hi, output);
+                copier.append(batch, Unsafe.getInt(p + NativeSort.STRETCH_LO_OFFSET), hi, output);
                 rows.setQuick(source, hi);
                 if (hi == batch.getRowCount()) {
                     batches.setQuick(source, null);
@@ -324,6 +334,10 @@ public final class BatchMerge implements BatchSource {
             }
             return output;
         }
+    }
+
+    static boolean shouldGatherNatively(int totalRows, long stretchCount) {
+        return totalRows < stretchCount * MIN_STRETCH_COPY_AVG_ROWS;
     }
 
     private boolean canGatherNatively() {
@@ -336,14 +350,9 @@ public final class BatchMerge implements BatchSource {
         return true;
     }
 
-    private void gatherNatively(long stretches, long stretchCount) {
+    private void gatherNatively(long stretches, long end, int totalRows) {
         final int inputs = sources.size();
         final int columnCount = metadata.getColumnCount();
-        final long end = stretches + stretchCount * NativeSort.STRETCH_SIZE;
-        int totalRows = 0;
-        for (long p = stretches; p < end; p += NativeSort.STRETCH_SIZE) {
-            totalRows += Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET) - Unsafe.getInt(p + NativeSort.STRETCH_LO_OFFSET);
-        }
         final long descs = descriptor.get((long) inputs * NativeExpressions.COLUMN_DESC_SIZE, tracker);
         for (int c = 0; c < columnCount; c++) {
             final int type = metadata.getColumnType(c);

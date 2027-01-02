@@ -1098,7 +1098,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      */
     @Override
     public @Nullable ScanAccess scanAccess() {
-        return scan != null && !isSingleFrame ? this : null;
+        return (scan != null && !isSingleFrame) || rows.getInput().canLimitRows() ? this : null;
     }
 
     @Override
@@ -1163,7 +1163,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public boolean canLimitRows() {
-        return scan.canLimitRows();
+        return scan != null ? scan.canLimitRows() : rows.getInput().canLimitRows();
+    }
+
+    @Override
+    public boolean isExactRowLimit() {
+        return scan != null || rows.getInput().isExactRowLimit();
     }
 
     /**
@@ -1172,8 +1177,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     @Override
     public void limitRows(long lo, long hi) {
         assert !isStarted;
-        assert scan.canLimitRows();
-        scan.limitRows(lo, hi);
+        assert canLimitRows();
+        if (scan != null) {
+            scan.limitRows(lo, hi);
+        } else {
+            rows.getInput().limitRows(lo, hi);
+        }
         rowLimit = hi >= lo ? hi - lo : 0;
         if (BatchRuntime.isSmall(rowLimit) && !usesLocalDelivery() && rows.getTraits().isProjection()) {
             if (activeDriverCount > 1 && !hasPhases && !rows.hasCostlyRows()
@@ -1217,7 +1226,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public boolean openTail(SqlExecutionContext context) throws SqlException {
-        return !isStarted && canReadTail && scan.openTail(context);
+        return !isStarted && canReadTail && scan != null && scan.openTail(context);
     }
 
     /**

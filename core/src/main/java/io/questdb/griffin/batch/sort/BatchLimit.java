@@ -515,9 +515,10 @@ final class BatchLimit implements BatchOperator {
             dropLastRowCount = -hi;
         }
         if (isScanRowCount && access != null && access.canLimitRows() && keepRowCount == 0) {
-            access.limitRows(skipRowCount, skipRowCount + takeRowCount);
+            final long rowHi = takeRowCount > Long.MAX_VALUE - skipRowCount ? Long.MAX_VALUE : skipRowCount + takeRowCount;
+            access.limitRows(skipRowCount, rowHi);
             skipRowCount = 0;
-            isScanLimited = takeRowCount > 0;
+            isScanLimited = takeRowCount > 0 && access.isExactRowLimit();
         }
         // a chunk of more rows than the limit keeps would hold rows it has dropped
         chunkRowCount = isLagging ? CHUNK_ROW_COUNT : (int) Math.min(CHUNK_ROW_COUNT, keepRowCount);

@@ -504,6 +504,11 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         }
 
         @Override
+        public boolean isExactRowLimit() {
+            return scan().isExactRowLimit();
+        }
+
+        @Override
         public @Nullable TableScan frameScan() {
             return traits.isColumnSelection() ? scan().frameScan() : null;
         }

@@ -73,6 +73,16 @@ public interface ScanAccess {
     }
 
     /**
+     * Whether {@link #limitRows(long, long)} emits at most {@code hi - lo} rows. Returning {@code false}
+     * means the input skips exactly {@code lo} leading rows and bounds the scan window tightly, while
+     * {@code BatchLimit} still stops as soon as {@code hi - lo} rows have been emitted (for example when
+     * trailing timestamp ties share the upper boundary of an ordered merge).
+     */
+    default boolean isExactRowLimit() {
+        return true;
+    }
+
+    /**
      * The underlying mapped table scan when every stage before this access keeps every row, or null.
      */
     default @Nullable TableScan frameScan() {
