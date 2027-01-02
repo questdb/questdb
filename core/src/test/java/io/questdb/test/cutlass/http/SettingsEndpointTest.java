@@ -26,15 +26,14 @@ package io.questdb.test.cutlass.http;
 
 import io.questdb.*;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.client.DefaultHttpClientConfiguration;
-import io.questdb.client.cutlass.http.client.Fragment;
 import io.questdb.client.cutlass.http.client.HttpClient;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
-import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.line.http.AbstractLineHttpSender;
 import io.questdb.metrics.LongGauge;
-import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.PreferencesMap;
 import io.questdb.preferences.PreferencesUpdateListener;
 import io.questdb.preferences.SettingsStore;
@@ -44,16 +43,19 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.qwp.QwpWireTestFixtures;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -64,10 +66,8 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -153,6 +153,18 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
     }
 
     private static void assertPreferencesRequest(HttpClient httpClient, String preferences, SettingsStore.Mode mode, long version, String username, String password, int expectedStatusCode, String expectedHttpResponse) {
+        ClientHttpUtils.assertResponse(newPreferencesRequest(httpClient, preferences, mode, version, username, password), expectedStatusCode, expectedHttpResponse);
+    }
+
+    // asserts that the update fails with 400, and that the response contains the expected text
+    private static void assertPreferencesRequestFails(HttpClient httpClient, String preferences, SettingsStore.Mode mode, long version, String expectedError) {
+        try (HttpClient.ResponseHeaders headers = newPreferencesRequest(httpClient, preferences, mode, version, null, null).send()) {
+            ClientHttpUtils.awaitStatusCode(headers, "400");
+            ClientHttpUtils.assertChunkedBodyContains(headers, expectedError);
+        }
+    }
+
+    private static HttpClient.Request newPreferencesRequest(HttpClient httpClient, String preferences, SettingsStore.Mode mode, long version, String username, String password) {
         final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT);
 
         switch (mode) {
@@ -170,10 +182,8 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
         if (username != null) {
             request.authBasic(username, password);
         }
-        request.withContent().put(preferences);
-        ClientHttpUtils.assertResponse(request, expectedStatusCode, expectedHttpResponse);
+        return request.withContent().put(preferences);
     }
-
 
     // the GET /settings response of an OSS server with default settings
     private static String ossSettings(long preferencesVersion, String preferences) {
@@ -598,77 +608,42 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
 
     @Test
     public void testPreferencesConcurrentGetAndPut() throws Exception {
-        // GET /settings must export preferences.version and preferences atomically so a
-        // concurrent PUT /settings cannot produce a response whose version disagrees with its body.
-        final int updates = 80;
+        // GET /settings must return the version and the preferences of one save while others run
         final int readers = 3;
+        final int updates = 80;
+        final Pattern versionAndPreferences = Pattern.compile("\"preferences\\.version\":(\\d+),\"preferences\":(\\{.*})}$");
         assertMemoryLeak(() -> {
             try (final ServerMain serverMain = ServerMain.create(root)) {
                 serverMain.start();
 
-                final CyclicBarrier start = new CyclicBarrier(1 + readers);
-                final SOCountDownLatch done = new SOCountDownLatch(1 + readers);
                 final AtomicBoolean isWriterDone = new AtomicBoolean();
-                final AtomicInteger reads = new AtomicInteger();
-                final AtomicReference<Throwable> error = new AtomicReference<>();
-
-                new Thread(() -> {
-                    try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
-                        TestUtils.await(start);
-                        for (int v = 0; v < updates && error.get() == null; v++) {
-                            savePreferences(httpClient, "{\"v\":\"" + (v + 1) + "\"}", OVERWRITE, v);
-                        }
-                    } catch (Throwable th) {
-                        error.compareAndSet(null, th);
-                    } finally {
-                        isWriterDone.set(true);
-                        done.countDown();
-                    }
-                }).start();
-
-                final String versionMarker = "\"preferences.version\":";
-                final String prefsMarker = ",\"preferences\":";
-                for (int r = 0; r < readers; r++) {
-                    new Thread(() -> {
-                        try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
-                            final StringSink body = new StringSink();
-                            TestUtils.await(start);
-                            while (!isWriterDone.get() && error.get() == null) {
-                                final HttpClient.Request req = httpClient.newRequest("localhost", HTTP_PORT).GET();
-                                req.url("/settings");
-                                try (HttpClient.ResponseHeaders headers = req.send()) {
-                                    headers.await();
-                                    Assert.assertEquals(HTTP_OK, Integer.parseInt(headers.getStatusCode().toString()));
-                                    body.clear();
-                                    final Response response = headers.getResponse();
-                                    Fragment fragment;
-                                    while ((fragment = response.recv()) != null) {
-                                        Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
-                                    }
-                                }
-                                final String json = body.toString();
-                                final int versionIdx = json.indexOf(versionMarker);
-                                final int prefsIdx = json.indexOf(prefsMarker, versionIdx);
-                                Assert.assertTrue("missing version/preferences in: " + json, versionIdx >= 0 && prefsIdx > versionIdx);
-                                final long version = Long.parseLong(json.substring(versionIdx + versionMarker.length(), prefsIdx));
-                                final String prefs = json.substring(prefsIdx + prefsMarker.length(), json.length() - 1);
-                                final String expected = version == 0 ? "{}" : "{\"v\":\"" + version + "\"}";
-                                Assert.assertEquals("torn GET /settings response: " + json, expected, prefs);
-                                reads.incrementAndGet();
+                TestUtils.runConcurrently(1 + readers, thread -> unchecked(() -> {
+                    try (Socket socket = new Socket("localhost", HTTP_PORT)) {
+                        socket.setSoTimeout(30_000);
+                        if (thread == 0) {
+                            for (int version = 0; version < updates; version++) {
+                                final String preferences = "{\"v\":\"" + (version + 1) + "\"}";
+                                final String response = sendRawRequest(socket, "PUT /settings?version=" + version + " HTTP/1.1\r\nHost: localhost:" + HTTP_PORT
+                                        + "\r\nContent-Length: " + preferences.length() + "\r\n\r\n" + preferences);
+                                TestUtils.assertContains(response, "HTTP/1.1 200");
                             }
-                        } catch (Throwable th) {
-                            error.compareAndSet(null, th);
-                        } finally {
-                            done.countDown();
+                        } else {
+                            // at least one read, however fast the writer is
+                            do {
+                                final String response = sendRawRequest(socket, "GET /settings HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\n\r\n");
+                                final Matcher matcher = versionAndPreferences.matcher(response);
+                                Assert.assertTrue("no version and preferences in: " + response, matcher.find());
+                                final String version = matcher.group(1);
+                                Assert.assertEquals("torn GET /settings response", version.equals("0") ? "{}" : "{\"v\":\"" + version + "\"}", matcher.group(2));
+                            } while (!isWriterDone.get());
                         }
-                    }).start();
-                }
-
-                done.await();
-                if (error.get() != null) {
-                    throw new AssertionError("concurrent GET/PUT /settings failed: " + error.get(), error.get());
-                }
-                Assert.assertTrue("expected concurrent GET /settings reads", reads.get() > 0);
+                    } finally {
+                        if (thread == 0) {
+                            isWriterDone.set(true);
+                        }
+                    }
+                }));
+                assertPreferencesStore(serverMain.getEngine().getSettingsStore(), updates, "\"preferences\":{\"v\":\"" + updates + "\"}");
             }
         });
     }
@@ -687,43 +662,27 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 final SettingsStore settingsStore = serverMain.getEngine().getSettingsStore();
 
                 // Part 1: concurrent valid PUT requests must never corrupt stored preferences
-                final AtomicReference<Throwable> error = new AtomicReference<>();
                 for (int r = 0; r < rounds; r++) {
                     final long version = settingsStore.getVersion();
-                    final CyclicBarrier barrier = new CyclicBarrier(2);
-                    final SOCountDownLatch done = new SOCountDownLatch(2);
                     final AtomicInteger okCount = new AtomicInteger();
                     final AtomicInteger conflictCount = new AtomicInteger();
-                    for (int t = 0; t < 2; t++) {
-                        final String payload = t == 0 ? payloadA : payloadB;
-                        new Thread(() -> {
-                            try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
-                                TestUtils.await(barrier);
-                                final HttpClient.Request req = httpClient.newRequest("localhost", HTTP_PORT).PUT();
-                                req.url("/settings?version=" + version).withContent().putAscii(payload);
-                                try (HttpClient.ResponseHeaders headers = req.send()) {
-                                    headers.await();
-                                    final int status = Integer.parseInt(headers.getStatusCode().toString());
-                                    if (status == HTTP_OK) {
-                                        ClientHttpUtils.assertChunkedBody(headers, "{\"status\":\"OK\"}\r\n");
-                                        okCount.incrementAndGet();
-                                    } else {
-                                        Assert.assertEquals(HTTP_CONFLICT, status);
-                                        ClientHttpUtils.assertChunkedBodyContains(headers, "preferences view is out of date");
-                                        conflictCount.incrementAndGet();
-                                    }
-                                }
-                            } catch (Throwable th) {
-                                error.compareAndSet(null, th);
-                            } finally {
-                                done.countDown();
+                    TestUtils.runConcurrently(2, thread -> {
+                        try (
+                                HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration());
+                                HttpClient.ResponseHeaders headers = newPreferencesRequest(httpClient, thread == 0 ? payloadA : payloadB, OVERWRITE, version, null, null).send()
+                        ) {
+                            headers.await();
+                            final int status = Integer.parseInt(headers.getStatusCode().toString());
+                            if (status == HTTP_OK) {
+                                ClientHttpUtils.assertChunkedBody(headers, "{\"status\":\"OK\"}\r\n");
+                                okCount.incrementAndGet();
+                            } else {
+                                Assert.assertEquals(HTTP_CONFLICT, status);
+                                ClientHttpUtils.assertChunkedBodyContains(headers, "preferences view is out of date");
+                                conflictCount.incrementAndGet();
                             }
-                        }).start();
-                    }
-                    done.await();
-                    if (error.get() != null) {
-                        throw new AssertionError("concurrent valid PUT failed on round " + r, error.get());
-                    }
+                        }
+                    });
                     Assert.assertEquals("round " + r + " okCount", 1, okCount.get());
                     Assert.assertEquals("round " + r + " conflictCount", 1, conflictCount.get());
                     sink.clear();
@@ -741,29 +700,15 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 for (int r = 0; r < rounds; r++) {
                     final long version = settingsStore.getVersion();
                     final String small = "{\"ok\":\"r" + r + "\"}";
-                    final CyclicBarrier barrier = new CyclicBarrier(2);
-                    final SOCountDownLatch done = new SOCountDownLatch(2);
-                    for (int t = 0; t < 2; t++) {
-                        final boolean isOversized = t == 0;
-                        new Thread(() -> {
-                            try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
-                                TestUtils.await(barrier);
-                                if (isOversized) {
-                                    assertPreferencesRequest(httpClient, oversized, OVERWRITE, version, HTTP_ENTITY_TOO_LARGE, expectedTooLarge);
-                                } else {
-                                    savePreferences(httpClient, small, OVERWRITE, version);
-                                }
-                            } catch (Throwable th) {
-                                error.compareAndSet(null, th);
-                            } finally {
-                                done.countDown();
+                    TestUtils.runConcurrently(2, thread -> {
+                        try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                            if (thread == 0) {
+                                assertPreferencesRequest(httpClient, oversized, OVERWRITE, version, HTTP_ENTITY_TOO_LARGE, expectedTooLarge);
+                            } else {
+                                savePreferences(httpClient, small, OVERWRITE, version);
                             }
-                        }).start();
-                    }
-                    done.await();
-                    if (error.get() != null) {
-                        throw new AssertionError("concurrent oversized+valid PUT failed on round " + r, error.get());
-                    }
+                        }
+                    });
                     assertPreferencesStore(settingsStore, (int) version + 1, "\"preferences\":" + small);
                 }
             }
@@ -835,12 +780,7 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                     final TestServerMain ignore = startWithEnvVariables(ff);
                     HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())
             ) {
-                final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT).PUT();
-                request.url("/settings?version=0").withContent().putAscii(preferences);
-                try (HttpClient.ResponseHeaders headers = request.send()) {
-                    ClientHttpUtils.awaitStatusCode(headers, "400");
-                    ClientHttpUtils.assertChunkedBodyContains(headers, "{\"error\":\"No space left");
-                }
+                assertPreferencesRequestFails(httpClient, preferences, OVERWRITE, 0L, "{\"error\":\"No space left");
                 assertSettingsRequest(httpClient, ossSettings(0, "{}"));
             }
             final File file = new File(root, "db/" + SettingsStore.PREFERENCES_FILE_NAME);
@@ -853,6 +793,74 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 assertSettingsRequest(httpClient, ossSettings(0, "{}"));
                 savePreferences(httpClient, preferences, OVERWRITE, 0L);
                 assertSettingsRequest(httpClient, ossSettings(1, preferences));
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesGetReadsStoreInOneStep() throws Exception {
+        // This store saves after each read, as another client could. If GET /settings read the version and the
+        // preferences in two steps, it would return the version of one save with the preferences of another.
+        assertMemoryLeak(() -> {
+            try (
+                    SettingsStore store = new SavingSettingsStore(new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()));
+                    TestServerMain serverMain = new TestServerMain(new Bootstrap(getServerMainArgs()) {
+                        @Override
+                        public CairoEngine newCairoEngine() {
+                            return new CairoEngine(getConfiguration().getCairoConfiguration(), new QdbrWalLocker(), true, getDurabilityFailureHandler()) {
+                                @Override
+                                public @NotNull SettingsStore getSettingsStore() {
+                                    return store;
+                                }
+                            };
+                        }
+                    });
+                    HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())
+            ) {
+                serverMain.start();
+                assertSettingsRequest(httpClient, ossSettings(0, "{}"));
+                assertSettingsRequest(httpClient, ossSettings(1, "{\"v\":\"1\"}"));
+                assertSettingsRequest(httpClient, ossSettings(2, "{\"v\":\"2\"}"));
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesInvalidDocumentChangesNothing() throws Exception {
+        final String stored = "{\"instance_name\":\"instance1\",\"instance_desc\":\"desc1\"}";
+        final String[][] documents = {
+                // an update that is not a whole object must not delete the preferences it does not name
+                {"", "Object expected"},
+                {" \r\n", "Object expected"},
+                {"{\"instance_name\":\"instance2\"", "Unterminated object"},
+                {"{\"instance_name\":\"instance2\",", "Unterminated object"},
+                {"{\"instance_name\":\"instance2\",\"tags\":[\"eu\",\"main\"]}", "Arrays are not supported"},
+                // GET /settings returns the strings as they came in, so they must be valid there: clients that cannot
+                // read the response, such as the web console, do not start
+                {"{\"instance_desc\":\"line 1\nline 2\"}", "Unescaped control character"},
+                {"{\"instance_desc\":\"D:\\questdb\"}", "Invalid escape sequence"},
+        };
+        assertMemoryLeak(() -> {
+            try (final ServerMain serverMain = ServerMain.create(root)) {
+                serverMain.start();
+
+                try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                    savePreferences(httpClient, stored, OVERWRITE, 0L);
+                    for (String[] document : documents) {
+                        for (SettingsStore.Mode mode : SettingsStore.Mode.values()) {
+                            assertPreferencesRequestFails(httpClient, document[0], mode, 1L, "{\"error\":\"Malformed preferences message [error=" + document[1] + ", preferences=");
+                            assertSettingsRequest(httpClient, ossSettings(1, stored));
+                        }
+                    }
+
+                    // the same text, escaped
+                    final String escaped = "{\"instance_desc\":\"line 1\\nline 2 in D:\\\\questdb\"}";
+                    savePreferences(httpClient, escaped, OVERWRITE, 1L);
+                    assertSettingsRequest(httpClient, ossSettings(2, escaped));
+                    // the empty object still deletes all preferences
+                    savePreferences(httpClient, "{}", OVERWRITE, 2L);
+                    assertSettingsRequest(httpClient, ossSettings(3, "{}"));
+                }
             }
         });
     }
@@ -1171,12 +1179,7 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 savePreferences(httpClient, "{\"instance_name\":\"instance1\"}", MERGE, 0L);
 
                 isFailing.set(true);
-                final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT).POST();
-                request.url("/settings?version=1").withContent().putAscii(failed);
-                try (HttpClient.ResponseHeaders headers = request.send()) {
-                    ClientHttpUtils.awaitStatusCode(headers, "400");
-                    ClientHttpUtils.assertChunkedBodyContains(headers, "{\"error\":\"could not open read-write [file=");
-                }
+                assertPreferencesRequestFails(httpClient, failed, MERGE, 1L, "{\"error\":\"could not open read-write [file=");
                 isFailing.set(false);
                 assertSettingsRequest(httpClient, ossSettings(1, "{\"instance_name\":\"instance1\"}"));
 
@@ -1209,7 +1212,6 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                         socketA.setSoTimeout(30_000);
                         socketB.setSoTimeout(30_000);
                         final OutputStream outA = socketA.getOutputStream();
-                        final OutputStream outB = socketB.getOutputStream();
 
                         outA.write(("PUT /settings?version=v1 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 2\r\n\r\n{}")
                                 .getBytes(StandardCharsets.US_ASCII));
@@ -1217,10 +1219,7 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                         final int firstByteA = socketA.getInputStream().read();
                         Assert.assertEquals('H', firstByteA);
 
-                        outB.write(("PUT /settings?version=v2 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 2\r\n\r\n{}")
-                                .getBytes(StandardCharsets.US_ASCII));
-                        outB.flush();
-                        final String respB = readHttpResponse(socketB.getInputStream(), -1);
+                        final String respB = sendRawRequest(socketB, "PUT /settings?version=v2 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 2\r\n\r\n{}");
                         TestUtils.assertContains(respB, "HTTP/1.1 400");
                         TestUtils.assertContains(respB, "version='v2'");
 
@@ -1237,7 +1236,6 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                         socketA.setSoTimeout(30_000);
                         socketB.setSoTimeout(30_000);
                         final OutputStream outA = socketA.getOutputStream();
-                        final OutputStream outB = socketB.getOutputStream();
 
                         outA.write(("PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + over54.length() + "\r\n\r\n" + over54)
                                 .getBytes(StandardCharsets.US_ASCII));
@@ -1245,10 +1243,7 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                         final int firstByteA = socketA.getInputStream().read();
                         Assert.assertEquals('H', firstByteA);
 
-                        outB.write(("PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + over60.length() + "\r\n\r\n" + over60)
-                                .getBytes(StandardCharsets.US_ASCII));
-                        outB.flush();
-                        final String respB = readHttpResponse(socketB.getInputStream(), -1);
+                        final String respB = sendRawRequest(socketB, "PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + over60.length() + "\r\n\r\n" + over60);
                         TestUtils.assertContains(respB, "HTTP/1.1 413");
                         TestUtils.assertContains(respB, "[size=60, maxSize=53]");
 
@@ -1587,5 +1582,32 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 "\"preferences.version\":0," +
                 "\"preferences\":{}" +
                 "}");
+    }
+
+    private static class SavingSettingsStore extends SettingsStore {
+        private SavingSettingsStore(CairoConfiguration configuration) {
+            super(configuration);
+        }
+
+        @Override
+        public synchronized void exportPreferences(Utf8StringSink settings) {
+            super.exportPreferences(settings);
+            save();
+        }
+
+        @Override
+        public synchronized long getVersion() {
+            final long version = super.getVersion();
+            save();
+            return version;
+        }
+
+        private void save() {
+            final long version = super.getVersion();
+            try (DirectUtf8Sink preferences = new DirectUtf8Sink(32)) {
+                preferences.put("{\"v\":\"").put(version + 1).put("\"}");
+                save(preferences, OVERWRITE, version);
+            }
+        }
     }
 }

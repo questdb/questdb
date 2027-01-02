@@ -56,6 +56,13 @@ public abstract class AbstractJsonParser implements JsonParser, Mutable, QuietCl
         lexer.parse(lo, hi, this);
     }
 
+    /**
+     * Ends the document that the {@code parse()} calls since the last {@link #clear()} received. Throws when it is cut off.
+     */
+    public void parseLast() throws JsonException {
+        lexer.parseLast();
+    }
+
     private static void strcpyw(final CharSequence value, final int len, final long address) {
         for (int i = 0; i < len; i++) {
             Unsafe.putChar(address + ((long) i << 1), value.charAt(i));

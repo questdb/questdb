@@ -151,6 +151,7 @@ public class SettingsStore implements Closeable {
         try {
             preferencesParser.clear();
             preferencesParser.parse(sink);
+            preferencesParser.parseLast();
         } catch (JsonException e) {
             throw CairoException.nonCritical()
                     .put("Malformed preferences message [error=").put(e.getFlyweightMessage())
