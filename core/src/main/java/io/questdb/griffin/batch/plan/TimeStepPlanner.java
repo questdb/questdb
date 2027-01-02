@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.plan;
 import io.questdb.griffin.batch.BatchCopier;
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.DecimalDigits;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
@@ -61,17 +62,23 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.batch.join.JoinStepRules.StepAlgorithm;
 import io.questdb.griffin.codegen.ProjectionFactoryGenerator;
+import io.questdb.griffin.engine.functions.date.GenerateSeriesLongDefaultFunctionFactory;
+import io.questdb.griffin.engine.functions.date.GenerateSeriesLongFunctionFactory;
+import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -496,45 +503,60 @@ final class TimeStepPlanner {
     }
 
     boolean canFunctionSourceFail(FunctionSourcePlan source) {
-        final FunctionExpression call = generator.functionSources.getCall(source);
+        return canFunctionSourceFail(source, generator.functionSources);
+    }
+
+    static boolean canFunctionSourceFail(FunctionSourcePlan source, @Nullable TableFunctionSources functionSources) {
+        if (functionSources == null) {
+            return true;
+        }
+        final FunctionExpression call = functionSources.getCall(source);
         if (call == null) {
-            return false;
+            return true;
+        }
+        final FunctionFactory impl = call.getOverload().getImplementation();
+        final boolean isKnownInfallible = switch (impl) {
+            case LongSequenceFunctionFactory _, GenerateSeriesLongDefaultFunctionFactory _ -> true;
+            case GenerateSeriesLongFunctionFactory _ ->
+                    call.getArgumentCount() == 3
+                            && call.argumentAt(2) instanceof ConstantExpression step
+                            && !step.isNull()
+                            && BatchRuntime.isIntegral(step.getDataType())
+                            && step.getLong() != 0L
+                            && step.getLong() != Numbers.LONG_NULL;
+            default -> false;
+        };
+        if (!isKnownInfallible) {
+            return true;
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression arg = call.argumentAt(i);
-            if (arg instanceof BindVariableExpression || BatchFallibility.canFail(source, arg)) {
+            if (!(arg instanceof ConstantExpression) || !Fallibility.isArgumentInfallible(call, i)) {
                 return true;
             }
         }
         return false;
     }
 
-    private boolean canPlanFail(LogicalPlan plan) {
+    private static boolean canPlanFail(LogicalPlan plan, @Nullable TableFunctionSources functionSources) {
         return switch (plan) {
             case ScanPlan scan -> canExpressionFail(scan, scan.getResidual())
                     || canExpressionFail(scan, scan.getFrameResidual())
                     || canUnnestFail(scan, scan.getCountedUnnest());
-            case FunctionSourcePlan source -> canFunctionSourceFail(source);
+            case FunctionSourcePlan source -> canFunctionSourceFail(source, functionSources);
             case FilterPlan filter ->
-                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild());
-            case ProjectPlan project -> {
-                final ObjList<BoundExpression> expressions = project.getExpressions();
-                for (int i = 0, n = expressions.size(); i < n; i++) {
-                    if (project.hasValueFacts() ? project.canValueFail(i) : BatchFallibility.canFail(project.getChild(), expressions.getQuick(i))) {
-                        yield true;
-                    }
-                }
-                yield canPlanFail(project.getChild());
-            }
-            case ReadPlan read -> canPlanFail(read.getTarget());
+                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild(), functionSources);
+            case ProjectPlan project -> BatchPlanGenerator.canProjectFail(project) || canPlanFail(project.getChild(), functionSources);
+            case ReadPlan read -> canPlanFail(read.getTarget(), functionSources);
             case LimitPlan limit -> canExpressionFail(limit.getChild(), limit.getLo())
                     || canExpressionFail(limit.getChild(), limit.getHi())
                     || (limit.getHi() != null && BatchOperatorLowering.constantBounds(limit) == null)
-                    || canPlanFail(limit.getChild());
-            case SetOperationPlan setOp -> setOp.isCastRequired() || canPlanFail(setOp.getLeft()) || canPlanFail(setOp.getRight());
+                    || canPlanFail(limit.getChild(), functionSources);
+            case SetOperationPlan setOp -> setOp.isCastRequired()
+                    || canPlanFail(setOp.getLeft(), functionSources) || canPlanFail(setOp.getRight(), functionSources);
             case GuardedReadPlan guarded -> canExpressionFail(guarded.getOpen(), guarded.getGuard())
-                    || canPlanFail(guarded.getFiltered()) || canPlanFail(guarded.getOpen());
-            case JoinPlan inner -> canStepsFail(inner, inner.getOrderedInputs().size());
+                    || canPlanFail(guarded.getFiltered(), functionSources) || canPlanFail(guarded.getOpen(), functionSources);
+            case JoinPlan inner -> canStepsFail(inner, inner.getOrderedInputs().size(), functionSources);
             default -> true;
         };
     }
@@ -547,11 +569,15 @@ final class TimeStepPlanner {
     }
 
     boolean canStepsFail(JoinPlan join, int uptoExclusive) {
+        return canStepsFail(join, uptoExclusive, generator.functionSources);
+    }
+
+    static boolean canStepsFail(JoinPlan join, int uptoExclusive, @Nullable TableFunctionSources functionSources) {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 0; i < uptoExclusive; i++) {
             final JoinInput step = steps.getQuick(i);
             final LogicalPlan input = step.getInput();
-            if ((input != null && canPlanFail(input)) || canUnnestFail(input != null ? input : join, step.getUnnest())) {
+            if ((input != null && canPlanFail(input, functionSources)) || canUnnestFail(input != null ? input : join, step.getUnnest())) {
                 return true;
             }
             if (i > 0) {
@@ -653,7 +679,7 @@ final class TimeStepPlanner {
             }
             if (delivery.isLimited() && (
                     (!isLeftTable && (canStepsFail(join, position) || canSpliceStepLeftFail(join, position)))
-                            || (!isRightTable && canPlanFail(step.getInput()))
+                            || (!isRightTable && canPlanFail(step.getInput(), generator.functionSources))
             )) {
                 return null;
             }
@@ -853,7 +879,7 @@ final class TimeStepPlanner {
         }
         return isSingleStreamOrderedRight(step.getInput())
                 && PhysicalProperties.isInTimeOrder(join, position)
-                && (!delivery.isLimited() || !canPlanFail(step.getInput()));
+                && (!delivery.isLimited() || !canPlanFail(step.getInput(), generator.functionSources));
     }
 
     private DriverRows asofRanges(@Nullable PlanRows joined, JoinPlan join, int position, StageChoice stage) throws SqlException {

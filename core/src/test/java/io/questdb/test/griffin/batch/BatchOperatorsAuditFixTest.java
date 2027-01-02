@@ -55,7 +55,7 @@ import org.junit.Test;
 import java.io.File;
 
 /**
- * Focused regression tests for Track 4 batch operator, join, window, live-view,
+ * Focused regression tests for batch operator, join, window, live-view,
  * aggregation, parallel merge, and SIMD CSV audit fixes.
  */
 public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
@@ -538,6 +538,59 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
     }
 
     @Test
+    public void testCountDistinctSymbolMultiBatchErrorAfterSaturation() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (eng, compiler, rootCtx) -> {
+            eng.execute(
+                    """
+                    CREATE TABLE cds_sat AS (
+                        SELECT
+                            x AS id,
+                            concat('A', x % 4)::SYMBOL AS s1,
+                            concat('B', x % 4)::SYMBOL AS s2,
+                            concat('C', x % 3_000)::SYMBOL AS s3,
+                            ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP AS ts
+                        FROM long_sequence(10_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """,
+                    rootCtx
+            );
+
+            final String singleColFilterErr = """
+                    SELECT count_distinct(s1)
+                    FROM cds_sat
+                    WHERE (CASE WHEN id = 6_000 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0""";
+            final String multiColFilterErr = """
+                    SELECT count_distinct(s1), count_distinct(s2)
+                    FROM cds_sat
+                    WHERE (CASE WHEN id = 6_000 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0""";
+            final String multiColMixedSatProjErr = """
+                    SELECT count_distinct(p1), count_distinct(s3)
+                    FROM (
+                        SELECT
+                            CASE WHEN (CASE WHEN id = 6_000 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0 THEN s1 ELSE s1 END AS p1,
+                            s3
+                        FROM cds_sat
+                    )""";
+            final String okControlSql = "SELECT count_distinct(s1) c1, count_distinct(s2) c2 FROM cds_sat";
+
+            for (int workers : new int[]{1, 4}) {
+                try (SqlExecutionContextImpl ctx = newBatchContext(eng, rootCtx, workers)) {
+                    for (String errSql : new String[]{singleColFilterErr, multiColFilterErr, multiColMixedSatProjErr}) {
+                        try {
+                            queryBatch(compiler, ctx, errSql);
+                            Assert.fail("expected error on workers=" + workers + " for: " + errSql);
+                        } catch (ImplicitCastException e) {
+                            TestUtils.assertContains("workers=" + workers, e.getFlyweightMessage(), "inconvertible value: 999");
+                        }
+                    }
+                    TestUtils.assertEquals("workers=" + workers, "c1\tc2\n4\t4\n", queryBatch(compiler, ctx, okControlSql));
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
     public void testHashGroupsFusedTopNLimitZeroReuse() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -704,14 +757,16 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
                 // Row 7 (-2.0, active 3-row window = [+0.0, -1.0, -2.0]): min = -2.0, max = 0.0 (not -1.0!).
                 TestUtils.assertEquals("-2.0\t-2.0\t0.0", lines[7]);
 
-                // LiveView EMA with period < 1 (period = 0.6 -> alpha = 1.25 > 1.0) exercises WindowEmaKernel under -ea.
+                // LiveView EMA with period < 1 (period = 0.6 -> alpha = 1.25 > 1.0) and tiny period 1e-17
+                // (2.0 / (1e-17 + 1.0) == 2.0 in IEEE-754 double) exercise WindowEmaKernel under -ea.
                 execute("CREATE TABLE lv_ema_src (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         CREATE LIVE VIEW lv_ema FLUSH EVERY 100ms START FROM BEGINNING AS
                         SELECT
                             ts,
                             k,
-                            avg(v, 'period', 0.6) OVER w AS ema_sub1
+                            avg(v, 'period', 0.6) OVER w AS ema_sub1,
+                            avg(v, 'period', 1e-17) OVER w AS ema_tiny
                         FROM lv_ema_src
                         WINDOW w AS (PARTITION BY k ORDER BY ts ANCHOR DAILY '00:00')
                         """);
@@ -726,8 +781,8 @@ public class BatchOperatorsAuditFixTest extends AbstractBatchEngineTest {
                     drainWalQueue();
                 }
                 final StringSink lvEmaSink = new StringSink();
-                printSql("SELECT k, ema_sub1 FROM lv_ema ORDER BY ts", lvEmaSink);
-                TestUtils.assertEquals("k\tema_sub1\na\t10.0\na\t15.0\n", lvEmaSink.toString());
+                printSql("SELECT k, ema_sub1, ema_tiny FROM lv_ema ORDER BY ts", lvEmaSink);
+                TestUtils.assertEquals("k\tema_sub1\tema_tiny\na\t10.0\t10.0\na\t15.0\t18.0\n", lvEmaSink.toString());
 
                 // Non-table TIMESTAMP_NS spanning 350 years (> 292.47y signed long overflow boundary) in EMA.
                 execute("CREATE TABLE ema_span (ts_ns TIMESTAMP_NS, d DOUBLE)");

@@ -90,6 +90,7 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -1833,47 +1834,151 @@ public final class BatchPlanGenerator {
     }
 
     /**
+     * Whether evaluating {@code plan} can raise a runtime error on row values or open-time bounds.
+     * Used to keep {@code SELECT count()} and early-exit {@code count_distinct(sym)} from skipping fallible inputs.
+     */
+    public static boolean canInputFail(LogicalPlan plan) {
+        return canCountInputFail(plan, null);
+    }
+
+    /**
      * Whether evaluating {@code plan} can raise a runtime error on row values or open-time bounds so
      * {@code SELECT count()} must execute it instead of taking its row count from {@code calculateSize()}/{@code reportedSize()}.
      */
     private boolean canCountInputFail(LogicalPlan plan) {
+        return canCountInputFail(plan, timeSteps);
+    }
+
+    private static boolean canCountInputFail(LogicalPlan plan, @Nullable TimeStepPlanner timeSteps) {
         return switch (plan) {
             case ScanPlan scan -> (scan.getResidual() != null && BatchFallibility.canFail(scan, scan.getResidual()))
                     || (scan.getFrameResidual() != null && BatchFallibility.canFail(scan, scan.getFrameResidual()))
                     || TimeStepPlanner.canUnnestFail(scan, scan.getCountedUnnest());
-            case FunctionSourcePlan source -> timeSteps.canFunctionSourceFail(source);
+            case FunctionSourcePlan source -> timeSteps == null || timeSteps.canFunctionSourceFail(source);
             case FilterPlan filter ->
-                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canCountInputFail(filter.getChild());
-            case ProjectPlan project -> canProjectFail(project) || canCountInputFail(project.getChild());
-            case SortPlan sort -> canCountInputFail(sort.getChild());
+                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canCountInputFail(filter.getChild(), timeSteps);
+            case ProjectPlan project -> canProjectFail(project) || canCountInputFail(project.getChild(), timeSteps);
+            case SortPlan sort -> canCountInputFail(sort.getChild(), timeSteps);
             case LimitPlan limit -> (limit.getLo() != null && BatchFallibility.canFail(limit.getChild(), limit.getLo()))
                     || (limit.getHi() != null && BatchFallibility.canFail(limit.getChild(), limit.getHi()))
                     || (limit.getHi() != null && BatchOperatorLowering.constantBounds(limit) == null)
-                    || canCountInputFail(limit.getChild());
-            case JoinPlan join -> timeSteps.canStepsFail(join, join.getOrderedInputs().size());
-            case WindowJoinPlan wj -> canWindowJoinFail(wj);
-            case HorizonJoinPlan horizon -> canHorizonJoinFail(horizon);
-            case WindowPlan window -> canWindowFail(window);
+                    || canCountInputFail(limit.getChild(), timeSteps);
+            case JoinPlan join -> timeSteps != null
+                    ? timeSteps.canStepsFail(join, join.getOrderedInputs().size())
+                    : TimeStepPlanner.canStepsFail(join, join.getOrderedInputs().size(), null);
+            case WindowJoinPlan wj -> canWindowJoinFail(wj, timeSteps);
+            case HorizonJoinPlan horizon -> canHorizonJoinFail(horizon, timeSteps);
+            case WindowPlan window -> canWindowFail(window, timeSteps);
             case SetOperationPlan setOp -> setOp.isCastRequired()
-                    || canCountInputFail(setOp.getLeft()) || canCountInputFail(setOp.getRight());
+                    || canCountInputFail(setOp.getLeft(), timeSteps) || canCountInputFail(setOp.getRight(), timeSteps);
             case GuardedReadPlan guarded -> BatchFallibility.canFail(guarded.getOpen(), guarded.getGuard())
-                    || canCountInputFail(guarded.getFiltered()) || canCountInputFail(guarded.getOpen());
-            case ReadPlan read -> canCountInputFail(read.getTarget());
-            // Blocking grouping / distinct / fill / latest-on operators report size -1, so RowCount always executes them.
-            case AggregatePlan _, DistinctPlan _, SampleByPlan _, FillPlan _, LatestByPlan _ -> false;
+                    || canCountInputFail(guarded.getFiltered(), timeSteps) || canCountInputFail(guarded.getOpen(), timeSteps);
+            case ReadPlan read -> canCountInputFail(read.getTarget(), timeSteps);
+            case AggregatePlan agg -> canAggregateFail(agg, timeSteps);
+            case DistinctPlan distinct -> canCountInputFail(distinct.getChild(), timeSteps);
+            case LatestByPlan latest -> canCountInputFail(latest.getChild(), timeSteps);
+            case SampleByPlan sample -> canSampleByFail(sample, timeSteps);
+            case FillPlan fill -> canFillFail(fill, timeSteps);
             default -> true;
         };
     }
 
-    private boolean canHorizonJoinFail(HorizonJoinPlan horizon) {
-        if (canCountInputFail(horizon.getMaster())) {
+    private static boolean canAggregateFail(AggregatePlan agg, @Nullable TimeStepPlanner timeSteps) {
+        final LogicalPlan child = agg.getChild();
+        if (canCountInputFail(child, timeSteps)) {
+            return true;
+        }
+        final ObjList<BoundExpression> groupExprs = agg.getGroupingExpressions();
+        for (int i = 0, n = groupExprs.size(); i < n; i++) {
+            if (BatchFallibility.canFail(child, groupExprs.getQuick(i))) {
+                return true;
+            }
+        }
+        final ObjList<FunctionExpression> aggs = agg.getAggregates();
+        for (int i = 0, n = aggs.size(); i < n; i++) {
+            final FunctionExpression fn = aggs.getQuick(i);
+            if (BatchAggregateCompiler.canFinishFail(fn, child)) {
+                return true;
+            }
+            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
+                if (BatchFallibility.canFail(child, fn.argumentAt(a))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean canFillFail(FillPlan fill, @Nullable TimeStepPlanner timeSteps) {
+        final LogicalPlan child = fill.getChild();
+        if (canCountInputFail(child, timeSteps)
+                || isFallibleGridBound(child, fill.getFrom())
+                || isFallibleGridBound(child, fill.getTo())
+                || isFallibleGridBound(child, fill.getOffset())
+                || isFallibleGridBound(child, fill.getTimezone())) {
+            return true;
+        }
+        final ObjList<BoundExpression> values = fill.getValues();
+        for (int i = 0, n = values.size(); i < n; i++) {
+            final BoundExpression v = values.getQuick(i);
+            if (v != null && BatchFallibility.canFail(child, v)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean canSampleByFail(SampleByPlan sample, @Nullable TimeStepPlanner timeSteps) {
+        final LogicalPlan child = sample.getChild();
+        if (canCountInputFail(child, timeSteps)
+                || (sample.getBucket() != null && BatchFallibility.canFail(child, sample.getBucket()))
+                || isFallibleGridBound(child, sample.getFrom())
+                || isFallibleGridBound(child, sample.getTo())
+                || isFallibleGridBound(child, sample.getOffset())
+                || isFallibleGridBound(child, sample.getTimezone())) {
+            return true;
+        }
+        final ObjList<BoundExpression> groupExprs = sample.getGroupingExpressions();
+        for (int i = 0, n = groupExprs.size(); i < n; i++) {
+            if (BatchFallibility.canFail(child, groupExprs.getQuick(i))) {
+                return true;
+            }
+        }
+        final ObjList<FunctionExpression> aggs = sample.getAggregates();
+        for (int i = 0, n = aggs.size(); i < n; i++) {
+            final FunctionExpression fn = aggs.getQuick(i);
+            if (BatchAggregateCompiler.canFinishFail(fn, child)) {
+                return true;
+            }
+            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
+                if (BatchFallibility.canFail(child, fn.argumentAt(a))) {
+                    return true;
+                }
+            }
+        }
+        final ObjList<BoundExpression> fillValues = sample.getFillValues();
+        for (int i = 0, n = fillValues.size(); i < n; i++) {
+            final BoundExpression v = fillValues.getQuick(i);
+            if (v != null && BatchFallibility.canFail(child, v)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isFallibleGridBound(LogicalPlan child, @Nullable BoundExpression bound) {
+        return bound != null && (!(bound instanceof ConstantExpression) || BatchFallibility.canFail(child, bound));
+    }
+
+    private static boolean canHorizonJoinFail(HorizonJoinPlan horizon, @Nullable TimeStepPlanner timeSteps) {
+        if (canCountInputFail(horizon.getMaster(), timeSteps)) {
             return true;
         }
         final OutputSchema masterOut = horizon.getMaster().getOutput();
         final ObjList<HorizonJoinSlave> slaves = horizon.getSlaves();
         for (int i = 0, n = slaves.size(); i < n; i++) {
             final HorizonJoinSlave slave = slaves.getQuick(i);
-            if (canCountInputFail(slave.getInput())
+            if (canCountInputFail(slave.getInput(), timeSteps)
                     || (slave.getKeyCheck() != null && BatchFallibility.canFail(horizon, slave.getKeyCheck()))
                     || TimeStepPlanner.canKeysCastFail(masterOut, slave.getInput().getOutput(), slave.getKeys())) {
                 return true;
@@ -1882,8 +1987,8 @@ public final class BatchPlanGenerator {
         return false;
     }
 
-    private boolean canWindowFail(WindowPlan window) {
-        if (canCountInputFail(window.getChild())) {
+    private static boolean canWindowFail(WindowPlan window, @Nullable TimeStepPlanner timeSteps) {
+        if (canCountInputFail(window.getChild(), timeSteps)) {
             return true;
         }
         final ObjList<FunctionExpression> functions = window.getFunctions();
@@ -1901,15 +2006,15 @@ public final class BatchPlanGenerator {
         return false;
     }
 
-    private boolean canWindowJoinFail(WindowJoinPlan wj) {
-        if (canCountInputFail(wj.getMaster())) {
+    private static boolean canWindowJoinFail(WindowJoinPlan wj, @Nullable TimeStepPlanner timeSteps) {
+        if (canCountInputFail(wj.getMaster(), timeSteps)) {
             return true;
         }
         final ObjList<WindowJoinStep> steps = wj.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
             final WindowJoinStep step = steps.getQuick(i);
             final LogicalPlan slave = step.getSlave();
-            if (canCountInputFail(slave)
+            if (canCountInputFail(slave, timeSteps)
                     || (step.getFilter() != null && BatchFallibility.canFail(wj, step.getFilter()))
                     || (step.getResidualFilter() != null && BatchFallibility.canFail(wj, step.getResidualFilter()))
                     || (step.getLoExpression() != null && BatchFallibility.canFail(wj, step.getLoExpression()))

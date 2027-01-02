@@ -907,19 +907,23 @@ final class CountDistinctSymbol implements BatchOperator {
         @Override
         public void push(int driver, int ordinal, BatchView batch) {
             BatchDriver.throwIfCancelled(circuitBreaker);
+            final int rowCount = batch.getRowCount();
             if (isDone()) {
+                checkRemainingColumnErrors(batch, 0, rowCount);
                 return;
             }
-            final int rowCount = batch.getRowCount();
             final DriverState ds = drivers.getQuick(driver);
             ds.hasPushed = true;
             final MemoryTracker memTracker = activeTracker;
             for (int c = 0; c < columnCount; c++) {
                 long st = columnState.get(c);
+                final ColumnView view = batch.getColumn(argColumns[c]);
                 if (st >= DONE_BIT) {
+                    if (rowCount > 0 && view.getLayout() != ColumnView.LAYOUT_UNREAD && view.hasRowErrors()) {
+                        checkRowErrors(view, 0, rowCount);
+                    }
                     continue;
                 }
-                final ColumnView view = batch.getColumn(argColumns[c]);
                 if (st == UNINIT_SYMBOL_COUNT) {
                     // Never resolve UNKNOWN from an empty or absent-column batch; wait for a real column batch.
                     final int viewLayout = view.getLayout();
@@ -933,6 +937,9 @@ final class CountDistinctSymbol implements BatchOperator {
                         columnState.compareAndSet(c, UNINIT_SYMBOL_COUNT, resolved);
                         st = columnState.get(c);
                         if (st >= DONE_BIT) {
+                            if (view.hasRowErrors()) {
+                                checkRowErrors(view, 0, rowCount);
+                            }
                             continue;
                         }
                     } else {
@@ -949,8 +956,21 @@ final class CountDistinctSymbol implements BatchOperator {
                         if (segment != null) {
                             segment.endInput();
                         }
+                        checkRemainingColumnErrors(batch, c + 1, rowCount);
                         return;
                     }
+                }
+            }
+        }
+
+        private void checkRemainingColumnErrors(BatchView batch, int fromColumn, int rowCount) {
+            if (rowCount <= 0) {
+                return;
+            }
+            for (int c = fromColumn; c < columnCount; c++) {
+                final ColumnView view = batch.getColumn(argColumns[c]);
+                if (view.getLayout() != ColumnView.LAYOUT_UNREAD && view.hasRowErrors()) {
+                    checkRowErrors(view, 0, rowCount);
                 }
             }
         }

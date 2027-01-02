@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -47,7 +48,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Deterministic regression tests for Track 2 optimiser, column-demand, and batch physical planner fixes.
+ * Deterministic regression tests for optimiser, column-demand, and batch physical planner fixes.
  */
 public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
     private static final long DAY0_TS = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
@@ -117,10 +118,213 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                     SELECT id, ts
                     FROM (SELECT id, ts FROM t_far_nd UNION ALL SELECT id, ts FROM t_nano_nd)
                     WHERE (ts::TIMESTAMP)::TIMESTAMP_NS IS NOT NULL""";
-            assertFails(compiler, context, QueryEngine.BATCH, overflowCastSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + overflowCastSql + ")");
-            assertFails(compiler, context, QueryEngine.LEGACY, overflowCastSql);
+            assertFails(compiler, context, QueryEngine.BATCH, overflowCastSql, ImplicitCastException.class, "inconvertible value");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + overflowCastSql + ")", ImplicitCastException.class, "inconvertible value");
+            assertFails(compiler, context, QueryEngine.LEGACY, overflowCastSql, ImplicitCastException.class, "inconvertible value");
         });
+    }
+
+    @Test
+    public void testBranchPrecisionRewriteTimestampFloorDateTruncAndDateAddWithTimezone() throws Exception {
+        assertOnWorkers(4, (local, compiler, context) -> {
+            local.execute("CREATE TABLE t_bpr_micro (id INT, ts TIMESTAMP)", context);
+            local.execute("CREATE TABLE t_bpr_nano (id INT, ts TIMESTAMP_NS)", context);
+            local.execute("""
+                    INSERT INTO t_bpr_micro VALUES
+                        (1, '1969-06-01T12:00:00.000000Z'),
+                        (3, '1677-10-01T00:00:00.000000Z'),
+                        (5, '1970-01-01T00:00:00.000000Z')""", context);
+            local.execute("INSERT INTO t_bpr_nano VALUES (2, '2024-01-01T00:00:00.000000001Z')", context);
+
+            // timestamp_floor('500y', '1969-06-01') floors to year 1470 (< 1677) -> NULL in TIMESTAMP_NS, non-NULL in TIMESTAMP.
+            // Same for '1677-10-01' (floors to 1470). '1970-01-01' and '2024-01-01' floor to 1970 (non-NULL in both).
+            final String floorIsNull = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE timestamp_floor('500y', ts) IS NULL
+                    ORDER BY id""";
+            final String floorIsNotNull = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE timestamp_floor('500y', ts) IS NOT NULL
+                    ORDER BY id""";
+            TestUtils.assertEquals("4T floor 500y IS NULL", "id\n1\n3\n", runSql(compiler, context, QueryEngine.BATCH, floorIsNull));
+            TestUtils.assertEquals("1T floor 500y IS NULL", "id\n1\n3\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorIsNull + ")"));
+            TestUtils.assertEquals("LEGACY floor 500y IS NULL", "id\n1\n3\n", runSql(compiler, context, QueryEngine.LEGACY, floorIsNull));
+
+            TestUtils.assertEquals("4T floor 500y IS NOT NULL", "id\n2\n5\n", runSql(compiler, context, QueryEngine.BATCH, floorIsNotNull));
+            TestUtils.assertEquals("1T floor 500y IS NOT NULL", "id\n2\n5\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorIsNotNull + ")"));
+            TestUtils.assertEquals("LEGACY floor 500y IS NOT NULL", "id\n2\n5\n", runSql(compiler, context, QueryEngine.LEGACY, floorIsNotNull));
+
+            // date_trunc('year', '1677-10-01') floors to 1677-01-01 (< 1677-09-21) -> NULL in TIMESTAMP_NS, non-NULL in TIMESTAMP.
+            final String truncYearIsNull = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE date_trunc('year', ts) IS NULL
+                    ORDER BY id""";
+            TestUtils.assertEquals("4T date_trunc year IS NULL", "id\n3\n", runSql(compiler, context, QueryEngine.BATCH, truncYearIsNull));
+            TestUtils.assertEquals("1T date_trunc year IS NULL", "id\n3\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + truncYearIsNull + ")"));
+            TestUtils.assertEquals("LEGACY date_trunc year IS NULL", "id\n3\n", runSql(compiler, context, QueryEngine.LEGACY, truncYearIsNull));
+
+            // dateadd('y', -300, '1970-01-01T00:00:00Z', 'UTC') -> year 1670 (< 1677) -> NULL in TIMESTAMP_NS,
+            // non-NULL in TIMESTAMP, while 2024-01-01 -> 1724-01-01 (non-NULL in both).
+            final String dateaddTzIsNull = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro WHERE id = 5 UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE dateadd('y', -300, ts, 'UTC') IS NULL
+                    ORDER BY id""";
+            final String dateaddTzIsNotNull = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro WHERE id = 5 UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE dateadd('y', -300, ts, 'UTC') IS NOT NULL
+                    ORDER BY id""";
+            TestUtils.assertEquals("4T dateadd tz IS NULL", "id\n5\n", runSql(compiler, context, QueryEngine.BATCH, dateaddTzIsNull));
+            TestUtils.assertEquals("1T dateadd tz IS NULL", "id\n5\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + dateaddTzIsNull + ")"));
+            TestUtils.assertEquals("LEGACY dateadd tz IS NULL", "id\n5\n", runSql(compiler, context, QueryEngine.LEGACY, dateaddTzIsNull));
+
+            TestUtils.assertEquals("4T dateadd tz IS NOT NULL", "id\n2\n", runSql(compiler, context, QueryEngine.BATCH, dateaddTzIsNotNull));
+            TestUtils.assertEquals("1T dateadd tz IS NOT NULL", "id\n2\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + dateaddTzIsNotNull + ")"));
+            TestUtils.assertEquals("LEGACY dateadd tz IS NOT NULL", "id\n2\n", runSql(compiler, context, QueryEngine.LEGACY, dateaddTzIsNotNull));
+
+            // Control: small-stride dateadd with timezone still evaluates accurately across both branches.
+            final String dateaddTzOk = """
+                    SELECT id
+                    FROM (SELECT id, ts FROM t_bpr_micro WHERE id = 5 UNION ALL SELECT id, ts FROM t_bpr_nano)
+                    WHERE dateadd('h', 1, ts, 'UTC') > '2000-01-01T00:00:00.000000Z'
+                    ORDER BY id""";
+            TestUtils.assertEquals("4T dateadd tz ok", "id\n2\n", runSql(compiler, context, QueryEngine.BATCH, dateaddTzOk));
+            TestUtils.assertEquals("LEGACY dateadd tz ok", "id\n2\n", runSql(compiler, context, QueryEngine.LEGACY, dateaddTzOk));
+        });
+    }
+
+    @Test
+    public void testBatchFallibilityIpv4TimestampFloorAndConstantCast() throws Exception {
+        assertOnWorkers(4, (local, compiler, context) -> {
+            local.execute("""
+                    CREATE TABLE t_bf AS (
+                        SELECT
+                            x::INT k,
+                            '1.2.3.4'::IPv4 ip,
+                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) ts,
+                            timestamp_sequence_ns('2024-01-01T00:00:00.000000000Z'::TIMESTAMP_NS, 1_000_000_000L) ts_ns
+                        FROM long_sequence(20)
+                    ) TIMESTAMP(ts_ns) PARTITION BY DAY""", context);
+
+            final BindVariableService binds = context.getBindVariableService();
+            try {
+                // (a) IPv4 compared against runtime STRING bind variable must not be skipped as infallible.
+                binds.clear();
+                binds.setStr(0, "not-an-ip");
+                final String eqBindSql = "SELECT count() FROM t_bf WHERE ip = $1";
+                final String ltBindSql = "SELECT count() FROM t_bf WHERE ip < $1";
+                final String asofIpBindSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE ip = $1) r ON (k)";
+                assertFails(compiler, context, QueryEngine.BATCH, eqBindSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + eqBindSql + ")", ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.LEGACY, eqBindSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, ltBindSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, asofIpBindSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofIpBindSql + ")", ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+
+                // IPv4 math with invalid STRING constant (not validated at bind time).
+                final String andStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip & 'not-an-ip') IS NOT NULL) r ON (k)";
+                final String orStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip | 'not-an-ip') IS NOT NULL) r ON (k)";
+                final String minusStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip - 'not-an-ip') IS NOT NULL) r ON (k)";
+                assertFails(compiler, context, QueryEngine.BATCH, andStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, orStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, minusStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+
+                // Control: valid IPv4 bind succeeds cleanly.
+                binds.setStr(0, "1.2.3.4");
+                TestUtils.assertEquals("valid IPv4 bind", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, eqBindSql));
+
+                // (b) TIMESTAMP_FLOOR_OFFSET invalid timezone bind and TIMESTAMP_FLOOR_FROM mixed-precision origin overflow on TIMESTAMP_NS.
+                binds.clear();
+                binds.setStr(0, "Not/A_Zone");
+                final String floorBadTzBindSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE timestamp_floor('1h', ts_ns, '1970-01-01'::TIMESTAMP_NS, '00:00', $1) IS NOT NULL) r ON (k)";
+                final String floorOverflowOriginSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE timestamp_floor('1h', ts_ns, '3000-01-01'::TIMESTAMP) IS NOT NULL) r ON (k)";
+                assertFails(compiler, context, QueryEngine.BATCH, floorBadTzBindSql, SqlException.class, "invalid timezone");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorBadTzBindSql + ")", SqlException.class, "invalid timezone");
+                assertFails(compiler, context, QueryEngine.BATCH, floorOverflowOriginSql, ImplicitCastException.class, "inconvertible value");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorOverflowOriginSql + ")", ImplicitCastException.class, "inconvertible value");
+
+                // (c) Failing constant implicit conversion (k + 'z'::CHAR) must be marked fallible.
+                final String badConstCharSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k + 'z'::CHAR > 0) r ON (k)";
+                final String badConstCharDirectSql = "SELECT count() FROM t_bf WHERE k + 'z'::CHAR > 0";
+                assertFails(compiler, context, QueryEngine.BATCH, badConstCharSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + badConstCharSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.BATCH, badConstCharDirectSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.LEGACY, badConstCharDirectSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+
+                // Control: valid digit CHAR constant stays infallible and returns exact count.
+                TestUtils.assertEquals("valid CHAR constant", "count\n20\n",
+                        runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM t_bf WHERE k + '5'::CHAR > 0"));
+            } finally {
+                binds.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testCountOverFallibleFunctionSources() throws Exception {
+        final String savedInputRoot = inputRoot;
+        inputRoot = root;
+        try {
+            assertOnWorkers(4, (local, compiler, context) -> {
+                local.execute("""
+                        CREATE TABLE t_fs AS (
+                            SELECT (x % 4)::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(10)
+                        ) TIMESTAMP(ts) PARTITION BY DAY""", context);
+
+                final BindVariableService binds = context.getBindVariableService();
+                try {
+                    // Compound bind expression in generate_series step (0 + $1) must not be skipped in ASOF/CROSS count().
+                    binds.clear();
+                    binds.setLong(0, 0L);
+                    final String directGenSql = "SELECT count() FROM generate_series(1L, 10L, 0L + $1)";
+                    final String crossGenSql = "SELECT count() FROM t_fs CROSS JOIN generate_series(1L, 10L, 0L + $1)";
+                    final String asofGenSql = """
+                            SELECT count()
+                            FROM t_fs l
+                            ASOF JOIN (
+                                (
+                                    SELECT ('2024-01-01'::TIMESTAMP + generate_series * 1_000_000L)::TIMESTAMP ts, (generate_series % 4)::INT k
+                                    FROM generate_series(1L, 10L, 0L + $1)
+                                ) TIMESTAMP(ts)
+                            ) r ON (k)""";
+                    final String asofDirectTsGenSql = """
+                            SELECT count()
+                            FROM t_fs l
+                            ASOF JOIN generate_series('2024-01-01'::TIMESTAMP, '2024-01-01T00:00:10'::TIMESTAMP, 0L + $1) r""";
+                    assertFails(compiler, context, QueryEngine.BATCH, directGenSql, SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + directGenSql + ")", SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.LEGACY, directGenSql, SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, crossGenSql, SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, asofGenSql, SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofGenSql + ")", SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, asofDirectTsGenSql, SqlException.class, "step cannot be zero");
+                    assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofDirectTsGenSql + ")", SqlException.class, "step cannot be zero");
+
+                    // Control: valid non-zero bind step succeeds cleanly.
+                    binds.setLong(0, 2L);
+                    TestUtils.assertEquals("valid generate_series step", "count\n5\n", runSql(compiler, context, QueryEngine.BATCH, directGenSql));
+                    TestUtils.assertEquals("valid ASOF generate_series", "count\n10\n", runSql(compiler, context, QueryEngine.BATCH, asofGenSql));
+                    binds.setLong(0, 2_000_000L);
+                    TestUtils.assertEquals("valid ASOF direct ts generate_series", "count\n10\n", runSql(compiler, context, QueryEngine.BATCH, asofDirectTsGenSql));
+
+                    // Missing parquet file table function must surface error even under count() / CROSS JOIN.
+                    final String missingPqSql = "SELECT count() FROM read_parquet('missing.parquet')";
+                    final String crossMissingPqSql = "SELECT count() FROM t_fs CROSS JOIN read_parquet('missing.parquet')";
+                    assertFails(compiler, context, QueryEngine.BATCH, missingPqSql, SqlException.class, "error reading parquet file");
+                    assertFails(compiler, context, QueryEngine.BATCH, crossMissingPqSql, SqlException.class, "error reading parquet file");
+                    assertFails(compiler, context, QueryEngine.LEGACY, missingPqSql, SqlException.class, "error reading parquet file");
+                } finally {
+                    binds.clear();
+                }
+            });
+        } finally {
+            inputRoot = savedInputRoot;
+        }
     }
 
     @Test
@@ -153,20 +357,33 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                             RANGE BETWEEN 5 SECONDS PRECEDING AND CURRENT ROW
                     )""";
             final String sortSql = "SELECT count() FROM (SELECT k FROM r ORDER BY CAST(ch AS INT))";
+            final String nestedCountSql = "SELECT count() FROM (SELECT count() FROM r WHERE CAST(ch AS INT) > 0)";
+            final String nestedSumSql = "SELECT count() FROM (SELECT sum(k) s FROM r WHERE CAST(ch AS INT) > 0)";
+            final String nestedGroupKeySql = "SELECT count() FROM (SELECT count() c FROM r GROUP BY CAST(ch AS INT))";
+            final String nestedUnionCountSql = "SELECT count() FROM ((SELECT count() FROM r WHERE CAST(ch AS INT) > 0) UNION ALL (SELECT 1))";
+            final String nestedDistinctCountSql = "SELECT count() FROM (SELECT count() FROM (SELECT DISTINCT k FROM r WHERE CAST(ch AS INT) > 0))";
 
-            assertFails(compiler, context, QueryEngine.BATCH, asofFilterSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofFilterSql + ")");
-            assertFails(compiler, context, QueryEngine.BATCH, asofKeySql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofKeySql + ")");
-            assertFails(compiler, context, QueryEngine.BATCH, windowJoinSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + windowJoinSql + ")");
-            assertFails(compiler, context, QueryEngine.BATCH, sortSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + sortSql + ")");
+            assertFails(compiler, context, QueryEngine.BATCH, asofFilterSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofFilterSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, asofKeySql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofKeySql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, windowJoinSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + windowJoinSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, sortSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + sortSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, nestedCountSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + nestedCountSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, nestedSumSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + nestedSumSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, nestedGroupKeySql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, nestedUnionCountSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, nestedDistinctCountSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
 
-            // Control: infallible ASOF JOIN still returns exact count cleanly.
+            // Control: infallible ASOF JOIN and nested count() still return exact counts cleanly.
             final String okAsofSql = "SELECT count() FROM l ASOF JOIN r ON (k)";
             TestUtils.assertEquals("4T ok ASOF count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, okAsofSql));
             TestUtils.assertEquals("1T ok ASOF count", "count\n20\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ count() FROM l ASOF JOIN r ON (k)"));
+            TestUtils.assertEquals("4T ok nested count", "count\n1\n", runSql(compiler, context, QueryEngine.BATCH, "SELECT count() FROM (SELECT count() FROM l)"));
         });
     }
 
@@ -410,14 +627,34 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
             local.execute("INSERT INTO t_ok VALUES (1, '2'), (2, '1')", context);
 
             final String badSql = "SELECT id FROM (SELECT id FROM t_bad ORDER BY CAST(ch AS INT)) ORDER BY id";
-            assertFails(compiler, context, QueryEngine.BATCH, badSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + badSql + ")");
-            assertFails(compiler, context, QueryEngine.LEGACY, badSql);
+            assertFails(compiler, context, QueryEngine.BATCH, badSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + badSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.LEGACY, badSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
 
             final String chainedBadSql = "SELECT id FROM (SELECT id FROM (SELECT id, CAST(ch AS INT) c FROM t_bad) ORDER BY c + 1) ORDER BY id";
-            assertFails(compiler, context, QueryEngine.BATCH, chainedBadSql);
-            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + chainedBadSql + ")");
-            assertFails(compiler, context, QueryEngine.LEGACY, chainedBadSql);
+            assertFails(compiler, context, QueryEngine.BATCH, chainedBadSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + chainedBadSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.LEGACY, chainedBadSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+
+            // Column-free fallible sort key (CAST($1 AS INT)) must not be dropped by OrderPlanning or AggregateInputOrder.
+            final BindVariableService binds = context.getBindVariableService();
+            try {
+                binds.clear();
+                binds.setChar(0, 'z');
+                final String bindOrderSql = "SELECT id FROM (SELECT id FROM t_ok ORDER BY CAST($1 AS INT)) ORDER BY id";
+                final String bindAggOrderSql = "SELECT count() FROM (SELECT id FROM t_ok ORDER BY CAST($1 AS INT))";
+                assertFails(compiler, context, QueryEngine.BATCH, bindOrderSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + bindOrderSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.LEGACY, bindOrderSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.BATCH, bindAggOrderSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+                assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + bindAggOrderSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+
+                binds.setChar(0, '3');
+                TestUtils.assertEquals("4T ok bind hidden sort key", "id\n1\n2\n", runSql(compiler, context, QueryEngine.BATCH, bindOrderSql));
+                TestUtils.assertEquals("4T ok bind agg sort key", "count\n2\n", runSql(compiler, context, QueryEngine.BATCH, bindAggOrderSql));
+            } finally {
+                binds.clear();
+            }
 
             final String okSql = "SELECT id FROM (SELECT id FROM t_ok ORDER BY CAST(ch AS INT)) ORDER BY id";
             TestUtils.assertEquals("4T ok hidden sort key", "id\n1\n2\n", runSql(compiler, context, QueryEngine.BATCH, okSql));
@@ -489,8 +726,8 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                     SELECT a, CAST(ch AS INT) AS parsed
                     FROM (SELECT l.a, r.ch FROM jl l JOIN jr r ON l.k = r.k ORDER BY l.a ASC)
                     LIMIT 2""";
-            assertFails(compiler, context, QueryEngine.BATCH, limit2Sql);
-            assertFails(compiler, context, QueryEngine.LEGACY, limit2Sql);
+            assertFails(compiler, context, QueryEngine.BATCH, limit2Sql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+            assertFails(compiler, context, QueryEngine.LEGACY, limit2Sql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
         });
     }
 
@@ -599,7 +836,14 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertFails(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engineMode, String sql) {
+    private static void assertFails(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            QueryEngine engineMode,
+            String sql,
+            Class<? extends Throwable> expectedType,
+            String expectedMessageFragment
+    ) {
         final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(engineMode);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
@@ -607,8 +851,18 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
             final StringSink sink = new StringSink();
             CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
             Assert.fail("expected error for [" + engineMode + "]: " + sql + ", got:\n" + sink);
-        } catch (ImplicitCastException | CairoException | SqlException expected) {
-            // expected
+        } catch (Throwable actual) {
+            if (actual instanceof AssertionError ae) {
+                throw ae;
+            }
+            if (!expectedType.isInstance(actual)) {
+                Assert.fail("expected " + expectedType.getSimpleName() + " for [" + engineMode + "]: " + sql
+                        + ", got " + actual.getClass().getSimpleName() + ": " + actual.getMessage());
+            }
+            final CharSequence message = actual instanceof FlyweightMessageContainer fmc
+                    ? fmc.getFlyweightMessage()
+                    : actual.getMessage();
+            TestUtils.assertContains("[" + engineMode + "] " + sql, message, expectedMessageFragment);
         } finally {
             context.setQueryEngine(prev);
         }
@@ -640,7 +894,7 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
 
     private static void assertOnWorkers(int workers, WorkerAction action) throws Exception {
         assertMemoryLeak(() -> {
-            final TestWorkerPool pool = new TestWorkerPool("track2-audit-workers", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            final TestWorkerPool pool = new TestWorkerPool("batch-planner-audit-workers", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             TestUtils.execute(pool, action::run, configuration, LOG);
         });
     }

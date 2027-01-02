@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -118,10 +119,13 @@ public final class BatchFallibility {
                         canFail = SqlExecutionRequirements.requiresLiveWalProgress(operand);
                         continue;
                     }
-                    // a constant operand converts to the same value, or fails with the same error, at every row, so that no
-                    // order of the rows decides its error
-                    canFail = (operand.getFunctionFlags() & BoundExpression.CONSTANT) == 0 && !readsWithoutConversion(call, i)
-                            && !convertsWithoutFailure(operand.getDataType()) || canFail(input, operand);
+                    // a constant operand still fails when its implicit conversion to the parameter type fails
+                    // (e.g. k + 'z'::CHAR), so check Fallibility.isArgumentInfallible when CONSTANT is set
+                    canFail = !readsWithoutConversion(call, i)
+                            && !convertsWithoutFailure(operand.getDataType())
+                            && ((operand.getFunctionFlags() & BoundExpression.CONSTANT) == 0
+                            || !Fallibility.isArgumentInfallible(call, i))
+                            || canFail(input, operand);
                 }
                 yield canFail;
             }
@@ -256,13 +260,19 @@ public final class BatchFallibility {
             case TIMESTAMP_FLOOR_FROM ->
                     call.getArgumentCount() < 3
                             || !(call.argumentAt(0) instanceof ConstantExpression)
-                            || !(call.argumentAt(2) instanceof ConstantExpression);
+                            || !(call.argumentAt(2) instanceof ConstantExpression)
+                            || hasMixedTimestampPrecision(call, 1, 3)
+                            || ColumnType.isVarcharOrString(call.argumentAt(2).getDataType());
             case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC ->
                     call.getArgumentCount() < 5
                             || !(call.argumentAt(0) instanceof ConstantExpression)
                             || !(call.argumentAt(2) instanceof ConstantExpression)
                             || !(call.argumentAt(3) instanceof ConstantExpression)
-                            || !(call.argumentAt(4) instanceof ConstantExpression);
+                            || !(call.argumentAt(4) instanceof ConstantExpression)
+                            || hasMixedTimestampPrecision(call, 1, 3)
+                            || ColumnType.isVarcharOrString(call.argumentAt(2).getDataType());
+            case EQ_IPV4, LT_IPV4 -> hasNonConstantTextArg(call);
+            case BITWISE_AND_IPV4, BITWISE_OR_IPV4, IPV4_MINUS_IPV4 -> hasTextArg(call);
             // mixed microsecond/DATE and nanosecond timestamp operands widen to nanoseconds and can overflow
             case BETWEEN, CASE, COALESCE, CURSOR_EQ, CURSOR_GT, CURSOR_LT, EQ_TIMESTAMP, LT_TIMESTAMP, NULLIF, SWITCH ->
                     hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
@@ -295,14 +305,14 @@ public final class BatchFallibility {
             case ABS_DOUBLE, ABS_INT, ABS_LONG, ABS_SHORT, ACOS, ADD_DOUBLE, ADD_FLOAT, ADD_INT, ADD_LONG, ADD_LONG256,
                  AND, ARRAY_AVG, ARRAY_COUNT, ARRAY_EQ, ARRAY_MAX, ARRAY_MIN,
                  ARRAY_SCALAR_DOT_PRODUCT, ARRAY_STDDEV_POP, ARRAY_STDDEV_SAMP, ARRAY_SUM, ASIN, ATAN,
-                 ATAN2, BETWEEN_DECIMAL, BITWISE_AND_INT, BITWISE_AND_IPV4, BITWISE_AND_LONG, BITWISE_NOT_INT,
-                 BITWISE_NOT_IPV4, BITWISE_NOT_LONG, BITWISE_OR_INT, BITWISE_OR_IPV4, BITWISE_OR_LONG, BITWISE_XOR_INT,
+                 ATAN2, BETWEEN_DECIMAL, BITWISE_AND_INT, BITWISE_AND_LONG, BITWISE_NOT_INT,
+                 BITWISE_NOT_IPV4, BITWISE_NOT_LONG, BITWISE_OR_INT, BITWISE_OR_LONG, BITWISE_XOR_INT,
                  BITWISE_XOR_LONG, CEIL_DOUBLE, CEIL_FLOAT, COS, COT, CURRENT_USER,
                  DAY, DAYS_IN_MONTH, DAY_OF_WEEK, DAY_OF_WEEK_SUNDAY_FIRST,
                  DEGREES, DIV_DOUBLE, DIV_FLOAT, DIV_INT, DIV_LONG, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, EQ_BINARY,
                  EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CANONICAL_DOUBLE_KEY, EQ_CHAR, EQ_DATE, EQ_DOUBLE, EQ_DOUBLE_KEY, EQ_GEOHASH,
                  EQ_INT,
-                 EQ_INTERVAL, EQ_IPV4, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG_CHAR,
+                 EQ_INTERVAL, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG_CHAR,
                  EQ_SHORT, EQ_STR, EQ_STR_CHAR, EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_LONG, EQ_SYMBOL_STR,
                  EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, FLOOR_DOUBLE,
                  FLOOR_FLOAT,
@@ -310,9 +320,9 @@ public final class BatchFallibility {
                  INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_DOUBLE, IN_IPV4, IN_LONG, IN_LONG256, IN_STR, IN_SYMBOL,
                  IN_SYMBOL_CURSOR,
                  IN_UUID, IN_VARCHAR, IN_VARCHAR_ARRAY,
-                 IPV4_MINUS_INT, IPV4_MINUS_IPV4, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
+                 IPV4_MINUS_INT, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
                  JSON_EXTRACT, L2PRICE, LEFT, LENGTH_BINARY, LENGTH_BYTES, LENGTH_STR, LENGTH_SYMBOL, LENGTH_VARCHAR,
-                 LN, LOG, LOWER, LTRIM, LT_CHAR, LT_DATE, LT_DOUBLE, LT_INT, LT_IPV4, LT_LONG, LT_LONG256,
+                 LN, LOG, LOWER, LTRIM, LT_CHAR, LT_DATE, LT_DOUBLE, LT_INT, LT_LONG, LT_LONG256,
                  LT_STR, LT_STR_VARCHAR, LT_VARCHAR, LT_VARCHAR_STR, MD5, MICROS,
                  MID_PRICE, MILLIS, MINUTE, MONTH, MUL_DOUBLE, MUL_FLOAT, MUL_INT, MUL_LONG, NANOS, NEG_BYTE,
                  NEG_DOUBLE, NEG_FLOAT, NEG_INT, NEG_LONG, NEG_SHORT, NETMASK, NOT, NOT_EQ_ALL,
@@ -351,6 +361,25 @@ public final class BatchFallibility {
     private static boolean hasNonConstantArgFrom(FunctionExpression call, int from) {
         for (int i = from, n = call.getArgumentCount(); i < n; i++) {
             if (!(call.argumentAt(i) instanceof ConstantExpression)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonConstantTextArg(FunctionExpression call) {
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = call.argumentAt(i);
+            if (ColumnType.isVarcharOrString(arg.getDataType()) && !(arg instanceof ConstantExpression)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasTextArg(FunctionExpression call) {
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            if (ColumnType.isVarcharOrString(call.argumentAt(i).getDataType())) {
                 return true;
             }
         }

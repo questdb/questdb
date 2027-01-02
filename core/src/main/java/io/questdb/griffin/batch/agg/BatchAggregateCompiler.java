@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.agg;
 import io.questdb.griffin.batch.DecimalDigits;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.FixedBits;
+import io.questdb.griffin.batch.plan.BatchPlanGenerator;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
@@ -184,7 +185,7 @@ public final class BatchAggregateCompiler {
      */
     public static boolean isSymbolDistinctCountOnly(AggregatePlan plan) {
         final ObjList<FunctionExpression> calls = plan.getAggregates();
-        if (!plan.isSingleGroup() || calls.size() == 0) {
+        if (!plan.isSingleGroup() || calls.size() == 0 || BatchPlanGenerator.canInputFail(plan.getChild())) {
             return false;
         }
         final OutputSchema input = plan.getChild().getOutput();

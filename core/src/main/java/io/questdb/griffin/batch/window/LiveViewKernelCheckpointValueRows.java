@@ -127,7 +127,7 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
     @Override
     public long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap) {
         kernel.initialize(state);
-        final long headerBytes = (lastIgnoresNulls ? width : 0L)
+        final long headerBytes = (lastIgnoresNulls ? Math.max(Long.BYTES, width) : 0L)
                 + Long.BYTES
                 + (!lastIgnoresNulls && kernel instanceof WindowValueKernels.Value ? Long.BYTES : 0L);
         if (headerBytes > source.size() - offset) {

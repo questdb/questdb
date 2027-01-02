@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.ObjList;
 
 /**
@@ -48,6 +49,7 @@ import io.questdb.std.ObjList;
  */
 final class AggregateInputOrder {
     private static final PlanVisitor ORDERED_BRANCHES = AggregateInputOrder::markOrderedBranchAggregate;
+    private final IntHashSet visitedColumnIds = new IntHashSet();
 
     static boolean hasTemporalStep(JoinPlan join) {
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
@@ -116,7 +118,7 @@ final class AggregateInputOrder {
                 if (sort.isSharedProducer() || sort.isMaterialized() || sort.isMarkoutHorizon()
                         || !sort.hasEncodableKeys()
                         || OrderPlanning.isMarkoutHorizonSort(sort)
-                        || OrderPlanning.hasFallibleOrObservedSortKey(sort, sort.getChild(), null)
+                        || OrderPlanning.hasFallibleOrObservedSortKey(sort, sort.getChild(), visitedColumnIds)
                         || LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan) {
                     return plan;
                 }

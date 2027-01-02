@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -62,6 +63,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.StorageOrderProof;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
@@ -83,6 +85,13 @@ import org.jetbrains.annotations.Nullable;
  * {@link OperatorPlanning} the operators over the scans.
  */
 final class OrderPlanning implements OptimiserPass {
+    private static final ExpressionVisitor INFALLIBLE_CALLS = expression ->
+            !(expression instanceof FunctionExpression call)
+                    || (Fallibility.isCallInfallible(call)
+                    && !(call.isCast() && call.getArgumentCount() > 0
+                    && ColumnType.isTimestampNano(call.getDataType())
+                    && Fallibility.isCoarseTime(call.argumentAt(0).getDataType())))
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private static final BottomUpPlanVisitor MARKOUT_HORIZONS = plan -> {
         if (plan instanceof SortPlan sort) {
             markMarkoutHorizon(sort);
@@ -158,26 +167,27 @@ final class OrderPlanning implements OptimiserPass {
         return true;
     }
 
+    private static boolean mayFail(BoundExpression expr) {
+        return !expr.walk(INFALLIBLE_CALLS);
+    }
+
     static boolean hasFallibleOrObservedSortKey(SortPlan sort, LogicalPlan input, @Nullable IntHashSet visited) {
         final IntList columnIds = sort.getColumnIds();
-        if (visited != null) {
-            visited.clear();
-        }
+        final IntHashSet seen = visited != null ? visited : new IntHashSet();
+        seen.clear();
         try {
             for (int i = 0, n = columnIds.size(); i < n; i++) {
-                if (isFallibleOrObservedColumn(input, columnIds.getQuick(i), visited)) {
+                if (isFallibleOrObservedColumn(input, columnIds.getQuick(i), seen)) {
                     return true;
                 }
             }
             return false;
         } finally {
-            if (visited != null) {
-                visited.clear();
-            }
+            seen.clear();
         }
     }
 
-    private static boolean isFallibleOrObservedColumn(LogicalPlan plan, int columnId, @Nullable IntHashSet visited) {
+    private static boolean isFallibleOrObservedColumn(LogicalPlan plan, int columnId, IntHashSet visited) {
         LogicalPlan current = plan;
         int colId = columnId;
         while (current != null && colId >= 0) {
@@ -197,7 +207,7 @@ final class OrderPlanning implements OptimiserPass {
                         current = project.getChild();
                         continue;
                     }
-                    if (visited != null && !visited.add(colId)) {
+                    if (!visited.add(colId)) {
                         return false;
                     }
                     final int aliasIdx = project.getOutput().getColumnIndexById(refId);
@@ -209,10 +219,10 @@ final class OrderPlanning implements OptimiserPass {
                     current = project.getChild();
                     continue;
                 }
-                if (visited != null && !visited.add(colId)) {
+                if (!visited.add(colId)) {
                     return false;
                 }
-                if (Fallibility.mayFailOnColumnValue(expr) || SqlExecutionRequirements.isObserved(expr)) {
+                if (mayFail(expr) || SqlExecutionRequirements.isObserved(expr)) {
                     return true;
                 }
                 return isFallibleOrObservedExpr(project, idx, expr, visited);
@@ -225,7 +235,7 @@ final class OrderPlanning implements OptimiserPass {
         return false;
     }
 
-    private static boolean isFallibleOrObservedExpr(ProjectPlan project, int maxAliasIdx, BoundExpression expr, @Nullable IntHashSet visited) {
+    private static boolean isFallibleOrObservedExpr(ProjectPlan project, int maxAliasIdx, BoundExpression expr, IntHashSet visited) {
         if (expr instanceof ColumnExpression column) {
             final int refId = column.getColumnId();
             final int aliasIdx = project.getOutput().getColumnIndexById(refId);
@@ -234,10 +244,10 @@ final class OrderPlanning implements OptimiserPass {
                 if (aliasExpr instanceof ColumnExpression aliasCol && aliasCol.getColumnId() == refId) {
                     return isFallibleOrObservedColumn(project.getChild(), refId, visited);
                 }
-                if (visited != null && !visited.add(refId)) {
+                if (!visited.add(refId)) {
                     return false;
                 }
-                if (Fallibility.mayFailOnColumnValue(aliasExpr) || SqlExecutionRequirements.isObserved(aliasExpr)) {
+                if (mayFail(aliasExpr) || SqlExecutionRequirements.isObserved(aliasExpr)) {
                     return true;
                 }
                 return isFallibleOrObservedExpr(project, aliasIdx, aliasExpr, visited);
@@ -245,9 +255,8 @@ final class OrderPlanning implements OptimiserPass {
             return isFallibleOrObservedColumn(project.getChild(), refId, visited);
         }
         if (expr instanceof FunctionExpression call) {
-            final IntHashSet seen = visited != null ? visited : new IntHashSet();
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (isFallibleOrObservedExpr(project, maxAliasIdx, call.argumentAt(i), seen)) {
+                if (isFallibleOrObservedExpr(project, maxAliasIdx, call.argumentAt(i), visited)) {
                     return true;
                 }
             }
@@ -276,7 +285,7 @@ final class OrderPlanning implements OptimiserPass {
         try {
             for (int i = n, m = innerExpressions.size(); i < m; i++) {
                 final BoundExpression dropped = innerExpressions.getQuick(i);
-                if (Fallibility.mayFailOnColumnValue(dropped) || SqlExecutionRequirements.isObserved(dropped)
+                if (mayFail(dropped) || SqlExecutionRequirements.isObserved(dropped)
                         || isFallibleOrObservedExpr(inner, i, dropped, columnIds)) {
                     return false;
                 }
