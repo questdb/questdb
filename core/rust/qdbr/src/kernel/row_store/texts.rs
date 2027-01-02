@@ -50,10 +50,29 @@ const LIMIT_PER_LEFT: usize = 64;
 
 type Shared = Arc<Texts, QdbAllocator>;
 
+/// A source of arena-backed text allocations that can answer whether a raw text pointer belongs to it.
+pub trait HoldsTexts {
+    fn holds(&self, address: u64, near: &mut usize) -> bool;
+}
+
+impl HoldsTexts for Arena {
+    #[inline(always)]
+    fn holds(&self, address: u64, near: &mut usize) -> bool {
+        Arena::holds(self, address, near)
+    }
+}
+
 /// The texts, which their owner alone reads through the arena, and adds to. A text that it added
 /// stays as it is, and in its place, for as long as anyone holds the texts.
 pub struct SharedTexts {
     texts: Shared,
+}
+
+impl HoldsTexts for SharedTexts {
+    #[inline(always)]
+    fn holds(&self, address: u64, near: &mut usize) -> bool {
+        SharedTexts::holds(self, address, near)
+    }
 }
 
 /// Keeps the texts alive until dropped, and releases the bytes that [`SharedTexts::hold_counted`]
@@ -261,6 +280,59 @@ impl SharedTexts {
         unsafe { &mut *self.texts.arena.get() }
     }
 
+    /// Whether `address` points into the current arena or any predecessor arena retained after an
+    /// interrupted [`Self::move_on`].
+    #[inline]
+    pub fn holds(&self, address: u64, near: &mut usize) -> bool {
+        if self.arena().holds(address, near) {
+            return true;
+        }
+        if self.texts.retained.is_some() {
+            return self.holds_retained(address);
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn holds_retained(&self, address: u64) -> bool {
+        let mut cursor = self.texts.retained.as_deref();
+        while let Some(texts) = cursor {
+            // SAFETY: retained arenas have no `SharedTexts` owner and are immutable.
+            let arena = unsafe { &*texts.arena.get() };
+            let mut near = 0;
+            if arena.holds(address, &mut near) {
+                return true;
+            }
+            cursor = texts.retained.as_deref();
+        }
+        false
+    }
+
+    /// Total bytes taken across the current arena and any retained predecessor arenas.
+    #[inline]
+    pub fn taken(&self) -> usize {
+        let mut total = self.arena().taken();
+        if self.texts.retained.is_some() {
+            total = total.saturating_add(self.taken_retained());
+        }
+        total
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn taken_retained(&self) -> usize {
+        let mut total = 0usize;
+        let mut cursor = self.texts.retained.as_deref();
+        while let Some(texts) = cursor {
+            // SAFETY: retained arenas have no `SharedTexts` owner and are immutable.
+            let arena = unsafe { &*texts.arena.get() };
+            total = total.saturating_add(arena.taken());
+            cursor = texts.retained.as_deref();
+        }
+        total
+    }
+
     /// Forgets the texts. They stay among the `left` ones when someone holds them, and the next
     /// ones go elsewhere.
     pub fn clear(&mut self, left: &mut LeftTexts) -> KernelResult<()> {
@@ -304,19 +376,19 @@ impl SharedTexts {
         }
     }
 
-    /// Goes on with the texts that `copy` takes over: it gets the arena of those so far, and an
-    /// empty one for the others.
+    /// Goes on with the texts that `copy` takes over: it gets the texts so far (including any
+    /// arenas retained from an earlier interrupted compaction), and an empty arena for the others.
     pub fn move_on(
         &mut self,
         left: &mut LeftTexts,
-        copy: impl FnOnce(&Arena, &mut Arena) -> KernelResult<()>,
+        copy: impl FnOnce(&Self, &mut Arena) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let mut next = left.next()?;
         let res = {
             let own = Arc::get_mut(&mut next)
                 .expect("arena returned by LeftTexts::next is uniquely owned");
             debug_assert!(own.retained.is_none());
-            copy(self.arena(), own.arena.get_mut())
+            copy(self, own.arena.get_mut())
         };
         if let Err(err) = res {
             let has_written = Arc::get_mut(&mut next)
@@ -543,7 +615,7 @@ mod tests {
         for round in 0..60 {
             if round % 3 == 0 {
                 let old = text(round, 5_000);
-                let copy = |_: &Arena, to: &mut Arena| to.store(&old, 1).map(|_| ());
+                let copy = |_: &SharedTexts, to: &mut Arena| to.store(&old, 1).map(|_| ());
                 kept.move_on(&mut left, copy).unwrap();
             }
             last.clear(&mut left).unwrap();
@@ -741,6 +813,65 @@ mod tests {
                     .unwrap(),
             }
             assert!(texts.texts.retained.is_none());
+        }
+        drop((texts, left));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn move_on_subsequent_compaction_migrates_retained_arenas() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut texts = SharedTexts::new(&tas.allocator()).unwrap();
+        let mut left = LeftTexts::new(&tas.allocator());
+
+        let p0 = add(&mut texts, b"row0-in-arena-a");
+        let p1 = add(&mut texts, b"row1-in-arena-a");
+
+        // Interrupted compaction: migrate row 0 to arena B, then hit OOM before row 1.
+        let mut p0_b: Option<*const [u8]> = None;
+        let err = texts
+            .move_on(&mut left, |from, to| {
+                let mut near = 0;
+                assert!(from.holds(p0.cast::<u8>() as u64, &mut near));
+                assert!(from.holds(p1.cast::<u8>() as u64, &mut near));
+                // SAFETY: `p0` lives in arena A.
+                let bytes = unsafe { &*p0 };
+                p0_b = Some(to.store(bytes, 1)? as *const [u8]);
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        let p0_b = p0_b.unwrap();
+        assert!(texts.texts.retained.is_some());
+        assert!(texts.taken() >= b"row0-in-arena-a".len() + b"row1-in-arena-a".len());
+
+        // Subsequent successful compaction must see both arena B (`p0_b`) and retained arena A
+        // (`p1`) through `from.holds(...)` and migrate both into arena C before releasing A and B.
+        let mut p0_c: Option<*const [u8]> = None;
+        let mut p1_c: Option<*const [u8]> = None;
+        texts
+            .move_on(&mut left, |from, to| {
+                let mut near = 0;
+                assert!(from.holds(p0_b.cast::<u8>() as u64, &mut near));
+                assert!(from.holds(p1.cast::<u8>() as u64, &mut near));
+                // SAFETY: `p0_b` lives in arena B and `p1` lives in retained arena A.
+                unsafe {
+                    p0_c = Some(to.store(&*p0_b, 1)? as *const [u8]);
+                    p1_c = Some(to.store(&*p1, 1)? as *const [u8]);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(texts.texts.retained.is_none());
+
+        // Reclaim all left arenas aggressively; migrated slices in arena C must stay valid.
+        left.trim(&mut Excess::new(usize::MAX));
+        let p0_c = p0_c.unwrap();
+        let p1_c = p1_c.unwrap();
+        // SAFETY: both slices live in `texts`'s active arena C.
+        unsafe {
+            assert_eq!(&*p0_c, b"row0-in-arena-a");
+            assert_eq!(&*p1_c, b"row1-in-arena-a");
         }
         drop((texts, left));
         assert_eq!(tas.rss_mem_used(), 0);

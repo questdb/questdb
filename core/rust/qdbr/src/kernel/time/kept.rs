@@ -640,13 +640,13 @@ impl KeptRows {
     }
 
     /// The texts that the rows do not leave where they were.
-    pub fn texts(&self) -> Option<&Arena> {
-        self.texts.as_ref().map(SharedTexts::arena)
+    pub fn texts(&self) -> Option<&SharedTexts> {
+        self.texts.as_ref()
     }
 
     /// The bytes that the texts take, those of dropped rows included, but not the new ones.
     pub fn text_bytes(&self) -> usize {
-        self.texts.as_ref().map_or(0, |texts| texts.arena().taken())
+        self.texts.as_ref().map_or(0, SharedTexts::taken)
     }
 
     /// Approximate bytes held by fixed rows, timestamps, and copied texts (both kept and new).
@@ -656,11 +656,7 @@ impl KeptRows {
             .saturating_mul(self.layout.stride())
             .saturating_add(self.times.len().saturating_mul(std::mem::size_of::<i64>()))
             .saturating_add(self.text_bytes())
-            .saturating_add(
-                self.new_texts
-                    .as_ref()
-                    .map_or(0, |texts| texts.arena().taken()),
-            )
+            .saturating_add(self.new_texts.as_ref().map_or(0, SharedTexts::taken))
     }
 
     /// Drops the new texts, but for those of `rows`, some of which may come again.
@@ -739,7 +735,7 @@ impl KeptRows {
     /// others make room for later ones. There are no new texts.
     pub fn move_texts(&mut self, is_needed: impl Fn(usize) -> bool) -> KernelResult<()> {
         let Self { layout, rows: store, texts, left_texts, .. } = self;
-        let Some(texts) = texts.as_mut().filter(|texts| texts.arena().taken() > 0) else {
+        let Some(texts) = texts.as_mut().filter(|texts| texts.taken() > 0) else {
             return Ok(());
         };
         let rows = (0..store.len()).filter(|&row| is_needed(row));
@@ -907,7 +903,7 @@ pub fn copy_texts(
     layout: &RowLayout,
     store: &RowArray,
     rows: impl Iterator<Item = usize> + Clone,
-    from: &Arena,
+    from: &impl crate::kernel::row_store::HoldsTexts,
     to: &mut Arena,
 ) -> KernelResult<()> {
     for field in layout

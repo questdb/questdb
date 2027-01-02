@@ -93,7 +93,7 @@ pub use columns::{keep_error, scatter_columns, ColumnReader, Failed, FailedCells
 pub use fetch::{RowFetch, Texts};
 pub use layout::{Field, RowLayout};
 pub use pages::{split_id, TablePages};
-pub use texts::{HeldTexts, LeftTexts, SharedTexts};
+pub use texts::{HeldTexts, HoldsTexts, LeftTexts, SharedTexts};
 pub use writer::{column_of, Kept, RowWriter};
 
 pub(crate) use batch::compose;
