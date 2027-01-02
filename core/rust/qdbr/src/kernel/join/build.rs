@@ -86,6 +86,13 @@ const INDEXED_WORDS: usize = 1 << 10;
 
 /// Row count threshold above which attached runtime filters populate in parallel tasks.
 const RF_PARALLEL_ROWS: usize = 1 << 16;
+/// Minimum seen distinct symbols for parallelizing single-key `SYMBOL` runtime filter construction.
+const RF_SYMBOL_PARALLEL_MIN: usize = 4_096;
+/// Maximum total memory for worker-private [`KeySet`](super::places::KeySet) bitsets before
+/// falling back to shared atomic marking.
+const MAX_LOCAL_MARK_BYTES: usize = 64 << 20;
+/// Word count above which `Step::MergeMark` fans out SIMD OR-merges across drivers.
+const PARALLEL_MERGE_MARK_WORDS: usize = 4_096;
 
 /// Row count threshold above which `Merge::next_round` yields [`Next::NotDone`] between planning
 /// steps and partition chunks so cancellation fires well under 10 ms with zero overhead on small
@@ -476,8 +483,14 @@ impl Build {
 enum Task {
     /// Populates attached runtime filters over a chunk of build rows in parallel.
     PopulateFilters(RowRun),
-    /// Adds the keys of rows to a [`KeySet`](super::places::KeySet).
+    /// Populates attached single-key `SYMBOL` runtime filters over a word range of `seen`.
+    PopulateSymbolFilters(Range<usize>),
+    /// Adds the keys of rows to a shared [`KeySet`](super::places::KeySet) atomically.
     Mark(RowRun),
+    /// Adds the keys of a worker's runs into a private non-atomic bitset (`join.md` H2).
+    MarkLocal(AcVec<RowRun>),
+    /// SIMD OR-merges worker-private bitsets into `KeySet` over a disjoint word range.
+    MergeMark(Range<usize>),
     /// Moves the rows of the driver `source` to their partitions.
     Spread { source: usize, rows: Spread },
     /// Adds symbols to the index of the key column `column`, those of 64 for each word.
@@ -493,8 +506,11 @@ enum Task {
 /// What a task returns.
 enum Done {
     PopulatedFilters(AcVec<FilterPartial>),
+    PopulatedSymbolFilters(AcVec<(FilterPartial, usize)>),
     FiltersBypassed,
     Marked,
+    MarkedLocal(Option<Block>),
+    MergedMark,
     Spread {
         source: usize,
         rows: Spread,
@@ -542,15 +558,17 @@ struct Heavy {
 enum Step {
     RuntimeFilters,
     Mark,
+    MergeMark,
     Spread,
     Lay,
     LayHeavy,
     Fill,
 }
 
-const STEPS: [Step; 6] = [
+const STEPS: [Step; 7] = [
     Step::RuntimeFilters,
     Step::Mark,
+    Step::MergeMark,
     Step::Spread,
     Step::Lay,
     Step::LayHeavy,
@@ -607,6 +625,10 @@ struct Merge {
     runtime_filters: AcVec<AttachedFilter>,
     /// Indices into `runtime_filters` that require row scanning during `Step::RuntimeFilters`.
     pending_filters: AcVec<usize>,
+    /// Indices into `runtime_filters` populated in parallel from the `seen` symbol bitset.
+    pending_symbol_filters: AcVec<usize>,
+    /// Worker-private bitsets awaiting SIMD OR-merge into `Index::Set` (`join.md` H2).
+    mark_locals: AcVec<Block>,
     /// Preserved `seen` symbol bitset for a single-key `SYMBOL` join that picked
     /// `BuildSymbols::Mapped` while a runtime filter is attached.
     rf_mapped_seen: Option<AcVec<u64>>,
@@ -654,6 +676,8 @@ impl Merge {
             rows_block: None,
             runtime_filters: AcVec::new_in(allocator.clone()),
             pending_filters: AcVec::new_in(allocator.clone()),
+            pending_symbol_filters: AcVec::new_in(allocator.clone()),
+            mark_locals: AcVec::new_in(allocator.clone()),
             rf_mapped_seen: None,
             rf_symbol_oob_null: false,
             table: Table::new(spec, allocator)?,
@@ -835,7 +859,8 @@ impl Merge {
                 self.end_round()?;
                 match self.steps.next() {
                     Some(Step::RuntimeFilters) => self.plan_runtime_filters(spec, drivers)?,
-                    Some(Step::Mark) => self.plan_mark(spec)?,
+                    Some(Step::Mark) => self.plan_mark(spec, drivers)?,
+                    Some(Step::MergeMark) => self.plan_merge_mark(spec, drivers)?,
                     Some(Step::Spread) => {
                         self.end_set(spec, drivers)?;
                         self.plan_spread()?;
@@ -902,6 +927,8 @@ impl Merge {
         self.heavy.renew(excess);
         self.runtime_filters.renew(excess);
         self.pending_filters.renew(excess);
+        self.pending_symbol_filters.renew(excess);
+        self.mark_locals.renew(excess);
         self.rf_mapped_seen = None;
         self.rf_symbol_oob_null = false;
     }
@@ -915,6 +942,7 @@ impl Merge {
             unsafe { attached.filter.bypass_and_free_before_publish() };
         }
         self.pending_filters.clear();
+        self.pending_symbol_filters.clear();
         self.runtime_filters.clear();
         self.rf_mapped_seen = None;
         self.rf_symbol_oob_null = false;
@@ -939,6 +967,7 @@ impl Merge {
 
     fn plan_runtime_filters_inner(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
         self.pending_filters.clear();
+        self.pending_symbol_filters.clear();
         if self.rows == 0 {
             for attached in self.runtime_filters.iter() {
                 let _ = attached.filter.set_empty();
@@ -953,6 +982,7 @@ impl Merge {
         let known_range =
             (is_single_join_key && spec.keys.form() != KeyForm::Hash).then_some(self.range);
         let build_allocator = self.seen.allocator();
+        let mut parallel_seen_bits = 0usize;
 
         for (rf_idx, attached) in self.runtime_filters.iter().enumerate() {
             let max_rf_bytes = build_allocator
@@ -970,18 +1000,37 @@ impl Merge {
                     .rf_mapped_seen
                     .as_deref()
                     .unwrap_or_else(|| self.seen.first().map_or(&[][..], |v| &v[..]));
+                let seen_bits: usize = seen_slice.iter().map(|w| w.count_ones() as usize).sum();
                 let addr = self.table.symbols.first().copied().unwrap_or(0);
                 // SAFETY: `table.symbols` was validated in `Merge::begin`.
                 let build_symbols = unsafe { Symbols::at(addr) }?;
-                // SAFETY: `build_symbols` is live for this build.
-                unsafe {
-                    attached.filter.populate_from_seen_symbols_with_budget(
-                        self.rows,
-                        has_null,
-                        build_symbols.as_ref(),
-                        seen_slice,
-                        max_rf_bytes,
-                    )?;
+                if seen_bits >= RF_SYMBOL_PARALLEL_MIN && drivers > 1 && build_symbols.is_some() {
+                    // SAFETY: `build_symbols` is live for this build.
+                    let plan = unsafe {
+                        attached.filter.begin_seen_symbols_build_with_budget(
+                            self.rows,
+                            has_null,
+                            build_symbols.as_ref(),
+                            seen_slice,
+                            seen_bits,
+                            max_rf_bytes,
+                        )
+                    };
+                    if plan == JoinBuildPlan::ScanRows {
+                        self.pending_symbol_filters.push(rf_idx)?;
+                        parallel_seen_bits = seen_bits;
+                    }
+                } else {
+                    // SAFETY: `build_symbols` is live for this build.
+                    unsafe {
+                        attached.filter.populate_from_seen_symbols_with_budget(
+                            self.rows,
+                            has_null,
+                            build_symbols.as_ref(),
+                            seen_slice,
+                            max_rf_bytes,
+                        )?;
+                    }
                 }
                 continue;
             }
@@ -993,6 +1042,37 @@ impl Merge {
             {
                 self.pending_filters.push(rf_idx)?;
             }
+        }
+
+        if !self.pending_symbol_filters.is_empty() {
+            // Split `seen` into balanced chunks of active bits across worker tasks.
+            let seen_slice = self
+                .rf_mapped_seen
+                .as_deref()
+                .unwrap_or_else(|| self.seen.first().map_or(&[][..], |v| &v[..]));
+            let target_bits = (parallel_seen_bits / (drivers.max(1) * 4)).clamp(512, 2_048);
+            let mut chunk_start = 0usize;
+            let mut chunk_bits = 0usize;
+            for (w_idx, &word) in seen_slice.iter().enumerate() {
+                if word == 0 {
+                    if chunk_bits == 0 {
+                        chunk_start = w_idx + 1;
+                    }
+                    continue;
+                }
+                chunk_bits += word.count_ones() as usize;
+                if chunk_bits >= target_bits {
+                    self.round
+                        .push(Task::PopulateSymbolFilters(chunk_start..w_idx + 1))?;
+                    chunk_start = w_idx + 1;
+                    chunk_bits = 0;
+                }
+            }
+            if chunk_bits > 0 && chunk_start < seen_slice.len() {
+                self.round
+                    .push(Task::PopulateSymbolFilters(chunk_start..seen_slice.len()))?;
+            }
+            return Ok(());
         }
 
         self.rf_mapped_seen = None;
@@ -1084,26 +1164,106 @@ impl Merge {
         Ok(RowNumbers::new(start, rows, stride, table.null_row()))
     }
 
-    /// Adds the keys to the set, if the table is one, with threads when there are many.
-    fn plan_mark(&mut self, spec: &JoinSpec) -> KernelResult<()> {
-        if !matches!(self.table.index, Index::Set(_)) {
+    /// Adds the keys to the set, if the table is one, with per-worker private bitsets on
+    /// multi-threaded builds to eliminate shared atomic `fetch_or` contention (`join.md` H2).
+    fn plan_mark(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
+        let Index::Set(set) = &self.table.index else {
             return Ok(());
-        }
+        };
+        let set_bytes = set.size();
         let stride = spec.layout.stride();
-        let mut runs = AcVec::new_in(self.seen.allocator().clone());
+        let allocator = self.seen.allocator().clone();
+        let mut runs = AcVec::new_in(allocator.clone());
         for source in self.table.sources_slice_mut().iter_mut() {
             source.rows.runs(stride, &mut runs)?;
         }
-        if self.rows < MARKED_ROWS {
+        if self.rows < MARKED_ROWS || drivers <= 1 {
             runs.iter().for_each(|&run| self.mark(spec, run, true));
         } else {
-            for run in runs.iter() {
-                for range in ranges_of(*run, stride, MARKED_ROWS) {
-                    self.round.push(Task::Mark(range))?;
+            let num_workers = drivers.min(self.rows.div_ceil(MARKED_ROWS));
+            let local_bytes = num_workers.saturating_mul(set_bytes);
+            let use_local = num_workers > 1
+                && set_bytes > 0
+                && local_bytes <= MAX_LOCAL_MARK_BYTES
+                && allocator.has_room(local_bytes.saturating_mul(2));
+            if use_local {
+                let target_rows = self.rows.div_ceil(num_workers);
+                let mut cur = AcVec::new_in(allocator.clone());
+                let mut cur_rows = 0usize;
+                for &run in runs.iter() {
+                    let mut off = 0usize;
+                    while off < run.rows {
+                        let rem = run.rows - off;
+                        let room = target_rows.saturating_sub(cur_rows).max(1);
+                        let take = rem.min(room);
+                        cur.push(RowRun {
+                            start: run.start.wrapping_add(off * stride),
+                            rows: take,
+                        })?;
+                        cur_rows += take;
+                        off += take;
+                        if cur_rows >= target_rows && self.round.tasks() + 1 < num_workers {
+                            let batch =
+                                std::mem::replace(&mut cur, AcVec::new_in(allocator.clone()));
+                            self.round.push(Task::MarkLocal(batch))?;
+                            cur_rows = 0;
+                        }
+                    }
+                }
+                if !cur.is_empty() {
+                    self.round.push(Task::MarkLocal(cur))?;
+                }
+            } else {
+                for run in runs.iter() {
+                    for range in ranges_of(*run, stride, MARKED_ROWS) {
+                        self.round.push(Task::Mark(range))?;
+                    }
                 }
             }
         }
         self.plan_symbols()
+    }
+
+    /// Merges worker-private `KeySet` bitsets into `Index::Set` with 512-bit SIMD ORs.
+    fn plan_merge_mark(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
+        if self.mark_locals.is_empty() {
+            return Ok(());
+        }
+        let Index::Set(set) = &self.table.index else {
+            self.mark_locals.clear();
+            return Ok(());
+        };
+        let needs_unique = spec.uses == RowUse::Repeated;
+        if needs_unique && *self.has_repeats.get_mut() {
+            self.mark_locals.clear();
+            return Ok(());
+        }
+        let word_count = set.word_count();
+        if word_count <= PARALLEL_MERGE_MARK_WORDS || drivers <= 1 {
+            let mut slices =
+                AcVec::with_capacity_in(self.mark_locals.len(), self.seen.allocator().clone())?;
+            for block in self.mark_locals.iter() {
+                // SAFETY: each `block` was allocated as `set.size()` bytes of `u64` words.
+                slices.push(unsafe {
+                    std::slice::from_raw_parts(block.ptr() as *const u64, word_count)
+                })?;
+            }
+            // SAFETY: exclusive access to `set` during `plan_merge_mark`.
+            if unsafe { set.merge_local_range(&slices, 0..word_count, needs_unique) } {
+                *self.has_repeats.get_mut() = true;
+            }
+            self.mark_locals.clear();
+            return Ok(());
+        }
+        // Align chunk boundaries to 16 u64 words (128 bytes) to prevent false sharing across cores.
+        let chunk = word_count.div_ceil(drivers).next_multiple_of(16).max(16);
+        let mut first = 0usize;
+        while first < word_count {
+            let end = (first + chunk).min(word_count);
+            self.round.push(Task::MergeMark(first..end))?;
+            first = end;
+        }
+        Ok(())
     }
 
     /// Adds the keys of `run` to the set.
@@ -1121,6 +1281,7 @@ impl Merge {
     /// Ends a set of keys: the table then has no rows. Or it turns out to need them, and
     /// starts again with another index.
     fn end_set(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
+        self.mark_locals.clear();
         let Self { table, has_repeats, .. } = self;
         if !matches!(table.index, Index::Set(_)) {
             return Ok(());
@@ -1496,11 +1657,16 @@ impl Merge {
             kept,
             runtime_filters,
             pending_filters,
+            pending_symbol_filters,
+            mark_locals,
+            rf_mapped_seen,
+            rf_symbol_oob_null,
             ..
         } = self;
         // the tasks over ranges follow each other as the ranges do
         let mut at = 0;
         let mut populated_filters = false;
+        let mut populated_symbol_filters = false;
         let mut filters_bypassed = false;
         round.end(|done| {
             match done {
@@ -1512,8 +1678,21 @@ impl Merge {
                         }
                     }
                 }
+                Done::PopulatedSymbolFilters(partials) => {
+                    populated_symbol_filters = true;
+                    if !filters_bypassed {
+                        for (&rf_idx, (partial, non_null)) in
+                            pending_symbol_filters.iter().zip(partials.iter())
+                        {
+                            runtime_filters[rf_idx]
+                                .filter
+                                .merge_symbol_partial(partial, *non_null);
+                        }
+                    }
+                }
                 Done::FiltersBypassed => {
-                    populated_filters = true;
+                    populated_filters |= !pending_filters.is_empty();
+                    populated_symbol_filters |= !pending_symbol_filters.is_empty();
                     filters_bypassed = true;
                 }
                 Done::Spread { source, rows, failed } => {
@@ -1521,7 +1700,12 @@ impl Merge {
                         (own.rows, own.failed) = (rows, failed);
                     }
                 }
-                Done::Marked | Done::Indexed => {}
+                Done::Marked | Done::MergedMark | Done::Indexed => {}
+                Done::MarkedLocal(block) => {
+                    if let Some(block) = block {
+                        mark_locals.push(block)?;
+                    }
+                }
                 Done::Sifted(sifted) => {
                     while let Some(own) = heavy.get_mut(at) {
                         if own.sifted.len() < own.ranges.len() {
@@ -1556,10 +1740,10 @@ impl Merge {
             }
             Ok(())
         })?;
-        if populated_filters {
+        if populated_filters || populated_symbol_filters {
             if filters_bypassed {
-                for &rf_idx in pending_filters.iter() {
-                    // SAFETY: all `PopulateFilters` tasks have drained and probes have not started.
+                for &rf_idx in pending_filters.iter().chain(pending_symbol_filters.iter()) {
+                    // SAFETY: all filter tasks have drained and probes have not started.
                     unsafe {
                         runtime_filters[rf_idx]
                             .filter
@@ -1570,9 +1754,15 @@ impl Merge {
                 for &rf_idx in pending_filters.iter() {
                     runtime_filters[rf_idx].filter.finish_join_build();
                 }
+                for &rf_idx in pending_symbol_filters.iter() {
+                    runtime_filters[rf_idx].filter.finish_seen_symbols_build();
+                }
             }
             pending_filters.clear();
+            pending_symbol_filters.clear();
             runtime_filters.clear();
+            *rf_mapped_seen = None;
+            *rf_symbol_oob_null = false;
         }
         Ok(())
     }
@@ -1643,9 +1833,100 @@ impl Merge {
                             Err(e) => return Err(e),
                         }
                     }
+                    Task::PopulateSymbolFilters(word_range) => {
+                        let seen_slice = self
+                            .rf_mapped_seen
+                            .as_deref()
+                            .unwrap_or_else(|| self.seen.first().map_or(&[][..], |v| &v[..]));
+                        let addr = table.symbols.first().copied().unwrap_or(0);
+                        let mut populate = || -> KernelResult<AcVec<(FilterPartial, usize)>> {
+                            let build_symbols = Symbols::at(addr)?
+                                .ok_or_else(|| KernelError::invalid("missing symbol dictionary"))?;
+                            let mut partials = AcVec::with_capacity_in(
+                                self.pending_symbol_filters.len(),
+                                allocator.clone(),
+                            )?;
+                            for &rf_idx in self.pending_symbol_filters.iter() {
+                                let attached = &self.runtime_filters[rf_idx];
+                                let mut partial =
+                                    FilterPartial::new(attached.filter.spec(), &allocator);
+                                let non_null = attached.filter.ingest_seen_symbols_chunk_atomic(
+                                    &build_symbols,
+                                    seen_slice,
+                                    word_range.clone(),
+                                    &mut partial,
+                                    &mut scratch.utf8_buf,
+                                )?;
+                                partials.push((partial, non_null))?;
+                            }
+                            Ok(partials)
+                        };
+                        match populate() {
+                            Ok(partials) => Done::PopulatedSymbolFilters(partials),
+                            Err(e) if e.is_out_of_memory() => {
+                                let _ = take_last_alloc_error();
+                                Done::FiltersBypassed
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     Task::Mark(run) => {
                         self.mark(spec, run, false);
                         Done::Marked
+                    }
+                    Task::MarkLocal(worker_runs) => {
+                        if let Index::Set(set) = &table.index {
+                            let stride = spec.layout.stride();
+                            let needs_unique = spec.uses == RowUse::Repeated;
+                            match Block::zeroed(set.size(), &allocator) {
+                                Ok(block) => {
+                                    let words = std::slice::from_raw_parts_mut(
+                                        block.ptr() as *mut u64,
+                                        set.word_count(),
+                                    );
+                                    for &run in worker_runs.iter() {
+                                        with_word!(spec.keys.form(), W => {
+                                            set.add_local::<W>(
+                                                run,
+                                                stride,
+                                                words,
+                                                needs_unique,
+                                                &self.has_repeats,
+                                            );
+                                        });
+                                    }
+                                    Done::MarkedLocal(Some(block))
+                                }
+                                Err(e) if e.is_out_of_memory() => {
+                                    let _ = take_last_alloc_error();
+                                    for &run in worker_runs.iter() {
+                                        self.mark(spec, run, false);
+                                    }
+                                    Done::MarkedLocal(None)
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            Done::MarkedLocal(None)
+                        }
+                    }
+                    Task::MergeMark(word_range) => {
+                        if let Index::Set(set) = &table.index {
+                            let word_count = set.word_count();
+                            let needs_unique = spec.uses == RowUse::Repeated;
+                            let mut slices =
+                                AcVec::with_capacity_in(self.mark_locals.len(), allocator.clone())?;
+                            for block in self.mark_locals.iter() {
+                                slices.push(std::slice::from_raw_parts(
+                                    block.ptr() as *const u64,
+                                    word_count,
+                                ))?;
+                            }
+                            if set.merge_local_range(&slices, word_range, needs_unique) {
+                                self.has_repeats.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Done::MergedMark
                     }
                     Task::Spread { source, mut rows } => {
                         let own = sources
@@ -1812,4 +2093,273 @@ fn merge_seen(sources: &[Source], at: usize, allocator: &QdbAllocator) -> Kernel
         }
     }
     Ok(seen)
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::tests::layouts::utf16;
+    use crate::kernel::fixtures::Dictionary;
+    use crate::kernel::held::shared;
+    use crate::kernel::join::spec::{JoinKind, KeyColumn, SpecParts};
+    use crate::kernel::runtime_filter::{ProbeScratch, RuntimeFilterKeySpec, RuntimeFilterSpec};
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    fn run_build(
+        build: &Build,
+        spec: &Arc<JoinSpec, QdbAllocator>,
+        descs: &[ColumnDesc],
+        total_rows: usize,
+        symbols: &[u64],
+        drivers: usize,
+        alloc: &QdbAllocator,
+    ) {
+        let chunk = total_rows.div_ceil(drivers);
+        let part = build.partitioning();
+        let lasting = vec![1u8; descs.len()];
+        thread::scope(|s| {
+            let lasting = &lasting;
+            for t in 0..drivers {
+                let start = t * chunk;
+                let end = (start + chunk).min(total_rows);
+                let spec = Arc::clone(spec);
+                let alloc = alloc.clone();
+                s.spawn(move || {
+                    let mut d = BuildDriver::new(spec, &alloc).unwrap();
+                    let mut off = start;
+                    while off < end {
+                        let take = (end - off).min(2048);
+                        let mut local: Vec<ColumnDesc> = descs.to_vec();
+                        for col in &mut local {
+                            col.identity_start = off as i32;
+                        }
+                        unsafe { d.push(part, &local, take, lasting).unwrap() };
+                        off += take;
+                    }
+                    build.finish(&mut d).unwrap();
+                });
+            }
+        });
+        loop {
+            let tasks = unsafe { build.next_round(symbols, drivers).unwrap() };
+            if tasks == 0 {
+                break;
+            }
+            let next = AtomicUsize::new(0);
+            thread::scope(|s| {
+                for _ in 0..drivers {
+                    let next = &next;
+                    let spec = Arc::clone(spec);
+                    let alloc = alloc.clone();
+                    s.spawn(move || {
+                        let mut d = BuildDriver::new(spec, &alloc).unwrap();
+                        loop {
+                            let task = next.fetch_add(1, Ordering::Relaxed);
+                            if task >= tasks {
+                                break;
+                            }
+                            build.merge(&mut d, task).unwrap();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn parallel_symbol_rf_build_matches_single_driver_oracle() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            // 6,000 symbols (> PARALLEL_SYMBOL_RF_MIN_SEEN = 4,096) with embedded NULLs.
+            let n_syms = 6_000usize;
+            let texts: Vec<Vec<u8>> = (0..n_syms).map(|i| utf16(&format!("sym_{i:05}"))).collect();
+            let dict = Dictionary::new(texts, 8101);
+            let mut build_keys: Vec<i32> = (0..n_syms as i32).collect();
+            build_keys.push(i32::MIN);
+            let sym_desc = ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::SYMBOL.code(),
+                data: build_keys.as_ptr() as u64,
+                data_size: std::mem::size_of_val(build_keys.as_slice()) as u64,
+                symbols: dict.address(),
+                identity_start: 0,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let key_col = [KeyColumn {
+                ty: SqlType::SYMBOL,
+                build: 0,
+                probe: 0,
+                is_null_equal: false,
+            }];
+            let spec = shared(
+                JoinSpec::new(
+                    SpecParts {
+                        kind: JoinKind::INNER,
+                        keys: &key_col,
+                        stored: &[],
+                        output: &[],
+                        deferred: None,
+                        residual: None,
+                        extension: Extension::ByKeys,
+                        is_marked: false,
+                        is_counting: false,
+                        extremes: None,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            )
+            .unwrap();
+            let mut results = Vec::new();
+            for drivers in [1usize, 4, 8] {
+                let build =
+                    Build::new(Arc::clone(&spec), build_keys.len() as u64, 0, &alloc).unwrap();
+                let rf_spec = RuntimeFilterSpec::new(
+                    &[RuntimeFilterKeySpec { ty: SqlType::SYMBOL, is_null_equal: false }],
+                    &alloc,
+                )
+                .unwrap();
+                let rf = shared(RuntimeFilter::new(rf_spec, &alloc), &alloc).unwrap();
+                build.attach_runtime_filter(Arc::clone(&rf), &[0]).unwrap();
+                run_build(
+                    &build,
+                    &spec,
+                    &[sym_desc],
+                    build_keys.len(),
+                    &[dict.address()],
+                    drivers,
+                    &alloc,
+                );
+                assert_eq!(rf.state(), FilterState::Ready);
+                let data = unsafe { rf.published_data() };
+                // Probe every symbol + NULL on a different dictionary so Bloom + MinMax are verified.
+                let probe_texts: Vec<Vec<u8>> = (0..n_syms + 256)
+                    .map(|i| utf16(&format!("sym_{i:05}")))
+                    .collect();
+                let pdict = Dictionary::new(probe_texts, 8102);
+                let pkeys: Vec<i32> = (0..(n_syms + 256) as i32).collect();
+                let mut scratch = ProbeScratch::new(&alloc);
+                let mut out = vec![0u32; 2048];
+                let mut hits = 0usize;
+                for off in (0..pkeys.len()).step_by(2048) {
+                    let take = (pkeys.len() - off).min(2048);
+                    let pd = ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::SYMBOL.code(),
+                        data: pkeys.as_ptr() as u64,
+                        data_size: std::mem::size_of_val(pkeys.as_slice()) as u64,
+                        symbols: pdict.address(),
+                        identity_start: off as i32,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    };
+                    hits += unsafe {
+                        rf.probe_batch(&[pd], &[0], take, None, &mut out, &mut scratch)
+                            .unwrap()
+                    };
+                }
+                assert!(hits >= n_syms, "Bloom must have zero false negatives");
+                results.push((data.distinct_keys, data.has_null, hits));
+            }
+            assert_eq!(results[0], results[1]);
+            assert_eq!(results[0], results[2]);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn keyset_local_mark_and_simd_merge_exact_across_drivers_and_repeats() {
+        // Exercises P1-115 `Task::MarkLocal` + `Step::MergeMark` across 1T, 4T, 8T for:
+        // 1. Unique keys (no cross-worker duplicates)
+        // 2. Intra-worker and cross-worker duplicate keys (INNER join `RowUse::Repeated` detection)
+        // 3. Tight memory limit fallback to shared atomic `Task::Mark`
+        for (label, limit_bytes) in [("unlimited", None), ("tight_limit", Some(4 << 20))] {
+            let tas = TestAllocatorState::new();
+            if let Some(lim) = limit_bytes {
+                tas.set_mem_rss_limit(lim);
+            }
+            {
+                let alloc = tas.allocator();
+                let n_rows = 40_000usize;
+                let unique_keys: Vec<i32> = (0..n_rows as i32)
+                    .map(|i| (i.wrapping_mul(7919)) % 80_000)
+                    .collect();
+                let mut dup_keys = unique_keys.clone();
+                // Cross-worker duplicate (first and last chunk share key 42).
+                dup_keys[10] = 42;
+                dup_keys[n_rows - 10] = 42;
+
+                let int_key = [KeyColumn {
+                    ty: SqlType::INT,
+                    build: 0,
+                    probe: 0,
+                    is_null_equal: false,
+                }];
+                for (kind, keys) in [
+                    (JoinKind::Semi, &unique_keys),
+                    (JoinKind::Semi, &dup_keys),
+                    (JoinKind::INNER, &unique_keys),
+                    (JoinKind::INNER, &dup_keys),
+                ] {
+                    let spec = shared(
+                        JoinSpec::new(
+                            SpecParts {
+                                kind,
+                                keys: &int_key,
+                                stored: &[],
+                                output: &[],
+                                deferred: None,
+                                residual: None,
+                                extension: Extension::ByKeys,
+                                is_marked: false,
+                                is_counting: false,
+                                extremes: None,
+                            },
+                            &alloc,
+                        )
+                        .unwrap(),
+                        &alloc,
+                    )
+                    .unwrap();
+                    let desc = ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: keys.as_ptr() as u64,
+                        data_size: std::mem::size_of_val(keys.as_slice()) as u64,
+                        identity_start: 0,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    };
+                    let mut summaries = Vec::new();
+                    for drivers in [1usize, 4, 8] {
+                        let build =
+                            Build::new(Arc::clone(&spec), n_rows as u64, 0, &alloc).unwrap();
+                        run_build(&build, &spec, &[desc], n_rows, &[], drivers, &alloc);
+                        let table = build.table().unwrap();
+                        let index_kind = match &table.index {
+                            Index::Set(s) => (0u8, s.word_count()),
+                            Index::Ordered(_) => (1u8, 0),
+                            Index::Hashed(_) => (2u8, 0),
+                        };
+                        summaries.push((index_kind, table.rows));
+                    }
+                    assert_eq!(
+                        summaries[0], summaries[1],
+                        "1T vs 4T mismatch ({label}, {kind:?})"
+                    );
+                    assert_eq!(
+                        summaries[0], summaries[2],
+                        "1T vs 8T mismatch ({label}, {kind:?})"
+                    );
+                }
+            }
+            assert_eq!(tas.rss_mem_used(), 0, "memory leak in {label}");
+        }
+    }
 }

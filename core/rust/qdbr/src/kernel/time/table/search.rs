@@ -3456,7 +3456,7 @@ impl TableSearch {
             .allocator()
             .query_limit()
             .map_or(MAX_SWEEP_LEARN_KEYS, |limit| {
-                (limit / 1024).clamp(512, MAX_SWEEP_LEARN_KEYS)
+                (limit / 160).clamp(512, MAX_SWEEP_LEARN_KEYS)
             });
         // General `KeyMap` (or non-dense `SYMBOL`): read frame keys in full `READ_ROWS` chunks.
         while *pos < target_end {

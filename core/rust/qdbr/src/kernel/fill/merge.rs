@@ -320,7 +320,8 @@ impl Merge {
                     return Ok(());
                 };
                 let drivers = &self.drivers;
-                self.numbers = KeyNumbers::new(&key_spec.shape, drivers, &allocator)?;
+                self.numbers =
+                    KeyNumbers::new(&key_spec.shape, drivers, !self.is_small, &allocator)?;
                 if self.numbers.is_none() {
                     self.partitioning = Some(KeyNumbers::partitioning(drivers)?);
                     (0..drivers.len()).try_for_each(|at| self.round.push(Task::Spread(at)))?;

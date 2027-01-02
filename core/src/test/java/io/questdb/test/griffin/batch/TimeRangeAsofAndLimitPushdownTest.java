@@ -1290,4 +1290,168 @@ public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
             });
         }
     }
+
+    /**
+     * P0-32 (time.md C1): ASOF and LT JOIN with a computed or multi-table SYMBOL key on a LIMIT or
+     * window-function right side must remap wrapped right SYMBOL keys to the left static dictionary
+     * in {@code AsofRangeInput.nextRangePhase0}.
+     */
+    @Test
+    public void testWrappedSymbolRightLimitAndWindowAsofLt() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_024);
+        for (int workers : new int[]{2, 4}) {
+            final String tblL = "wr_l_" + workers;
+            final String tblR = "wr_r_" + workers;
+            final String tblR2 = "wr_r2_" + workers;
+            final String tblDim = "wr_dim_" + workers;
+            runParallel(workers, (engine, compiler, context) -> {
+                engine.execute(
+                        "CREATE TABLE " + tblL + " AS ("
+                                + "SELECT timestamp_sequence('2024-01-01T00:00:01', 1_000_000L) ts, "
+                                + "x id, "
+                                + "('s' || (x % 7))::SYMBOL s, "
+                                + "(x % 3)::INT k2 "
+                                + "FROM long_sequence(8_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute(
+                        "CREATE TABLE " + tblR + " AS ("
+                                + "SELECT timestamp_sequence('2024-01-01', 500_000L) ts, "
+                                + "x id, "
+                                + "('s' || ((x + 2) % 7))::SYMBOL s, "
+                                + "(x % 3)::INT k2 "
+                                + "FROM long_sequence(18_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute(
+                        "CREATE TABLE " + tblR2 + " AS ("
+                                + "SELECT timestamp_sequence('2024-01-01T00:00:00.250000', 500_000L) ts, "
+                                + "x + 100_000L id, "
+                                + "('s' || ((x + 5) % 7))::SYMBOL s, "
+                                + "(x % 3)::INT k2 "
+                                + "FROM long_sequence(10_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute(
+                        "CREATE TABLE " + tblDim + " AS ("
+                                + "SELECT ('s' || (x - 1))::SYMBOL sym, x * 10L weight "
+                                + "FROM long_sequence(7))",
+                        context
+                );
+
+                final String[] queries = {
+                        // Computed (s || '')::SYMBOL with LIMIT > 2048 under ASOF and LT
+                        "SELECT l.id, r.id rid, l.s, r.sym FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym)",
+                        "SELECT count(), sum(l.id + coalesce(r.id, 0)) FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym) WHERE r.sym = 's1'",
+                        "SELECT count() FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym) JOIN " + tblDim + " d ON r.sym = d.sym",
+                        "SELECT l.id, r.id rid, l.s, r.sym FROM " + tblL + " l "
+                                + "LT JOIN (SELECT ts, id, (s || '')::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym)",
+                        // Constant and CASE computed SYMBOL with LIMIT
+                        "SELECT l.id, r.id rid, r.sym FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, 's3'::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym)",
+                        "SELECT l.id, r.id rid, r.sym FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (CASE WHEN id % 2 = 0 THEN 's1' ELSE 's2' END)::SYMBOL sym "
+                                + "FROM " + tblR + " LIMIT 16_000) r ON (l.s = r.sym)",
+                        // Multi-table UNION ALL ORDER BY ts LIMIT
+                        "SELECT l.id, r.id rid, l.s, r.s rs FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT * FROM (SELECT ts, id, s FROM " + tblR
+                                + " UNION ALL SELECT ts, id, s FROM " + tblR2 + ") ORDER BY ts LIMIT 20_000) r "
+                                + "ON (l.s = r.s)",
+                        // Composite key (computed SYMBOL + INT) with LIMIT
+                        "SELECT l.id, r.id rid, r.sym FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym, k2 FROM " + tblR + " LIMIT 16_000) r "
+                                + "ON (l.s = r.sym AND l.k2 = r.k2)",
+                        // Window function right without LIMIT reading row_number()
+                        "SELECT l.id, r.id rid, r.sym, r.rn FROM " + tblL + " l "
+                                + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym, row_number() OVER (ORDER BY ts) rn "
+                                + "FROM " + tblR + ") r ON (l.s = r.sym)"
+                };
+
+                for (String sql : queries) {
+                    assertMatchesLegacyTwice(compiler, context, sql);
+                }
+
+                // Direct invariant: zero mismatched non-null right symbols across all matched rows.
+                final String mismatchSql = "SELECT count() FROM " + tblL + " l "
+                        + "ASOF JOIN (SELECT ts, id, (s || '')::SYMBOL sym FROM " + tblR + " LIMIT 16_000) r "
+                        + "ON (l.s = r.sym) WHERE r.sym IS NOT NULL AND l.s != r.sym";
+                TestUtils.assertEquals(
+                        "wrapped right symbol must equal left symbol on every matched row",
+                        "count\n0\n",
+                        runEngine(compiler, context, QueryEngine.BATCH, mismatchSql, true)
+                );
+            });
+        }
+    }
+
+    /**
+     * P1-117, P1-118, P1-119, P1-120: ordered small-SYMBOL ASOF/LT search routing and high-cardinality
+     * many-partition ASOF under a tight query memory limit match LEGACY without OOM or leaks.
+     */
+    @Test
+    public void testOrderedSymbolSearchAndHighCardManyPartitionMemoryLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 512);
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                            CREATE TABLE hc_l AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01T00:00:01', 1_000_000L) ts,
+                                    ('s' || (x % 200))::SYMBOL s200,
+                                    (x * 37 % 15_000)::LONG k15k,
+                                    x * 0.5 px
+                                FROM long_sequence(12_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                    context
+            );
+            engine.execute(
+                    """
+                            CREATE TABLE hc_r AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 250_000L) ts,
+                                    ('s' || (x % 200))::SYMBOL s200,
+                                    (x % 15_000)::LONG k15k,
+                                    x * 1.25 px,
+                                    ('note_' || (x % 1_000))::VARCHAR note
+                                FROM long_sequence(48_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                    context
+            );
+
+            final String[] queries = {
+                    // Ordered small-SYMBOL ASOF / LT / tolerance (P1-119)
+                    "SELECT count(), sum(r.px) FROM hc_l l ASOF JOIN hc_r r ON (s200)",
+                    "SELECT l.ts, l.px, r.px FROM hc_l l ASOF JOIN hc_r r ON (s200)",
+                    "SELECT count(), sum(r.px) FROM hc_l l LT JOIN hc_r r ON (s200)",
+                    "SELECT count(), sum(r.px) FROM hc_l l ASOF JOIN hc_r r ON (s200) TOLERANCE 30s",
+                    // High-cardinality many-frame ASOF with text payload (P1-117, P1-118, P1-120)
+                    "SELECT l.ts, l.px, r.px, r.note FROM hc_l l ASOF JOIN hc_r r ON (k15k)",
+                    "SELECT count(), sum(r.px) FROM hc_l l ASOF JOIN hc_r r ON (k15k)"
+            };
+            for (String sql : queries) {
+                assertMatchesLegacyTwice(compiler, context, sql);
+            }
+
+            // Tight 24 MiB limit must complete high-cardinality many-partition ASOF without OOM.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 24L << 20);
+            try {
+                assertMatchesLegacyTwice(compiler, context, queries[4]);
+                assertMatchesLegacyTwice(compiler, context, queries[5]);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+        });
+    }
 }

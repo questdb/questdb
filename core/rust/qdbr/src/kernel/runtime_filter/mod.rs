@@ -55,6 +55,7 @@ pub use crate::kernel::runtime_filter::probe::ProbeScratch;
 use crate::kernel::runtime_filter::symbol::SymbolFilterCache;
 use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, Words, CHUNK};
 use std::cell::UnsafeCell;
+use std::ops::Range;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -777,7 +778,9 @@ impl RuntimeFilter {
             return Ok(());
         }
         if !minmax_only {
-            data.symbol_cache.capture_build_seen(symbols, seen);
+            let rem_bytes = max_bytes.saturating_sub(data.bloom.bytes());
+            data.symbol_cache
+                .capture_build_seen_with_budget(symbols, seen, rem_bytes);
         }
         self.publish_state(
             if has_bloom || (data.exact_values.is_valid() && data.exact_values.count() > 0) {
@@ -789,6 +792,175 @@ impl RuntimeFilter {
             },
         );
         Ok(())
+    }
+
+    /// Prepares a single-key `SYMBOL` runtime filter for parallel chunked population from `seen`.
+    /// Returns [`JoinBuildPlan::ScanRows`] when workers should call
+    /// [`Self::ingest_seen_symbols_chunk_atomic`] over disjoint word ranges of `seen`, followed by
+    /// [`Self::merge_symbol_partial`] and [`Self::finish_seen_symbols_build`].
+    ///
+    /// # Safety
+    /// `build_symbols` (if `Some`) is a live, valid dictionary for this build.
+    pub unsafe fn begin_seen_symbols_build_with_budget(
+        &self,
+        build_rows: usize,
+        has_null: bool,
+        build_symbols: Option<&Symbols>,
+        seen: &[u64],
+        seen_bits: usize,
+        max_bytes: usize,
+    ) -> JoinBuildPlan {
+        let g = self.lock();
+        let Some((probe_bound, hints)) = self.start_build_locked(&g, build_rows) else {
+            return JoinBuildPlan::Done;
+        };
+        // SAFETY: `write_lock` held while `Unbuilt`.
+        let data = unsafe { &mut *self.data.get() };
+        let cost_bypass = should_bypass_for_cost(build_rows, probe_bound, hints);
+        if cost_bypass && (hints & (BUILD_HINT_HAS_PRUNING | BUILD_HINT_MINMAX_ONLY)) == 0 {
+            data.bypass_reason = BYPASS_REASON_COST;
+            self.publish_state(FilterState::Bypassed);
+            return JoinBuildPlan::Done;
+        }
+        let minmax_only = cost_bypass || (hints & BUILD_HINT_MINMAX_ONLY) != 0;
+        let null_state = |hn: bool| {
+            if hn && self.spec.primary_is_null_equal() {
+                FilterState::Ready
+            } else {
+                FilterState::Empty
+            }
+        };
+        let Some(symbols) = build_symbols else {
+            (data.has_null, data.distinct_keys) = (true, 1);
+            self.publish_state(null_state(true));
+            return JoinBuildPlan::Done;
+        };
+        data.has_null = has_null;
+        if seen_bits == 0 {
+            data.distinct_keys = u64::from(has_null);
+            self.publish_state(null_state(has_null));
+            return JoinBuildPlan::Done;
+        }
+        if !minmax_only {
+            let _ = data
+                .bloom
+                .prepare_with_budget(seen_bits, &self.allocator, max_bytes);
+            let rem_bytes = max_bytes.saturating_sub(data.bloom.bytes());
+            data.symbol_cache
+                .capture_build_seen_with_budget(symbols, seen, rem_bytes);
+        }
+        JoinBuildPlan::ScanRows
+    }
+
+    /// Populates bloom (atomically) and thread-local `partial` metadata for `seen[word_range]`.
+    /// Returns the number of non-NULL symbols seen in this chunk.
+    ///
+    /// # Safety
+    /// `begin_seen_symbols_build_with_budget` returned `ScanRows`, `build_symbols` is live, and no
+    /// probe driver reads this filter yet.
+    pub unsafe fn ingest_seen_symbols_chunk_atomic(
+        &self,
+        build_symbols: &Symbols,
+        seen: &[u64],
+        word_range: Range<usize>,
+        partial: &mut FilterPartial,
+        utf8_buf: &mut AcVec<u8>,
+    ) -> KernelResult<usize> {
+        // SAFETY: backing bloom buffer is fixed and mutated solely via relaxed atomics while Unbuilt.
+        let d = unsafe { &*self.data.get() };
+        let sym_count = build_symbols.count();
+        let has_bloom = d.bloom.is_active();
+        let mut hashes = [0u64; CHUNK];
+        let (mut hash_len, mut non_null) = (0usize, 0usize);
+        let mut track = partial.exact_values.is_valid();
+        let end = word_range.end.min(seen.len());
+        for (w_idx, &word) in seen.iter().enumerate().take(end).skip(word_range.start) {
+            let mut bits = word;
+            while bits != 0 {
+                let sym_id = (w_idx * 64) as u32 + bits.trailing_zeros();
+                bits &= bits - 1;
+                if sym_id >= sym_count {
+                    partial.has_null = true;
+                    continue;
+                }
+                // SAFETY: forwarded to caller; `sym_id < sym_count`.
+                let view = unsafe { build_symbols.text(sym_id as i32) }?;
+                if view.is_null() {
+                    partial.has_null = true;
+                    continue;
+                }
+                // SAFETY: `view` is a live non-NULL UTF-16 slice into `build_symbols`.
+                utf16_bytes_to_canonical_utf8(
+                    Utf16::bytes(unsafe { view.units::<Utf16>() }),
+                    utf8_buf,
+                )?;
+                non_null += 1;
+                partial.has_non_null = true;
+                partial.minmax.update_utf8(utf8_buf);
+                if track {
+                    partial.exact_values.insert_utf8(utf8_buf);
+                    track = partial.exact_values.is_valid();
+                }
+                if has_bloom {
+                    hashes[hash_len] = hash_utf8(utf8_buf);
+                    hash_len += 1;
+                    if hash_len == CHUNK {
+                        d.bloom.insert_hashes_atomic(&hashes);
+                        hash_len = 0;
+                    }
+                }
+            }
+        }
+        if has_bloom && hash_len > 0 {
+            d.bloom.insert_hashes_atomic(&hashes[..hash_len]);
+        }
+        Ok(non_null)
+    }
+
+    pub fn merge_symbol_partial(&self, partial: &FilterPartial, non_null: usize) {
+        let _g = self.lock();
+        if self.state.load(Ordering::Acquire) != FilterState::Unbuilt as i32 {
+            return;
+        }
+        // SAFETY: `write_lock` held while `Unbuilt`.
+        let d = unsafe { &mut *self.data.get() };
+        d.has_null |= partial.has_null;
+        d.has_non_null |= partial.has_non_null;
+        d.distinct_keys = d.distinct_keys.saturating_add(non_null as u64);
+        d.minmax.merge_from(&partial.minmax);
+        d.exact_values.merge_from(&partial.exact_values);
+    }
+
+    pub fn finish_seen_symbols_build(&self) {
+        let _g = self.lock();
+        if self.state.load(Ordering::Acquire) != FilterState::Unbuilt as i32 {
+            return;
+        }
+        // SAFETY: `write_lock` held while `Unbuilt`.
+        let d = unsafe { &mut *self.data.get() };
+        let non_null = d.distinct_keys;
+        d.distinct_keys = non_null.saturating_add(u64::from(d.has_null));
+        if non_null == 0 {
+            d.bloom.clear_and_free();
+            d.exact_values.mark_overflowed();
+            d.symbol_cache.clear();
+            let st = if d.has_null && self.spec.primary_is_null_equal() {
+                FilterState::Ready
+            } else {
+                FilterState::Empty
+            };
+            self.publish_state(st);
+            return;
+        }
+        let st = if d.bloom.is_active() || (d.exact_values.is_valid() && d.exact_values.count() > 0)
+        {
+            FilterState::Ready
+        } else if d.minmax.has_bounds() {
+            FilterState::MinMaxOnly
+        } else {
+            FilterState::Bypassed
+        };
+        self.publish_state(st);
     }
 
     pub fn begin_join_build_with_budget(

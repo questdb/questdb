@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
@@ -89,10 +90,14 @@ import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.nu
  * </ul>
  */
 final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
+    private static final int FOLD_TASK_BASE = 1 << 20;
     private static final int LIMIT_PART = 4;
+    private static final int MAX_CARRY_PARTS = 64;
     // Soft cap on buffered ordered Phase 0 left bytes per round across workers (unlimited mode).
     private static final long MAX_ORDERED_ROUND_BYTES = 128L << 20;
     private static final int MAX_ROUND_WIDTH = 32;
+    // Ordered single-SYMBOL joins with <= 10K static symbols run 1.5-1.7x faster in TableSearch (time.md H3).
+    private static final int MAX_SEARCH_SYMBOL_COUNT = 10_000;
     private static final int MAX_TOTAL_RANGES = 256;
     private static final long MIN_MEMORY_LIMIT_FOR_RANGES = 32L << 20;
     private static final long MIN_PREFIX_SKIP_ROWS = 65_536L;
@@ -104,10 +109,12 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
     private static final int MODE_TABLE_SEARCH = 1;
     private static final int ROUND_ADVANCE = 2;
     private static final int ROUND_DONE = 3;
+    private static final int ROUND_FOLD = 4;
     private static final int ROUND_PHASE0 = 0;
     private static final int ROUND_PHASE1 = 1;
     private static final long SPARSE_RATIO_THRESHOLD = 64L;
     private static final int TASK_NONE = 0;
+    private static final int TASK_RANGE_FOLD = 5;
     private static final int TASK_RANGE_PHASE0 = 3;
     private static final int TASK_RANGE_PHASE1 = 4;
     private static final int TASK_STREAM_SWEEP = 2;
@@ -135,6 +142,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
     private final ObjList<Reader> readers;
     private final @Nullable SpliceInput.SpliceBuild rightBuild;
     private final @Nullable SharedOpen.Hold<SqlExecutionContext> rightHold;
+    private final int rightRowBytes;
     private final SweepSide rightSide;
     private final @Nullable FrameTable rightTable;
     private final int slaveColumnCount;
@@ -142,6 +150,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
 
     private @Nullable PlanAnalysis analysis;
     private SqlExecutionContext context;
+    private int foldPartCount;
     private boolean hasPrefix;
     private boolean isBuildStreamFallback;
     private boolean isEnded;
@@ -197,6 +206,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         this.isLeftNano = ColumnType.isTimestampNano(leftSide.metadata().getColumnType(leftSide.timeColumn()));
         this.isRightNano = ColumnType.isTimestampNano(rightSide.metadata().getColumnType(rightSide.timeColumn()));
         this.leftRowBytes = estimateRowBytes(leftSide);
+        this.rightRowBytes = estimateRowBytes(rightSide);
         this.leftHold = leftTable.newHold();
         this.rightHold = rightTable != null ? rightTable.newHold() : null;
         if (rightBuild != null) {
@@ -441,14 +451,21 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         final boolean isSmallShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
         final boolean hasActiveWorkers = BatchRuntime.hasActiveWorkers(context, activeDrivers);
         final boolean hasWrappedKeys = firstReader != null && firstReader.hasWrappedKeys();
+        final int staticRightSymCount = firstReader != null ? firstReader.singleStaticRightSymbolCount() : -1;
+        final boolean preferSearchForSmallSymbol = isOrdered
+                && !hasBuildRight
+                && !isSmallShared
+                && staticRightSymCount >= 0
+                && staticRightSymCount <= MAX_SEARCH_SYMBOL_COUNT;
         final long minLeft = isSmallShared ? MIN_TEST_RANGE_LEFT_ROWS : MIN_RANGE_LEFT_ROWS;
 
         if (hasWrappedKeys
+                || preferSearchForSmallSymbol
                 || activeDrivers <= 1
                 || (!hasActiveWorkers && !isFixed)
                 || rightRows == 0
                 || leftRows < minLeft
-                || exceedsRangeMemoryLimit(activeDrivers)) {
+                || exceedsRangeMemoryLimit(activeDrivers, staticRightSymCount)) {
             if (!hasBuildRight) {
                 planTableSearchFallback(activeDrivers, hasActiveWorkers, isSmallShared, host);
             } else {
@@ -493,6 +510,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         mode = MODE_RANGES;
         roundBase = 0;
         roundWidth = Math.min(maxRoundWidth, totalRanges);
+        foldPartCount = foldPartCount(roundWidth);
         nextSlot = 0;
         roundState = ROUND_PHASE0;
         isWaitingForPhaseBarrier = false;
@@ -631,8 +649,8 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                         return true;
                     }
                     if (roundBase + roundWidth < totalRanges) {
-                        // Wait for all Phase 1 readers to finish before folding into carry & starting next round!
-                        roundState = ROUND_ADVANCE;
+                        // Wait for all Phase 1 readers to finish reading carry_parts before parallel carry fold!
+                        roundState = ROUND_FOLD;
                         nextSlot = 0;
                         isWaitingForPhaseBarrier = true;
                         return false;
@@ -641,8 +659,23 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                     isEnded = true;
                     return false;
                 }
+                if (roundState == ROUND_FOLD) {
+                    if (nextSlot < foldPartCount) {
+                        reader.taskKind = TASK_RANGE_FOLD;
+                        reader.slotIdx = nextSlot;
+                        reader.rangeIdx = roundBase;
+                        nextSlot++;
+                        return true;
+                    }
+                    // All fold partitions claimed: wait for fold workers to finish before O(W) round flip!
+                    roundState = ROUND_ADVANCE;
+                    nextSlot = 0;
+                    isWaitingForPhaseBarrier = true;
+                    return false;
+                }
                 if (roundState == ROUND_ADVANCE) {
-                    // Barrier completed (inFlight == 0): advance round single-threaded under claim lock!
+                    // Barrier completed (inFlight == 0): all carry partitions already folded in parallel,
+                    // so advanceRangeRound performs only an O(W) metadata flip under claim lock!
                     roundBase += roundWidth;
                     roundWidth = Math.min(maxRoundWidth, totalRanges - roundBase);
                     isJoinDirty = true;
@@ -758,7 +791,14 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         return before;
     }
 
-    private boolean exceedsRangeMemoryLimit(int activeDrivers) {
+    private static int foldPartCount(int initialWidth) {
+        if (initialWidth <= 1) {
+            return 1;
+        }
+        return Math.min(MAX_CARRY_PARTS, Numbers.ceilPow2(initialWidth));
+    }
+
+    private boolean exceedsRangeMemoryLimit(int activeDrivers, int staticRightSymCount) {
         if (tracker == null || !tracker.hasLimit()) {
             return false;
         }
@@ -771,7 +811,17 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             return limit < (128L << 20);
         }
         final long avail = Math.min(limit, Math.max(0L, tracker.getAvailableBytes()));
-        return avail < (16L << 20) || (isOrdered && (long) activeDrivers * leftRowBytes * BatchRuntime.BATCH_ROW_COUNT > avail / LIMIT_PART);
+        if (avail < (16L << 20)
+                || (isOrdered && (long) activeDrivers * leftRowBytes * BatchRuntime.BATCH_ROW_COUNT > avail / LIMIT_PART)) {
+            return true;
+        }
+        // Account for per-driver right hash table + kept row snapshots under memory limits (time.md H1).
+        final long estKeysPerDriver = staticRightSymCount >= 0
+                ? Math.min(rightRows, staticRightSymCount)
+                : Math.min(rightRows / Math.max(1, activeDrivers), 1L << 20);
+        final long perKeyBytes = rightRowBytes + 24L;
+        final long estRightBytes = (long) activeDrivers * estKeysPerDriver * perKeyBytes;
+        return estRightBytes > avail / 2L;
     }
 
     private boolean exceedsStoreBudget(@Nullable MemoryTracker memoryTracker) {
@@ -878,6 +928,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         maxRoundWidth = 1;
         roundBase = 0;
         roundWidth = 1;
+        foldPartCount = 1;
         nextSlot = 0;
         initOrResetRangeJoin();
         mode = MODE_RANGES;
@@ -1248,6 +1299,14 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             return slaveOutCols.hasWrappedKeys();
         }
 
+        int singleStaticRightSymbolCount() {
+            if (rightFrameReader == null || keys.size() != 1 || !ColumnType.isSymbol(keys.getType(0))) {
+                return -1;
+            }
+            final SymbolTable st = rightFrameReader.getSymbols().getSymbolTable(keys.getRightColumn(0));
+            return st instanceof StaticSymbolTable staticSt ? staticSt.getSymbolCount() : -1;
+        }
+
         @Override
         public boolean looksUpFrames() {
             return true;
@@ -1293,6 +1352,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 case TASK_STREAM_SWEEP -> nextStreamSweep();
                 case TASK_RANGE_PHASE0 -> nextRangePhase0();
                 case TASK_RANGE_PHASE1 -> nextRangePhase1();
+                case TASK_RANGE_FOLD -> nextRangeFold();
                 default -> null;
             };
         }
@@ -1347,7 +1407,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                     final long lTo = input.rangeLeftTo.getQuick(rangeIdx);
                     NativeSlices.beginRange(leftSlices, lFrom, lTo, rangeIdx == 0);
                 }
-                case TASK_RANGE_PHASE1 -> {
+                case TASK_RANGE_PHASE1, TASK_RANGE_FOLD -> {
                     if (rangeDriver == 0) {
                         rangeDriver = rangeDriverState.open(context);
                     }
@@ -1535,11 +1595,15 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                     publishLeftColumns(completedLeft, 0, rowCount);
                     slaveOutCols.publish(nativeOut, 0, output, masterCount);
                     attachRightSymbolOwner(masterCount);
+                    slaveOutCols.remapWrappedKeys(completedLeft, 0, output, masterCount, rowCount);
                 } else if (step == NativeTimeJoins.RANGE_STEP_HAS_PARTIAL_OUTPUT) {
+                    assert !slaveOutCols.hasWrappedKeys() || (input.totalRanges == 1 && !input.hasPrefix);
                     publishPickedLeftColumns(completedLeft, nativeOut, rowCount);
                     slaveOutCols.publish(nativeOut, masterCount, output, masterCount);
                     attachRightSymbolOwner(masterCount);
+                    slaveOutCols.remapWrappedKeys(completedLeft, 0, output, masterCount, rowCount);
                 } else {
+                    assert !slaveOutCols.hasWrappedKeys();
                     masterOutCols.publish(nativeOut, 0, output, 0);
                     slaveOutCols.publish(nativeOut, masterCount, output, masterCount);
                     attachSymbolOwners(masterCount);
@@ -1547,6 +1611,18 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 output.setRowCount(rowCount);
                 return output;
             }
+        }
+
+        private @Nullable BatchView nextRangeFold() {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            final long joinPtr = input.rangeJoin;
+            final long rightTablePtr = rightFrameReader != null ? rightFrameReader.getRows() : 0;
+            final long rightStorePtr = input.rightBuild != null ? input.rightBuild.getStore() : 0;
+            final NativeOutputs nativeOut = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
+            NativeTimeJoins.rangeBeginPhase1(rangeDriver, joinPtr, FOLD_TASK_BASE + slotIdx);
+            NativeTimeJoins.rangeStepPhase1(rangeDriver, joinPtr, rightTablePtr, rightStorePtr, nativeOut.getAddress());
+            taskKind = TASK_NONE;
+            return null;
         }
 
         private @Nullable BatchView nextRangePhase1() {
@@ -1598,6 +1674,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 BatchOperator.deferRowError(deferredError, rowCount, NativeExpressions.cellError(failure));
             }
             final int masterCount = masterColumns.size();
+            assert !slaveOutCols.hasWrappedKeys();
             masterOutCols.publish(nativeOut, 0, output, 0);
             slaveOutCols.publish(nativeOut, masterCount, output, masterCount);
             attachSymbolOwners(masterCount);
@@ -1729,8 +1806,8 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             final int masterCount = masterColumns.size();
             publishLeftColumns(completed, 0, rowCount);
             slaveOutCols.publish(nativeOut, leftNativeBatch.getColumnCount(), output, masterCount);
-            slaveOutCols.remapWrappedKeys(completed, 0, output, masterCount, rowCount);
             attachRightSymbolOwner(masterCount);
+            slaveOutCols.remapWrappedKeys(completed, 0, output, masterCount, rowCount);
             output.setRowCount(rowCount);
             return output;
         }

@@ -40,7 +40,7 @@
 //!   with 16-ahead prefetch, then `carry` (for multi-round queries), and if Range 0 skipped a
 //!   prefix (`has_prefix`) via a deduplicated backward scan strictly before `join.prefix_end`.
 
-use crate::allocator::{AcVec, QdbAllocator};
+use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::{layout, ColumnDesc};
@@ -69,8 +69,8 @@ use alloc_checked::claim::Claim;
 use std::cell::UnsafeCell;
 use std::mem::align_of;
 use std::slice;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// Sentinel right-row location meaning no match (NULL right columns).
 const LOC_NONE: u64 = u64::MAX;
@@ -84,8 +84,44 @@ const LOC_OPEN_BIT: u64 = 1u64 << 62;
 const SLOT_LOCAL: u32 = 0x3FFF;
 const SLOT_BATCH: u32 = 0x3FFE;
 const SLOT_PREFIX: u32 = 0x3FFD;
-const SLOT_CARRY: u32 = 0x3FFC;
+/// Base owner ID for partitioned carry tables (`0x3000..0x303F`, disjoint from `0..256` and
+/// `SLOT_PREFIX`/`SLOT_BATCH`/`SLOT_LOCAL`).
+const SLOT_CARRY_BASE: u32 = 0x3000;
+const MAX_CARRY_PARTS: usize = 64;
 const MAX_ROUND_SLOTS: usize = 256;
+
+/// Encoded `slot_idx` base passed to `begin_phase1` to execute parallel carry-fold partition
+/// `slot_idx - FOLD_TASK_BASE` without adding new JNI entry points.
+pub const FOLD_TASK_BASE: usize = 1 << 20;
+
+const FOLD_IDLE: u8 = 0;
+const FOLD_RUNNING: u8 = 1;
+const FOLD_DONE: u8 = 2;
+
+/// Minimum total open requests across predecessor-dependent slots before building the shared
+/// round prefix index (below this, direct predecessor probing finishes in < 1 us).
+const ROUND_INDEX_MIN_OPEN_REQS: usize = 64;
+
+/// Maximum `round_width` that fits in a `u64` slot bitmask (`0..63`, never equals `LOC_NONE`).
+const MAX_ROUND_INDEX_SLOTS: usize = 63;
+
+#[inline(always)]
+fn fold_part_count(initial_width: usize) -> usize {
+    if initial_width <= 1 {
+        1
+    } else {
+        initial_width.next_power_of_two().min(MAX_CARRY_PARTS)
+    }
+}
+
+#[inline(always)]
+fn part_of_hash(h: u64, part_bits: u32) -> usize {
+    if part_bits == 0 {
+        0
+    } else {
+        (h >> (64 - part_bits)) as usize
+    }
+}
 
 const SLOT_IDLE: u8 = 0;
 const SLOT_WRITING: u8 = 1;
@@ -188,6 +224,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     for c in chunks {
         let w = u64::from_le_bytes(*c);
         h = (h ^ w).wrapping_mul(FIB_MULT);
+        h ^= h >> 32;
     }
     if !rem.is_empty() {
         let mut w = 0u64;
@@ -196,6 +233,8 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         }
         h = (h ^ w).wrapping_mul(FIB_MULT_2);
     }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^ (h >> 33)
 }
 
@@ -395,8 +434,16 @@ impl HashEntry for EntryBytes {
 struct OpenHashTab<E: HashEntry> {
     entries: AcVec<E>,
     ts: AcVec<i64>,
+    /// Slot indices holding live raw frame rows written since the last `snapshot_open_frame`
+    /// (`time.md` H2). Cleared after each frame snapshot so `visit_live_vals_mut` is O(|frame_keys|)
+    /// instead of scanning the entire hash table twice per frame.
+    dirty: AcVec<u32>,
+    dirty_overflow: bool,
     mask: usize,
     shift: u32,
+    /// Top hash bits already fixed by hash partitioning (`0` for unpartitioned slot tables,
+    /// `join.part_bits` for `carry_parts` / `round_parts` so `slot_of` shifts past constant bits).
+    part_bits: u32,
     len: usize,
     has_ts: bool,
 }
@@ -405,8 +452,11 @@ impl<E: HashEntry> Renew for OpenHashTab<E> {
     fn renew(&mut self, excess: &mut Excess) {
         self.entries.renew(excess);
         self.ts.renew(excess);
+        self.dirty.renew(excess);
+        self.dirty_overflow = false;
         self.mask = 0;
         self.shift = 0;
+        self.part_bits = 0;
         self.len = 0;
     }
 }
@@ -416,16 +466,26 @@ impl<E: HashEntry> OpenHashTab<E> {
         Self {
             entries: AcVec::new_in(allocator.clone()),
             ts: AcVec::new_in(allocator.clone()),
+            dirty: AcVec::new_in(allocator.clone()),
+            dirty_overflow: false,
             mask: 0,
             shift: 0,
+            part_bits: 0,
             len: 0,
             has_ts: false,
         }
     }
 
     fn reset(&mut self, has_ts: bool) -> KernelResult<()> {
+        self.reset_with_part_bits(has_ts, 0)
+    }
+
+    fn reset_with_part_bits(&mut self, has_ts: bool, part_bits: u32) -> KernelResult<()> {
         self.has_ts = has_ts;
+        self.part_bits = part_bits;
         self.len = 0;
+        self.dirty.clear();
+        self.dirty_overflow = false;
         let cap = if self.entries.len().is_power_of_two() && self.entries.len() >= INITIAL_TABLE_CAP
         {
             self.entries.len()
@@ -445,7 +505,7 @@ impl<E: HashEntry> OpenHashTab<E> {
 
     #[inline(always)]
     fn slot_of(&self, h: u64) -> usize {
-        h.wrapping_shr(self.shift) as usize
+        h.wrapping_shl(self.part_bits).wrapping_shr(self.shift) as usize
     }
 
     #[inline(always)]
@@ -471,17 +531,21 @@ impl<E: HashEntry> OpenHashTab<E> {
         let alloc = self.entries.allocator().clone();
         let mut new_entries = AcVec::with_capacity_in(new_cap, alloc.clone())?;
         new_entries.resize(new_cap, E::empty())?;
-        let mut new_ts = AcVec::new_in(alloc);
+        let mut new_ts = AcVec::new_in(alloc.clone());
         if self.has_ts {
             new_ts.resize(new_cap, NULL_TIME)?;
         }
+        let track_dirty = !self.dirty_overflow && !self.dirty.is_empty();
+        let mut new_dirty = AcVec::new_in(alloc);
+        let mut new_overflow = self.dirty_overflow;
         let mask = new_cap - 1;
         let shift = 64 - new_cap.trailing_zeros();
         for (idx, e) in self.entries.iter().enumerate() {
-            if e.val() == LOC_NONE {
+            let v = e.val();
+            if v == LOC_NONE {
                 continue;
             }
-            let mut s = e.rehash().wrapping_shr(shift) as usize;
+            let mut s = e.rehash().wrapping_shl(self.part_bits).wrapping_shr(shift) as usize;
             while new_entries[s].val() != LOC_NONE {
                 s = (s + 1) & mask;
             }
@@ -489,18 +553,56 @@ impl<E: HashEntry> OpenHashTab<E> {
             if self.has_ts {
                 new_ts[s] = self.ts[idx];
             }
+            if track_dirty
+                && !new_overflow
+                && (v & (LOC_KEPT_BIT | LOC_OPEN_BIT)) == 0
+                && (new_dirty.len() * 4 >= new_cap || new_dirty.push(s as u32).is_err())
+            {
+                let _ = take_last_alloc_error();
+                new_overflow = true;
+                new_dirty.clear();
+            }
         }
         self.entries = new_entries;
         self.ts = new_ts;
+        self.dirty = new_dirty;
+        self.dirty_overflow = new_overflow;
         self.mask = mask;
         self.shift = shift;
         Ok(())
+    }
+
+    #[inline(always)]
+    fn record_dirty(&mut self, slot: usize) {
+        if !self.dirty_overflow
+            && (self.dirty.len() * 4 >= self.entries.len() || self.dirty.push(slot as u32).is_err())
+        {
+            let _ = take_last_alloc_error();
+            self.dirty_overflow = true;
+            self.dirty.clear();
+        }
+    }
+
+    #[inline(always)]
+    fn clear_dirty(&mut self) {
+        self.dirty.clear();
+        self.dirty_overflow = false;
     }
 
     fn visit_live_vals_mut(
         &mut self,
         mut f: impl FnMut(&mut u64) -> KernelResult<()>,
     ) -> KernelResult<()> {
+        if !self.dirty_overflow {
+            for &idx in self.dirty.iter() {
+                // SAFETY: `dirty` records valid indices `< self.entries.len()`.
+                let v = unsafe { self.entries.get_unchecked_mut(idx as usize).val_mut() };
+                if *v != LOC_NONE && (*v & LOC_KEPT_BIT) == 0 {
+                    f(v)?;
+                }
+            }
+            return Ok(());
+        }
         for e in self.entries.iter_mut() {
             let v = e.val_mut();
             if *v != LOC_NONE && (*v & LOC_KEPT_BIT) == 0 {
@@ -510,23 +612,74 @@ impl<E: HashEntry> OpenHashTab<E> {
         Ok(())
     }
 
-    fn collect_kept_rows(&self, out: &mut AcVec<u32>) -> KernelResult<()> {
-        for e in self.entries.iter() {
-            let v = e.val();
-            if v != LOC_NONE {
-                out.push(unpack_kept(v).1)?;
+    /// Visits every occupied entry belonging to hash partition `part` (`0..1 << part_bits`) in
+    /// `O(cap / P)` time using `OpenHashTab`'s top-bit layout plus linear-probe overflow walk.
+    fn visit_partition_entries(
+        &self,
+        part: usize,
+        part_bits: u32,
+        mut f: impl FnMut(&E, i64) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.part_bits, 0);
+        if self.len == 0 {
+            return Ok(());
+        }
+        let cap = self.entries.len();
+        if part_bits == 0 || cap < (1usize << part_bits) {
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.val() != LOC_NONE
+                    && (part_bits == 0 || part_of_hash(e.rehash(), part_bits) == part)
+                {
+                    let ts = if self.has_ts { self.ts[i] } else { NULL_TIME };
+                    f(e, ts)?;
+                }
             }
+            return Ok(());
+        }
+        let slice_len = cap >> part_bits;
+        let start = part * slice_len;
+        let end = start + slice_len;
+        for i in start..end {
+            // SAFETY: `end <= cap == self.entries.len()`.
+            let e = unsafe { self.entries.get_unchecked(i) };
+            if e.val() != LOC_NONE && part_of_hash(e.rehash(), part_bits) == part {
+                let ts = if self.has_ts {
+                    unsafe { *self.ts.get_unchecked(i) }
+                } else {
+                    NULL_TIME
+                };
+                f(e, ts)?;
+            }
+        }
+        let mut s = end & self.mask;
+        while s != start {
+            // SAFETY: `s <= self.mask < cap`.
+            let e = unsafe { self.entries.get_unchecked(s) };
+            if e.val() == LOC_NONE {
+                break;
+            }
+            if part_of_hash(e.rehash(), part_bits) == part {
+                let ts = if self.has_ts {
+                    unsafe { *self.ts.get_unchecked(s) }
+                } else {
+                    NULL_TIME
+                };
+                f(e, ts)?;
+            }
+            s = (s + 1) & self.mask;
         }
         Ok(())
     }
 
-    fn visit_carry_rows(&mut self, visit: &mut dyn FnMut(&mut u32)) {
+    fn visit_kept_rows(&mut self, owner_slot: u32, visit: &mut dyn FnMut(&mut u32)) {
         for e in self.entries.iter_mut() {
             let v = e.val_mut();
-            if *v != LOC_NONE {
-                let mut r = unpack_kept(*v).1;
-                visit(&mut r);
-                *v = pack_kept(SLOT_CARRY, r);
+            if *v != LOC_NONE && (*v & LOC_KEPT_BIT) != 0 {
+                let (owner, mut r) = unpack_kept(*v);
+                if owner == owner_slot {
+                    visit(&mut r);
+                    *v = pack_kept(owner_slot, r);
+                }
             }
         }
     }
@@ -566,6 +719,7 @@ impl<E: HashEntry> OpenHashTab<E> {
         make: impl FnOnce(&mut C) -> KernelResult<E>,
     ) -> KernelResult<()> {
         self.maybe_grow()?;
+        let is_live = val != LOC_NONE && (val & (LOC_KEPT_BIT | LOC_OPEN_BIT)) == 0;
         let mut s = self.slot_of(hash);
         loop {
             // SAFETY: `s <= self.mask < self.entries.len()`.
@@ -577,6 +731,9 @@ impl<E: HashEntry> OpenHashTab<E> {
                     unsafe { *self.ts.get_unchecked_mut(s) = time };
                 }
                 self.len += 1;
+                if is_live {
+                    self.record_dirty(s);
+                }
                 return Ok(());
             }
             if eq(unsafe { self.entries.get_unchecked(s) }, ctx) {
@@ -584,6 +741,37 @@ impl<E: HashEntry> OpenHashTab<E> {
                 if self.has_ts {
                     unsafe { *self.ts.get_unchecked_mut(s) = time };
                 }
+                if is_live && (cur_val & LOC_KEPT_BIT) != 0 {
+                    self.record_dirty(s);
+                }
+                return Ok(());
+            }
+            s = (s + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn put_or_mask_by<C>(
+        &mut self,
+        hash: u64,
+        bit: u64,
+        ctx: &mut C,
+        mut eq: impl FnMut(&E, &C) -> bool,
+        make: impl FnOnce(&mut C) -> KernelResult<E>,
+    ) -> KernelResult<()> {
+        self.maybe_grow()?;
+        let mut s = self.slot_of(hash);
+        loop {
+            // SAFETY: `s <= self.mask < self.entries.len()`.
+            let cur_val = unsafe { self.entries.get_unchecked(s).val() };
+            if cur_val == LOC_NONE {
+                let entry = make(ctx)?;
+                unsafe { *self.entries.get_unchecked_mut(s) = entry };
+                self.len += 1;
+                return Ok(());
+            }
+            if eq(unsafe { self.entries.get_unchecked(s) }, ctx) {
+                unsafe { *self.entries.get_unchecked_mut(s).val_mut() |= bit };
                 return Ok(());
             }
             s = (s + 1) & self.mask;
@@ -613,6 +801,17 @@ impl Hash64Tab {
     }
 
     #[inline(always)]
+    fn put_or_mask(&mut self, k: u64, bit: u64) -> KernelResult<()> {
+        self.put_or_mask_by(
+            hash_u64(k),
+            bit,
+            &mut (),
+            |e, _| e.key == k,
+            |_| Ok(Entry64 { key: k, val: bit }),
+        )
+    }
+
+    #[inline(always)]
     fn get(&self, k: u64) -> (u64, i64) {
         self.get_by(hash_u64(k), |e| e.key == k)
     }
@@ -633,6 +832,17 @@ impl Hash128Tab {
             &mut (),
             |e, _| e.k0 == k0 && e.k1 == k1,
             |_| Ok(Entry128 { k0, k1, val }),
+        )
+    }
+
+    #[inline(always)]
+    fn put_or_mask(&mut self, k0: u64, k1: u64, bit: u64) -> KernelResult<()> {
+        self.put_or_mask_by(
+            hash_u128(k0, k1),
+            bit,
+            &mut (),
+            |e, _| e.k0 == k0 && e.k1 == k1,
+            |_| Ok(Entry128 { k0, k1, val: bit }),
         )
     }
 
@@ -663,8 +873,12 @@ impl HashBytesTab {
     }
 
     fn reset(&mut self, has_ts: bool) -> KernelResult<()> {
+        self.reset_with_part_bits(has_ts, 0)
+    }
+
+    fn reset_with_part_bits(&mut self, has_ts: bool, part_bits: u32) -> KernelResult<()> {
         self.arena.clear();
-        self.tab.reset(has_ts)
+        self.tab.reset_with_part_bits(has_ts, part_bits)
     }
 
     #[inline(always)]
@@ -694,6 +908,27 @@ impl HashBytesTab {
         )
     }
 
+    fn put_or_mask(&mut self, key: &[u8], hash: u64, bit: u64) -> KernelResult<()> {
+        self.tab.put_or_mask_by(
+            hash_u64(hash),
+            bit,
+            &mut self.arena,
+            |e, arena| {
+                e.hash == hash
+                    && e.len as usize == key.len()
+                    && &arena[e.off as usize..e.off as usize + e.len as usize] == key
+            },
+            |arena| {
+                let off = u32::try_from(arena.len())
+                    .map_err(|_| KernelError::query("ASOF range key arena overflow"))?;
+                let len = u32::try_from(key.len())
+                    .map_err(|_| KernelError::query("ASOF range key too large"))?;
+                arena.extend_from_slice(key)?;
+                Ok(EntryBytes { hash, off, len, val: bit })
+            },
+        )
+    }
+
     #[inline(always)]
     fn get(&self, key: &[u8], hash: u64) -> (u64, i64) {
         let arena = &self.arena;
@@ -711,6 +946,10 @@ struct SymbolTab {
     has_ts: bool,
     touched: AcVec<u32>,
     track_touched: bool,
+    /// Per-frame live-row dirty list (`time.md` H2): cleared at end of `snapshot_open_frame`.
+    frame_dirty: AcVec<u32>,
+    frame_dirty_overflow: bool,
+    live_count: usize,
 }
 
 impl Renew for SymbolTab {
@@ -718,7 +957,10 @@ impl Renew for SymbolTab {
         self.latest.renew(excess);
         self.ts.renew(excess);
         self.touched.renew(excess);
+        self.frame_dirty.renew(excess);
         self.track_touched = true;
+        self.frame_dirty_overflow = false;
+        self.live_count = 0;
     }
 }
 
@@ -730,6 +972,9 @@ impl SymbolTab {
             has_ts: false,
             touched: AcVec::new_in(allocator.clone()),
             track_touched: true,
+            frame_dirty: AcVec::new_in(allocator.clone()),
+            frame_dirty_overflow: false,
+            live_count: 0,
         }
     }
 
@@ -743,6 +988,9 @@ impl SymbolTab {
         }
         self.touched.clear();
         self.track_touched = len > 256;
+        self.frame_dirty.clear();
+        self.frame_dirty_overflow = false;
+        self.live_count = 0;
         Ok(())
     }
 
@@ -752,19 +1000,40 @@ impl SymbolTab {
         debug_assert!(code < latest_len);
         // SAFETY: callers validate `code < latest_len`.
         let slot = unsafe { self.latest.get_unchecked_mut(code) };
-        if self.track_touched && *slot == LOC_NONE {
-            if self.touched.len() * 4 >= latest_len {
-                self.track_touched = false;
-                self.touched.clear();
-            } else {
-                self.touched.push(code as u32)?;
+        let prev = *slot;
+        if prev == LOC_NONE {
+            self.live_count += 1;
+            if self.track_touched {
+                if self.touched.len() * 4 >= latest_len {
+                    self.track_touched = false;
+                    self.touched.clear();
+                } else {
+                    self.touched.push(code as u32)?;
+                }
             }
+        }
+        if val != LOC_NONE
+            && (val & (LOC_KEPT_BIT | LOC_OPEN_BIT)) == 0
+            && (prev == LOC_NONE || (prev & LOC_KEPT_BIT) != 0)
+            && !self.frame_dirty_overflow
+            && (self.frame_dirty.len() * 4 >= latest_len
+                || self.frame_dirty.push(code as u32).is_err())
+        {
+            let _ = take_last_alloc_error();
+            self.frame_dirty_overflow = true;
+            self.frame_dirty.clear();
         }
         *slot = val;
         if self.has_ts {
             unsafe { *self.ts.get_unchecked_mut(code) = time };
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    fn clear_frame_dirty(&mut self) {
+        self.frame_dirty.clear();
+        self.frame_dirty_overflow = false;
     }
 
     #[inline(always)]
@@ -850,6 +1119,106 @@ impl RangeTable {
         Ok(())
     }
 
+    fn reset_partitioned(
+        &mut self,
+        mode: KeyMode,
+        sym_stripe_len: usize,
+        part_bits: u32,
+        has_ts: bool,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<()> {
+        match mode {
+            KeyMode::Symbol { .. } => {
+                if !matches!(self, Self::Symbol(_)) {
+                    *self = Self::Symbol(SymbolTab::new(allocator));
+                }
+                if let Self::Symbol(t) = self {
+                    t.reset(sym_stripe_len, has_ts)?;
+                }
+            }
+            KeyMode::U64Symbol { .. } | KeyMode::U64 { .. } => {
+                if !matches!(self, Self::U64(_)) {
+                    *self = Self::U64(Hash64Tab::new(allocator));
+                }
+                if let Self::U64(t) = self {
+                    t.reset_with_part_bits(has_ts, part_bits)?;
+                }
+            }
+            KeyMode::U128 { .. } => {
+                if !matches!(self, Self::U128(_)) {
+                    *self = Self::U128(Hash128Tab::new(allocator));
+                }
+                if let Self::U128(t) = self {
+                    t.reset_with_part_bits(has_ts, part_bits)?;
+                }
+            }
+            KeyMode::Bytes => {
+                if !matches!(self, Self::Bytes(_)) {
+                    *self = Self::Bytes(HashBytesTab::new(allocator));
+                }
+                if let Self::Bytes(t) = self {
+                    t.reset_with_part_bits(has_ts, part_bits)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn live_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Symbol(t) => t.live_count,
+            Self::U64(t) => t.len,
+            Self::U128(t) => t.len,
+            Self::Bytes(t) => t.tab.len,
+        }
+    }
+
+    #[inline(always)]
+    fn clear_frame_dirty(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::Symbol(t) => t.clear_frame_dirty(),
+            Self::U64(t) => t.clear_dirty(),
+            Self::U128(t) => t.clear_dirty(),
+            Self::Bytes(t) => t.tab.clear_dirty(),
+        }
+    }
+
+    fn visit_kept_rows(&mut self, owner_slot: u32, visit: &mut dyn FnMut(&mut u32)) {
+        match self {
+            Self::Empty => {}
+            Self::Symbol(t) => {
+                if t.track_touched {
+                    for &code in t.touched.iter() {
+                        let v = &mut t.latest[code as usize];
+                        if *v != LOC_NONE && (*v & LOC_KEPT_BIT) != 0 {
+                            let (owner, mut r) = unpack_kept(*v);
+                            if owner == owner_slot {
+                                visit(&mut r);
+                                *v = pack_kept(owner_slot, r);
+                            }
+                        }
+                    }
+                } else {
+                    for v in t.latest.iter_mut() {
+                        if *v != LOC_NONE && (*v & LOC_KEPT_BIT) != 0 {
+                            let (owner, mut r) = unpack_kept(*v);
+                            if owner == owner_slot {
+                                visit(&mut r);
+                                *v = pack_kept(owner_slot, r);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::U64(t) => t.visit_kept_rows(owner_slot, visit),
+            Self::U128(t) => t.visit_kept_rows(owner_slot, visit),
+            Self::Bytes(t) => t.tab.visit_kept_rows(owner_slot, visit),
+        }
+    }
+
     fn visit_live_vals_mut(
         &mut self,
         mut f: impl FnMut(&mut u64) -> KernelResult<()>,
@@ -857,7 +1226,14 @@ impl RangeTable {
         match self {
             Self::Empty => Ok(()),
             Self::Symbol(t) => {
-                if t.track_touched {
+                if !t.frame_dirty_overflow {
+                    for &code in t.frame_dirty.iter() {
+                        let v = &mut t.latest[code as usize];
+                        if *v != LOC_NONE && (*v & LOC_KEPT_BIT) == 0 {
+                            f(v)?;
+                        }
+                    }
+                } else if t.track_touched {
                     for &code in t.touched.iter() {
                         let v = &mut t.latest[code as usize];
                         if *v != LOC_NONE && (*v & LOC_KEPT_BIT) == 0 {
@@ -876,6 +1252,39 @@ impl RangeTable {
             Self::U64(t) => t.visit_live_vals_mut(f),
             Self::U128(t) => t.visit_live_vals_mut(f),
             Self::Bytes(t) => t.tab.visit_live_vals_mut(f),
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_open_in_stripe(
+        &self,
+        my_slot: &RangeSlot,
+        req: OpenReq,
+        sym_base: usize,
+    ) -> (u64, i64) {
+        match self {
+            Self::Symbol(t) => {
+                let code = my_slot.open_keys_u64[req.key_idx as usize] as usize;
+                if code >= sym_base {
+                    t.get(code - sym_base)
+                } else {
+                    (LOC_NONE, NULL_TIME)
+                }
+            }
+            _ => self.lookup_open(my_slot, req),
+        }
+    }
+
+    #[inline(always)]
+    fn prefetch_open_in_stripe(&self, my_slot: &RangeSlot, req: OpenReq, sym_base: usize) {
+        match self {
+            Self::Symbol(t) => {
+                let code = my_slot.open_keys_u64[req.key_idx as usize] as usize;
+                if code >= sym_base {
+                    t.prefetch(code - sym_base);
+                }
+            }
+            _ => self.prefetch_open(my_slot, req),
         }
     }
 
@@ -931,6 +1340,8 @@ struct RangeSlot {
     state: AtomicU8,
     tab: RangeTable,
     kept: KeptRows,
+    /// `kept.len()` right after the most recent amortized compaction (0 before first compaction).
+    kept_at_last_compact: usize,
     open_left: KeptRows,
     buf_right: AcVec<u64>,
     open_reqs: AcVec<OpenReq>,
@@ -945,6 +1356,7 @@ struct RangeSlot {
 impl Renew for RangeSlot {
     fn renew(&mut self, excess: &mut Excess) {
         self.state.store(SLOT_IDLE, Ordering::Relaxed);
+        self.kept_at_last_compact = 0;
         self.left_failure = None;
         self.is_streaming_range0 = false;
         let Self {
@@ -986,6 +1398,7 @@ impl RangeSlot {
             state: AtomicU8::new(SLOT_IDLE),
             tab: RangeTable::Empty,
             kept: KeptRows::new(right_output, &[], allocator)?,
+            kept_at_last_compact: 0,
             open_left: KeptRows::new(master_cols, &[], allocator)?,
             buf_right: AcVec::new_in(allocator.clone()),
             open_reqs: AcVec::new_in(allocator.clone()),
@@ -1007,6 +1420,7 @@ impl RangeSlot {
     ) -> KernelResult<()> {
         self.tab.reset(mode, has_ts, allocator)?;
         self.kept.clear()?;
+        self.kept_at_last_compact = 0;
         self.open_left.clear()?;
         self.buf_right.clear();
         self.open_reqs.clear();
@@ -1020,6 +1434,33 @@ impl RangeSlot {
     }
 }
 
+/// One hash/symbol partition of the cross-round carry state.
+struct CarryPart {
+    tab: RangeTable,
+    kept: KeptRows,
+    initialized: bool,
+}
+
+impl Renew for CarryPart {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.initialized = false;
+        self.tab.renew(excess);
+        self.kept.renew(excess);
+    }
+}
+
+/// One partition of the intra-round predecessor slot-mask index (`O(1)` Phase-1 lookup instead of
+/// `O(W^2)` predecessor walks across `slots[s - 1 .. 0]`).
+struct RoundIndexPart {
+    tab: RangeTable,
+}
+
+impl Renew for RoundIndexPart {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.tab.renew(excess);
+    }
+}
+
 /// Shared state for a time-range-partitioned keyed ASOF/LT join across `W` drivers.
 ///
 /// Zero locks are taken during Phase 0 or Phase 1: each slot is owned exclusively by one driver
@@ -1030,6 +1471,7 @@ pub struct RangeJoin {
     asof: AsofParts,
     clocks: Clocks,
     master_cols: AcVec<(u32, SqlType)>,
+    carry_cols: AcVec<(u32, SqlType)>,
     is_ordered: bool,
     has_prefix: bool,
     /// Inclusive upper right timestamp of the skipped prefix before Round 0 Range 0, preserved
@@ -1046,18 +1488,35 @@ pub struct RangeJoin {
     /// Actual stored `SqlType` of each key field in `SpliceStore` (for TIMESTAMP/TIMESTAMP_NS conversion).
     store_key_types: AcVec<SqlType>,
     slots: AcVec<UnsafeCell<RangeSlot>>,
-    /// Carry-over across multi-round executions (unused for single-round queries).
+    /// Fixed partition count (`1..=64`, power of 2) for parallel carry fold & Phase-1 round index.
+    part_count: usize,
+    part_bits: u32,
+    /// Power-of-two shift mapping a `KeyMode::Symbol` code to its partition `code >> sym_stripe_shift`.
+    sym_stripe_shift: u32,
+    /// Carry-over across multi-round executions, partitioned for parallel fold (`SLOT_CARRY_BASE + p`).
     has_carry: bool,
-    carry_tab: RangeTable,
-    carry_kept: KeptRows,
+    carry_parts: AcVec<UnsafeCell<CarryPart>>,
+    fold_done: AcVec<AtomicU8>,
+    /// Cooperative intra-round predecessor slot-mask index built once at the start of Phase 1.
+    round_parts: AcVec<UnsafeCell<RoundIndexPart>>,
+    round_sym_mask: UnsafeCell<AcVec<u64>>,
+    round_idx_next: AtomicUsize,
+    round_idx_done: AtomicUsize,
+    round_idx_ready: AtomicBool,
+    round_idx_failed: AtomicBool,
+    round_idx_init: Mutex<()>,
+    round_idx_cv: Condvar,
     round_width: usize,
     round_base: usize,
     allocator: QdbAllocator,
 }
 
 // SAFETY: Phase 0 writes disjoint `slots[slot]` guarded by `AtomicU8::compare_exchange(IDLE, WRITING)`;
-// Phase 1 reads `slots[..]` strictly read-only after `DriverSegment`'s phase barrier (`Acquire` on `PUBLISHED`).
-// `reset_*` and `advance_round` run single-threaded between phases/executions.
+// Phase 1 builds disjoint `round_parts[p]` / `round_sym_mask[stripe]` cooperatively synchronized by
+// `round_idx_ready` (`Release`/`Acquire`), then reads `slots[..]`, `round_parts[..]`, and
+// `carry_parts[..]` strictly read-only. Parallel carry fold writes disjoint `carry_parts[p]` guarded
+// by `fold_done[p]` CAS (`FOLD_IDLE -> FOLD_RUNNING -> FOLD_DONE`). `reset_*` and `advance_round`
+// run single-threaded between phases/executions.
 unsafe impl Send for RangeJoin {}
 unsafe impl Sync for RangeJoin {}
 
@@ -1067,12 +1526,21 @@ impl Renew for RangeJoin {
         self.prefix_end = NULL_TIME;
         self.round_width = 0;
         self.round_base = 0;
+        self.reset_round_index_state();
         self.store_symbols.renew(excess);
         self.store_out_fields.renew(excess);
         self.store_key_fields.renew(excess);
         self.store_key_types.renew(excess);
-        self.carry_tab.renew(excess);
-        self.carry_kept.renew(excess);
+        for part in self.carry_parts.iter_mut() {
+            part.get_mut().renew(excess);
+        }
+        for flag in self.fold_done.iter_mut() {
+            flag.store(FOLD_IDLE, Ordering::Relaxed);
+        }
+        for part in self.round_parts.iter_mut() {
+            part.get_mut().renew(excess);
+        }
+        self.round_sym_mask.get_mut().renew(excess);
         for slot in self.slots.iter_mut() {
             slot.get_mut().renew(excess);
         }
@@ -1111,11 +1579,25 @@ impl RangeJoin {
         for (idx, &(_, ty)) in spec.output().iter().enumerate() {
             carry_cols.push((idx as u32, ty))?;
         }
+        let part_count = fold_part_count(max_width);
+        let mut carry_parts = AcVec::with_capacity_in(part_count, allocator.clone())?;
+        let mut fold_done = AcVec::with_capacity_in(part_count, allocator.clone())?;
+        let mut round_parts = AcVec::with_capacity_in(part_count, allocator.clone())?;
+        for _ in 0..part_count {
+            carry_parts.push(UnsafeCell::new(CarryPart {
+                tab: RangeTable::Empty,
+                kept: KeptRows::new(&carry_cols, &[], allocator)?,
+                initialized: false,
+            }))?;
+            fold_done.push(AtomicU8::new(FOLD_IDLE))?;
+            round_parts.push(UnsafeCell::new(RoundIndexPart { tab: RangeTable::Empty }))?;
+        }
         Ok(Self {
             spec: Arc::clone(spec),
             asof,
             clocks,
             master_cols: copied(master_cols, allocator)?,
+            carry_cols,
             is_ordered,
             has_prefix,
             prefix_end: NULL_TIME,
@@ -1126,13 +1608,84 @@ impl RangeJoin {
             store_key_fields: AcVec::new_in(allocator.clone()),
             store_key_types: AcVec::new_in(allocator.clone()),
             slots,
+            part_count,
+            part_bits: part_count.trailing_zeros(),
+            sym_stripe_shift: 0,
             has_carry: false,
-            carry_tab: RangeTable::Empty,
-            carry_kept: KeptRows::new(&carry_cols, &[], allocator)?,
+            carry_parts,
+            fold_done,
+            round_parts,
+            round_sym_mask: UnsafeCell::new(AcVec::new_in(allocator.clone())),
+            round_idx_next: AtomicUsize::new(0),
+            round_idx_done: AtomicUsize::new(0),
+            round_idx_ready: AtomicBool::new(false),
+            round_idx_failed: AtomicBool::new(false),
+            round_idx_init: Mutex::new(()),
+            round_idx_cv: Condvar::new(),
             round_width: 0,
             round_base: 0,
             allocator: allocator.clone(),
         })
+    }
+
+    fn reset_round_index_state(&self) {
+        self.round_idx_next.store(0, Ordering::Relaxed);
+        self.round_idx_done.store(0, Ordering::Relaxed);
+        self.round_idx_ready.store(false, Ordering::Relaxed);
+        self.round_idx_failed.store(false, Ordering::Relaxed);
+    }
+
+    fn configure_sym_stripe(&mut self) {
+        if let KeyMode::Symbol { sym_count, is_null_equal } = self.key_mode {
+            let sym_len = sym_count as usize + usize::from(is_null_equal);
+            let stripe = sym_len
+                .div_ceil(self.part_count.max(1))
+                .max(1)
+                .next_power_of_two();
+            self.sym_stripe_shift = stripe.trailing_zeros();
+        } else {
+            self.sym_stripe_shift = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn sym_len(&self) -> usize {
+        match self.key_mode {
+            KeyMode::Symbol { sym_count, is_null_equal } => {
+                sym_count as usize + usize::from(is_null_equal)
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn sym_part_range(&self, part: usize) -> (usize, usize) {
+        let len = self.sym_len();
+        let start = (part << self.sym_stripe_shift).min(len);
+        let end = ((part + 1) << self.sym_stripe_shift).min(len);
+        (start, end)
+    }
+
+    #[inline(always)]
+    fn part_of_open_req(&self, my_slot: &RangeSlot, req: OpenReq) -> usize {
+        match self.key_mode {
+            KeyMode::Symbol { .. } => {
+                let code = my_slot.open_keys_u64[req.key_idx as usize] as usize;
+                (code >> self.sym_stripe_shift).min(self.part_count - 1)
+            }
+            KeyMode::U64Symbol { .. } | KeyMode::U64 { .. } => part_of_hash(
+                hash_u64(my_slot.open_keys_u64[req.key_idx as usize]),
+                self.part_bits,
+            ),
+            KeyMode::U128 { .. } => {
+                let (k0, k1) = my_slot.open_keys_u128[req.key_idx as usize];
+                part_of_hash(hash_u128(k0, k1), self.part_bits)
+            }
+            KeyMode::Bytes => {
+                let h = my_slot.open_keys_meta[req.key_idx as usize].hash;
+                part_of_hash(hash_u64(h), self.part_bits)
+            }
+        }
     }
 
     fn reset_common(
@@ -1151,8 +1704,31 @@ impl RangeJoin {
         self.round_width = round_width;
         self.round_base = 0;
         self.has_carry = false;
-        self.carry_kept.renew(&mut Excess::new(0));
-        self.carry_tab.renew(&mut Excess::new(0));
+        self.part_count = fold_part_count(round_width);
+        self.part_bits = self.part_count.trailing_zeros();
+        while self.carry_parts.len() < self.part_count {
+            self.carry_parts.push(UnsafeCell::new(CarryPart {
+                tab: RangeTable::Empty,
+                kept: KeptRows::new(&self.carry_cols, &[], &self.allocator)?,
+                initialized: false,
+            }))?;
+            self.fold_done.push(AtomicU8::new(FOLD_IDLE))?;
+            self.round_parts
+                .push(UnsafeCell::new(RoundIndexPart { tab: RangeTable::Empty }))?;
+        }
+        for (idx, part) in self.carry_parts.iter_mut().enumerate() {
+            let excess = if idx < self.part_count { 0 } else { usize::MAX };
+            part.get_mut().renew(&mut Excess::new(excess));
+        }
+        for flag in self.fold_done.iter_mut() {
+            flag.store(FOLD_IDLE, Ordering::Relaxed);
+        }
+        for (idx, part) in self.round_parts.iter_mut().enumerate() {
+            let excess = if idx < self.part_count { 0 } else { usize::MAX };
+            part.get_mut().renew(&mut Excess::new(excess));
+        }
+        self.round_sym_mask.get_mut().clear();
+        self.reset_round_index_state();
         // Reset ALL slots so shrinking `round_width` on a reused join never leaves stale state or
         // retained memory in unused slots.
         for (idx, slot) in self.slots.iter_mut().enumerate() {
@@ -1176,6 +1752,7 @@ impl RangeJoin {
         }
         self.reset_common(is_ordered, has_prefix, prefix_end, round_width)?;
         self.key_mode = choose_key_mode(self.spec.keys().parts(), table.symbols());
+        self.configure_sym_stripe();
         Ok(())
     }
 
@@ -1235,21 +1812,255 @@ impl RangeJoin {
             self.store_symbols.push(tr)?;
         }
         self.key_mode = choose_key_mode(self.spec.keys().parts(), &self.store_symbols);
+        self.configure_sym_stripe();
         Ok(())
     }
 
-    /// Folds the finished round's `slots[0..round_width]` into `carry_tab`/`carry_kept` and
-    /// prepares the next round of `next_round_width` ranges. Called single-threaded between rounds.
+    /// Folds one carry partition `part` (`0..self.part_count`) from `slots[0..round_width]` into
+    /// `carry_parts[part]` lock-free in parallel across workers (`TASK_RANGE_FOLD`).
+    ///
+    /// # Safety
+    /// All slots in `0..self.round_width` are `SLOT_PUBLISHED`, Phase 1 has finished reading
+    /// `carry_parts`, and no concurrent call operates on the same `part`.
+    unsafe fn fold_carry_partition(&self, part: usize) -> KernelResult<()> {
+        if part >= self.part_count {
+            return Err(KernelError::invalid("carry fold partition out of bounds"));
+        }
+        if self.fold_done[part]
+            .compare_exchange(FOLD_IDLE, FOLD_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let has_ts = self.asof.tolerance.is_some();
+        let owner_id = SLOT_CARRY_BASE + part as u32;
+        let (sym_start, sym_end) = self.sym_part_range(part);
+        let sym_stripe_len = sym_end - sym_start;
+        // SAFETY: CAS `FOLD_IDLE -> FOLD_RUNNING` grants exclusive ownership of `carry_parts[part]`.
+        let cp = unsafe { &mut *self.carry_parts[part].get() };
+        if !cp.initialized {
+            cp.tab.reset_partitioned(
+                self.key_mode,
+                sym_stripe_len,
+                self.part_bits,
+                has_ts,
+                &self.allocator,
+            )?;
+            cp.kept.clear()?;
+            cp.initialized = true;
+        }
+        let res = (|| -> KernelResult<()> {
+            for s in 0..self.round_width {
+                // SAFETY: all slots in `0..round_width` are immutable `SLOT_PUBLISHED`.
+                let slot = unsafe { &*self.slots[s].get() };
+                if slot.state.load(Ordering::Acquire) != SLOT_PUBLISHED {
+                    return Err(KernelError::invalid("folding round with unpublished slot"));
+                }
+                if self.is_store_right {
+                    fold_table_partition(
+                        &slot.tab,
+                        &mut cp.tab,
+                        part,
+                        self.part_bits,
+                        sym_start,
+                        sym_end,
+                        Ok,
+                    )?;
+                } else {
+                    fold_table_partition_with_kept(
+                        &slot.tab,
+                        &slot.kept,
+                        &mut cp.tab,
+                        &mut cp.kept,
+                        part,
+                        self.part_bits,
+                        sym_start,
+                        sym_end,
+                        owner_id,
+                        &self.allocator,
+                    )?;
+                }
+            }
+            if !self.is_store_right && cp.kept.len() > 2 * BATCH_ROWS {
+                compact_carry_part_kept(&mut cp.tab, &mut cp.kept, owner_id)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.fold_done[part].store(FOLD_DONE, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                self.fold_done[part].store(FOLD_IDLE, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    /// Cooperatively builds the intra-round predecessor slot-mask index across all Phase-1
+    /// workers (`O(W)` work total, `O(1)` Phase-1 lookup per open request). Returns `true` if the
+    /// index is ready to query, or `false` if skipped (tiny/wide round) or degraded on OOM.
+    fn ensure_round_index(&self) -> bool {
+        if self.round_width < 3 || self.round_width > MAX_ROUND_INDEX_SLOTS {
+            return false;
+        }
+        if self.round_idx_ready.load(Ordering::Acquire) {
+            return !self.round_idx_failed.load(Ordering::Acquire);
+        }
+        // Fast check: if total open requests across slots 1..round_width is tiny, skip index build.
+        let mut total_open = 0usize;
+        for s in 1..self.round_width {
+            // SAFETY: all slots are `SLOT_PUBLISHED`.
+            total_open += unsafe { (*self.slots[s].get()).open_reqs.len() };
+            if total_open >= ROUND_INDEX_MIN_OPEN_REQS {
+                break;
+            }
+        }
+        if total_open < ROUND_INDEX_MIN_OPEN_REQS {
+            return false;
+        }
+
+        // One-time symbol mask array initialization when `KeyMode::Symbol`.
+        if let KeyMode::Symbol { .. } = self.key_mode {
+            let sym_len = self.sym_len();
+            let _g = self
+                .round_idx_init
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.round_idx_ready.load(Ordering::Acquire) {
+                return !self.round_idx_failed.load(Ordering::Acquire);
+            }
+            // SAFETY: guarded by `round_idx_init` before any worker reads/writes `round_sym_mask`.
+            let mask_vec = unsafe { &mut *self.round_sym_mask.get() };
+            if mask_vec.len() != sym_len {
+                mask_vec.clear();
+                if mask_vec.resize(sym_len, 0u64).is_err() {
+                    let _ = take_last_alloc_error();
+                    self.round_idx_failed.store(true, Ordering::Release);
+                    self.round_idx_ready.store(true, Ordering::Release);
+                    self.round_idx_cv.notify_all();
+                    return false;
+                }
+            }
+        }
+
+        let parts = self.part_count;
+        let pred_slots = self.round_width - 1;
+        loop {
+            let p = self.round_idx_next.fetch_add(1, Ordering::Relaxed);
+            if p >= parts {
+                break;
+            }
+            let res = if !self.round_idx_failed.load(Ordering::Acquire) {
+                self.build_round_index_partition(p, pred_slots)
+            } else {
+                Ok(())
+            };
+            if res.is_err() {
+                let _ = take_last_alloc_error();
+                self.round_idx_failed.store(true, Ordering::Release);
+            }
+            if self.round_idx_done.fetch_add(1, Ordering::AcqRel) + 1 == parts {
+                let _g = self
+                    .round_idx_init
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.round_idx_ready.store(true, Ordering::Release);
+                self.round_idx_cv.notify_all();
+            }
+        }
+
+        if !self.round_idx_ready.load(Ordering::Acquire) {
+            let guard = self
+                .round_idx_init
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(
+                self.round_idx_cv
+                    .wait_while(guard, |_| !self.round_idx_ready.load(Ordering::Acquire))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+        !self.round_idx_failed.load(Ordering::Acquire)
+    }
+
+    fn build_round_index_partition(&self, part: usize, pred_slots: usize) -> KernelResult<()> {
+        match self.key_mode {
+            KeyMode::Symbol { .. } => {
+                let (start, end) = self.sym_part_range(part);
+                if start >= end {
+                    return Ok(());
+                }
+                // SAFETY: each partition `part` writes strictly to its disjoint slice `[start..end)`.
+                let slice = unsafe {
+                    let base = (*self.round_sym_mask.get()).as_mut_ptr();
+                    slice::from_raw_parts_mut(base.add(start), end - start)
+                };
+                slice.fill(0);
+                for s in 0..pred_slots {
+                    let bit = 1u64 << s;
+                    // SAFETY: all slots are `SLOT_PUBLISHED`.
+                    let slot = unsafe { &*self.slots[s].get() };
+                    if let RangeTable::Symbol(t) = &slot.tab {
+                        let tab_end = end.min(t.latest.len());
+                        for code in start..tab_end {
+                            if unsafe { *t.latest.get_unchecked(code) } != LOC_NONE {
+                                slice[code - start] |= bit;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                // SAFETY: partition `part` is uniquely claimed via `round_idx_next`.
+                let rp = unsafe { &mut *self.round_parts[part].get() };
+                rp.tab.reset_partitioned(
+                    self.key_mode,
+                    0,
+                    self.part_bits,
+                    false,
+                    &self.allocator,
+                )?;
+                for s in 0..pred_slots {
+                    let bit = 1u64 << s;
+                    // SAFETY: all slots are `SLOT_PUBLISHED`.
+                    let slot = unsafe { &*self.slots[s].get() };
+                    match (&slot.tab, &mut rp.tab) {
+                        (RangeTable::U64(src), RangeTable::U64(dst)) => {
+                            src.visit_partition_entries(part, self.part_bits, |e, _| {
+                                dst.put_or_mask(e.key, bit)
+                            })?;
+                        }
+                        (RangeTable::U128(src), RangeTable::U128(dst)) => {
+                            src.visit_partition_entries(part, self.part_bits, |e, _| {
+                                dst.put_or_mask(e.k0, e.k1, bit)
+                            })?;
+                        }
+                        (RangeTable::Bytes(src), RangeTable::Bytes(dst)) => {
+                            src.tab
+                                .visit_partition_entries(part, self.part_bits, |e, _| {
+                                    let bytes =
+                                        &src.arena[e.off as usize..e.off as usize + e.len as usize];
+                                    dst.put_or_mask(bytes, e.hash, bit)
+                                })?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Completes the round flip and prepares the next round of `next_round_width` ranges.
+    /// When `TASK_RANGE_FOLD` already folded all partitions in parallel, this is an `O(W)`
+    /// metadata flip; direct Rust callers without `TASK_RANGE_FOLD` cleanly fold any remaining
+    /// partitions inline as fallback.
     pub fn advance_round(&mut self, next_round_width: usize) -> KernelResult<()> {
         if next_round_width == 0 || next_round_width > self.slots.len() {
             return Err(KernelError::invalid("next round width exceeds capacity"));
-        }
-        let has_ts = self.asof.tolerance.is_some();
-        if !self.has_carry {
-            self.carry_tab
-                .reset(self.key_mode, has_ts, &self.allocator)?;
-            self.carry_kept.clear()?;
-            self.has_carry = true;
         }
         let prev_width = self.round_width;
         for s in 0..prev_width {
@@ -1259,21 +2070,21 @@ impl RangeJoin {
                     "advancing round with unpublished slot",
                 ));
             }
-            if self.is_store_right {
-                fold_table(&slot.tab, &mut self.carry_tab, Ok)?;
-            } else {
-                fold_table_with_kept(
-                    &slot.tab,
-                    &slot.kept,
-                    &mut self.carry_tab,
-                    &mut self.carry_kept,
-                    &self.allocator,
-                )?;
-            }
-            slot.state.store(SLOT_IDLE, Ordering::Relaxed);
         }
-        if !self.is_store_right && self.carry_kept.len() > 2 * BATCH_ROWS {
-            compact_carry_kept(&mut self.carry_tab, &mut self.carry_kept)?;
+        for p in 0..self.part_count {
+            if self.fold_done[p].load(Ordering::Acquire) != FOLD_DONE {
+                // SAFETY: `&mut self` grants exclusive access; all slots verified `SLOT_PUBLISHED`.
+                unsafe { self.fold_carry_partition(p) }?;
+            }
+            self.fold_done[p].store(FOLD_IDLE, Ordering::Relaxed);
+        }
+        self.has_carry = true;
+        self.reset_round_index_state();
+        for s in 0..prev_width {
+            self.slots[s]
+                .get_mut()
+                .state
+                .store(SLOT_IDLE, Ordering::Relaxed);
         }
         self.round_base += prev_width;
         self.round_width = next_round_width;
@@ -1309,55 +2120,40 @@ impl RangeJoin {
     }
 }
 
-fn fold_table(
+#[allow(clippy::too_many_arguments)]
+fn fold_table_partition(
     src: &RangeTable,
     dst: &mut RangeTable,
+    part: usize,
+    part_bits: u32,
+    sym_start: usize,
+    sym_end: usize,
     mut remap: impl FnMut(u64) -> KernelResult<u64>,
 ) -> KernelResult<()> {
     match (src, dst) {
         (RangeTable::Symbol(s), RangeTable::Symbol(d)) => {
-            if s.track_touched {
-                for &code in s.touched.iter() {
-                    let c = code as usize;
-                    let v = s.latest[c];
-                    if v != LOC_NONE {
-                        let ts = if s.has_ts { s.ts[c] } else { NULL_TIME };
-                        d.put(c, remap(v)?, ts)?;
-                    }
-                }
-            } else {
-                for (c, &v) in s.latest.iter().enumerate() {
-                    if v != LOC_NONE {
-                        let ts = if s.has_ts { s.ts[c] } else { NULL_TIME };
-                        d.put(c, remap(v)?, ts)?;
-                    }
+            let end = sym_end.min(s.latest.len());
+            for c in sym_start..end {
+                let v = s.latest[c];
+                if v != LOC_NONE {
+                    let ts = if s.has_ts { s.ts[c] } else { NULL_TIME };
+                    d.put(c - sym_start, remap(v)?, ts)?;
                 }
             }
         }
         (RangeTable::U64(s), RangeTable::U64(d)) => {
-            for (i, e) in s.entries.iter().enumerate() {
-                if e.val != LOC_NONE {
-                    let ts = if s.has_ts { s.ts[i] } else { NULL_TIME };
-                    d.put(e.key, remap(e.val)?, ts)?;
-                }
-            }
+            s.visit_partition_entries(part, part_bits, |e, ts| d.put(e.key, remap(e.val)?, ts))?;
         }
         (RangeTable::U128(s), RangeTable::U128(d)) => {
-            for (i, e) in s.entries.iter().enumerate() {
-                if e.val != LOC_NONE {
-                    let ts = if s.has_ts { s.ts[i] } else { NULL_TIME };
-                    d.put(e.k0, e.k1, remap(e.val)?, ts)?;
-                }
-            }
+            s.visit_partition_entries(part, part_bits, |e, ts| {
+                d.put(e.k0, e.k1, remap(e.val)?, ts)
+            })?;
         }
         (RangeTable::Bytes(s), RangeTable::Bytes(d)) => {
-            for (i, e) in s.tab.entries.iter().enumerate() {
-                if e.val != LOC_NONE {
-                    let ts = if s.tab.has_ts { s.tab.ts[i] } else { NULL_TIME };
-                    let key = &s.arena[e.off as usize..e.off as usize + e.len as usize];
-                    d.put(key, e.hash, remap(e.val)?, ts)?;
-                }
-            }
+            s.tab.visit_partition_entries(part, part_bits, |e, ts| {
+                let key = &s.arena[e.off as usize..e.off as usize + e.len as usize];
+                d.put(key, e.hash, remap(e.val)?, ts)
+            })?;
         }
         (RangeTable::Empty, _) => {}
         _ => return Err(KernelError::invalid("mismatched carry table kinds")),
@@ -1365,26 +2161,48 @@ fn fold_table(
     Ok(())
 }
 
-fn fold_table_with_kept(
+#[allow(clippy::too_many_arguments)]
+fn fold_table_partition_with_kept(
     src: &RangeTable,
     src_kept: &KeptRows,
     dst: &mut RangeTable,
     dst_kept: &mut KeptRows,
+    part: usize,
+    part_bits: u32,
+    sym_start: usize,
+    sym_end: usize,
+    owner_id: u32,
     allocator: &QdbAllocator,
 ) -> KernelResult<()> {
     let mut rows = AcVec::new_in(allocator.clone());
     match src {
         RangeTable::Empty => return Ok(()),
         RangeTable::Symbol(s) => {
-            for &v in s.latest.iter() {
+            let end = sym_end.min(s.latest.len());
+            for &v in &s.latest[sym_start..end] {
                 if v != LOC_NONE {
                     rows.push(unpack_kept(v).1)?;
                 }
             }
         }
-        RangeTable::U64(s) => s.collect_kept_rows(&mut rows)?,
-        RangeTable::U128(s) => s.collect_kept_rows(&mut rows)?,
-        RangeTable::Bytes(s) => s.tab.collect_kept_rows(&mut rows)?,
+        RangeTable::U64(s) => {
+            s.visit_partition_entries(part, part_bits, |e, _| {
+                rows.push(unpack_kept(e.val).1)?;
+                Ok(())
+            })?;
+        }
+        RangeTable::U128(s) => {
+            s.visit_partition_entries(part, part_bits, |e, _| {
+                rows.push(unpack_kept(e.val).1)?;
+                Ok(())
+            })?;
+        }
+        RangeTable::Bytes(s) => {
+            s.tab.visit_partition_entries(part, part_bits, |e, _| {
+                rows.push(unpack_kept(e.val).1)?;
+                Ok(())
+            })?;
+        }
     }
     if rows.is_empty() {
         return Ok(());
@@ -1414,36 +2232,20 @@ fn fold_table_with_kept(
         chunk_start += take;
     }
 
-    fold_table(src, dst, |old_val| {
+    fold_table_partition(src, dst, part, part_bits, sym_start, sym_end, |old_val| {
         let idx = find_row(&rows, unpack_kept(old_val).1)?;
-        Ok(pack_kept(SLOT_CARRY, dst_base + idx))
+        Ok(pack_kept(owner_id, dst_base + idx))
     })
 }
 
-fn compact_carry_kept(tab: &mut RangeTable, kept: &mut KeptRows) -> KernelResult<()> {
-    let needed = match tab {
-        RangeTable::Empty => 0,
-        RangeTable::Symbol(t) => t.latest.iter().filter(|&&v| v != LOC_NONE).count(),
-        RangeTable::U64(t) => t.len,
-        RangeTable::U128(t) => t.len,
-        RangeTable::Bytes(t) => t.tab.len,
-    };
+fn compact_carry_part_kept(
+    tab: &mut RangeTable,
+    kept: &mut KeptRows,
+    owner_id: u32,
+) -> KernelResult<()> {
+    let needed = tab.live_count();
     let total = kept.len();
-    kept.forget(total, needed, |visit| match tab {
-        RangeTable::Empty => {}
-        RangeTable::Symbol(t) => {
-            for v in t.latest.iter_mut() {
-                if *v != LOC_NONE {
-                    let mut r = unpack_kept(*v).1;
-                    visit(&mut r);
-                    *v = pack_kept(SLOT_CARRY, r);
-                }
-            }
-        }
-        RangeTable::U64(t) => t.visit_carry_rows(visit),
-        RangeTable::U128(t) => t.visit_carry_rows(visit),
-        RangeTable::Bytes(t) => t.tab.visit_carry_rows(visit),
-    })?;
+    kept.forget(total, needed, |visit| tab.visit_kept_rows(owner_id, visit))?;
     Ok(())
 }
 
@@ -1864,13 +2666,15 @@ pub struct RangeDriver {
     store_locs_scratch: AcVec<u64>,
     direct_frame_rows: AcVec<u32>,
     snap_rows: AcVec<u32>,
+    snap_bitset: AcVec<u64>,
     snap_places: AcVec<u32>,
     snap_remap: AcVec<u32>,
     snap_selected: Option<Box<RowBatch, QdbAllocator>>,
     addresses: AcVec<u64>,
     others: Others,
 
-    // Phase 1 resolution & emission state
+    // Phase 1 resolution & emission state (or parallel carry-fold task when `p1_fold_part.is_some()`)
+    p1_fold_part: Option<usize>,
     p1_state: Phase1State,
     p1_emit_pos: usize,
     p1_resolved: AcVec<u64>,
@@ -1890,6 +2694,7 @@ impl Renew for RangeDriver {
     fn renew(&mut self, excess: &mut Excess) {
         self.frame.close();
         self.right_state = RightCursorState::Done;
+        self.p1_fold_part = None;
         self.p1_state = Phase1State::Idle;
         self.rows_read = 0;
         self.left_rows = 0;
@@ -1921,6 +2726,7 @@ impl Renew for RangeDriver {
             store_locs_scratch,
             direct_frame_rows,
             snap_rows,
+            snap_bitset,
             snap_places,
             snap_remap,
             snap_selected,
@@ -1958,6 +2764,7 @@ impl Renew for RangeDriver {
                 store_locs_scratch,
                 direct_frame_rows,
                 snap_rows,
+                snap_bitset,
                 snap_places,
                 snap_remap,
                 snap_selected,
@@ -2043,11 +2850,13 @@ impl RangeDriver {
             store_locs_scratch: AcVec::new_in(allocator.clone()),
             direct_frame_rows: AcVec::new_in(allocator.clone()),
             snap_rows: AcVec::new_in(allocator.clone()),
+            snap_bitset: AcVec::new_in(allocator.clone()),
             snap_places: AcVec::new_in(allocator.clone()),
             snap_remap: AcVec::new_in(allocator.clone()),
             snap_selected: None,
             addresses: AcVec::new_in(allocator.clone()),
             others: Others::new(allocator),
+            p1_fold_part: None,
             p1_state: Phase1State::Idle,
             p1_emit_pos: 0,
             p1_resolved: AcVec::new_in(allocator.clone()),
@@ -2102,7 +2911,7 @@ impl RangeDriver {
             let is_streaming = self.is_streaming_phase0(join);
             let slot = unsafe { &mut *join.slots[self.slot_idx].get() };
             unsafe {
-                self.snapshot_open_frame(slot, is_streaming, false)?;
+                self.snapshot_open_frame(join, slot, is_streaming, false)?;
             }
         }
         self.frame.close();
@@ -2356,7 +3165,7 @@ impl RangeDriver {
                     if self.frame.number() != Some(self.cur_frame) {
                         if self.frame.number().is_some() {
                             unsafe {
-                                self.snapshot_open_frame(slot, is_streaming, true)?;
+                                self.snapshot_open_frame(join, slot, is_streaming, true)?;
                             }
                             self.frame.close();
                         }
@@ -2366,7 +3175,7 @@ impl RangeDriver {
                     let frame_rows = self.frame.row_count();
                     if self.cur_row >= frame_rows {
                         unsafe {
-                            self.snapshot_open_frame(slot, is_streaming, true)?;
+                            self.snapshot_open_frame(join, slot, is_streaming, true)?;
                         }
                         self.frame.close();
                         self.cur_frame += 1;
@@ -2466,7 +3275,7 @@ impl RangeDriver {
                             if self.frame.number() != Some(self.cur_frame) {
                                 if self.frame.number().is_some() {
                                     unsafe {
-                                        self.snapshot_open_frame(slot, is_streaming, false)?;
+                                        self.snapshot_open_frame(join, slot, is_streaming, false)?;
                                     }
                                     self.frame.close();
                                 }
@@ -2478,7 +3287,7 @@ impl RangeDriver {
                             };
                             if finished {
                                 unsafe {
-                                    self.snapshot_open_frame(slot, is_streaming, false)?;
+                                    self.snapshot_open_frame(join, slot, is_streaming, false)?;
                                 }
                                 self.frame.close();
                                 self.cur_frame += 1;
@@ -2496,7 +3305,7 @@ impl RangeDriver {
         if self.frame.number().is_some() {
             if !self.is_last_range || !is_streaming {
                 unsafe {
-                    self.snapshot_open_frame(slot, is_streaming, false)?;
+                    self.snapshot_open_frame(join, slot, is_streaming, false)?;
                 }
             }
             self.frame.close();
@@ -2508,8 +3317,26 @@ impl RangeDriver {
 
     // ---- Phase 1 (Lock-free resolution & emission) ----
 
-    /// Begins Phase 1 for `slot_idx` (`0..join.round_width`).
+    /// Begins Phase 1 for `slot_idx` (`0..join.round_width`), or a parallel carry-fold task when
+    /// `slot_idx >= FOLD_TASK_BASE` (`part = slot_idx - FOLD_TASK_BASE < join.part_count`).
     pub fn begin_phase1(&mut self, join: &RangeJoin, slot_idx: usize) -> KernelResult<()> {
+        if slot_idx >= FOLD_TASK_BASE {
+            let part = slot_idx - FOLD_TASK_BASE;
+            if part >= join.part_count {
+                return Err(KernelError::invalid("carry fold partition out of bounds"));
+            }
+            for s in 0..join.round_width {
+                let st = unsafe { (*join.slots[s].get()).state.load(Ordering::Acquire) };
+                if st != SLOT_PUBLISHED {
+                    return Err(KernelError::invalid(
+                        "carry fold started before phase 0 published",
+                    ));
+                }
+            }
+            self.p1_fold_part = Some(part);
+            self.p1_state = Phase1State::Resolving;
+            return Ok(());
+        }
         if slot_idx >= join.round_width {
             return Err(KernelError::invalid("phase 1 slot out of bounds"));
         }
@@ -2521,6 +3348,7 @@ impl RangeDriver {
                 ));
             }
         }
+        self.p1_fold_part = None;
         self.slot_idx = slot_idx;
         self.is_ordered = join.is_ordered;
         self.has_prefix = join.has_prefix;
@@ -2537,9 +3365,10 @@ impl RangeDriver {
         Ok(())
     }
 
-    /// Advances Phase 1: resolves `open_reqs` lock-free against immutable predecessor slots
-    /// (`slot_idx - 1 .. 0`), `carry`, and (if `has_prefix`) backward prefix scan, then emits
-    /// batches of `BATCH_ROWS`.
+    /// Advances Phase 1: resolves `open_reqs` lock-free against the cooperative round prefix index
+    /// (or predecessor slots `slot_idx - 1 .. 0`), partitioned `carry`, and (if `has_prefix`)
+    /// backward prefix scan, then emits batches of `BATCH_ROWS`. Also executes parallel carry fold
+    /// when initiated with `FOLD_TASK_BASE + part`.
     ///
     /// # Safety
     /// All slots in `0..join.round_width` are immutable (`SLOT_PUBLISHED`) and `table`/`store` is live.
@@ -2550,6 +3379,12 @@ impl RangeDriver {
         store: Option<&SpliceStore>,
         batch: &mut RowBatch,
     ) -> KernelResult<i64> {
+        if let Some(part) = self.p1_fold_part.take() {
+            // SAFETY: caller runs carry fold after Phase 1 barrier with disjoint `part` indices.
+            unsafe { join.fold_carry_partition(part) }?;
+            self.p1_state = Phase1State::Done;
+            return Ok(STEP_DONE);
+        }
         let my_slot = unsafe { &*join.slots[self.slot_idx].get() };
         if my_slot.is_streaming_range0 {
             self.p1_state = Phase1State::Done;
@@ -2560,6 +3395,9 @@ impl RangeDriver {
             match self.p1_state {
                 Phase1State::Idle | Phase1State::Done => return Ok(STEP_DONE),
                 Phase1State::Resolving => {
+                    // Cooperatively help build the shared round prefix index BEFORE checking if
+                    // our own slot has open requests so all workers contribute equally.
+                    let has_round_idx = join.ensure_round_index();
                     let req_count = my_slot.open_reqs.len();
                     self.p1_resolved.clear();
                     self.p1_resolved.resize(req_count, LOC_NONE)?;
@@ -2569,25 +3407,26 @@ impl RangeDriver {
                         for i in 0..req_count as u32 {
                             self.p1_active.push(i)?;
                         }
-                        for pred_idx in (0..self.slot_idx).rev() {
-                            if self.p1_active.is_empty() {
-                                break;
+                        if self.slot_idx > 0 {
+                            if has_round_idx {
+                                self.resolve_against_round_index(join, my_slot);
+                            } else {
+                                for pred_idx in (0..self.slot_idx).rev() {
+                                    if self.p1_active.is_empty() {
+                                        break;
+                                    }
+                                    let pred = unsafe { &*join.slots[pred_idx].get() };
+                                    self.resolve_against_table(
+                                        my_slot,
+                                        &pred.tab,
+                                        pred_idx as u32,
+                                        join.is_store_right,
+                                    );
+                                }
                             }
-                            let pred = unsafe { &*join.slots[pred_idx].get() };
-                            self.resolve_against_table(
-                                my_slot,
-                                &pred.tab,
-                                pred_idx as u32,
-                                join.is_store_right,
-                            );
                         }
                         if !self.p1_active.is_empty() && join.has_carry {
-                            self.resolve_against_table(
-                                my_slot,
-                                &join.carry_tab,
-                                SLOT_CARRY,
-                                join.is_store_right,
-                            );
+                            self.resolve_against_carry(join, my_slot);
                         }
                     }
                     if !self.p1_active.is_empty() && self.has_prefix && join.prefix_end > NULL_TIME
@@ -3902,6 +4741,7 @@ impl RangeDriver {
 
     unsafe fn snapshot_open_frame(
         &mut self,
+        join: &RangeJoin,
         slot: &mut RangeSlot,
         is_streaming: bool,
         is_mid_batch: bool,
@@ -3938,10 +4778,11 @@ impl RangeDriver {
             }
         }
         if self.snap_rows.is_empty() {
+            slot.tab.clear_frame_dirty();
             self.buf_frame_start = slot.buf_right.len();
             return Ok(());
         }
-        dedup_sorted_u32(&mut self.snap_rows);
+        self.dedup_snap_rows(frame_rows)?;
 
         let base = slot.kept.len() as u32;
         put_rows_into_kept(
@@ -3997,7 +4838,266 @@ impl RangeDriver {
                 }
             }
         }
+        slot.tab.clear_frame_dirty();
         self.buf_frame_start = slot.buf_right.len();
+
+        // Amortized compaction of `slot.kept` (`time.md` H1): prevents dead overwritten rows and
+        // text arenas from accumulating across hundreds of right frames into O(|right|) memory.
+        let kept_len = slot.kept.len();
+        if !join.spec.output().is_empty() && kept_len >= 2 * BATCH_ROWS {
+            let tab_live = slot.tab.live_count();
+            let mid_live = if is_streaming && is_mid_batch {
+                self.emit_right_locs.len()
+            } else {
+                0
+            };
+            let baseline = if is_streaming {
+                tab_live + mid_live
+            } else {
+                slot.kept_at_last_compact.max(tab_live)
+            };
+            let trigger = baseline.saturating_add((baseline / 2).max(2 * BATCH_ROWS));
+            if kept_len > trigger {
+                unsafe {
+                    self.compact_slot_kept(join, slot, is_streaming, is_mid_batch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds `slot.kept` with only live `SLOT_LOCAL` rows (compacting both row storage and text
+    /// arenas). Because compaction is an optimization, any transient allocation failure under a
+    /// tight query memory limit leaves `slot.kept` intact and advances `kept_at_last_compact`.
+    unsafe fn compact_slot_kept(
+        &mut self,
+        join: &RangeJoin,
+        slot: &mut RangeSlot,
+        is_streaming: bool,
+        is_mid_batch: bool,
+    ) {
+        let kept_len = slot.kept.len();
+        let kept_u32 = kept_len as u32;
+        self.snap_rows.clear();
+        let mut collect_oom = false;
+        let snap_rows = &mut self.snap_rows;
+        slot.tab.visit_kept_rows(SLOT_LOCAL, &mut |r| {
+            if !collect_oom && *r < kept_u32 && snap_rows.push(*r).is_err() {
+                let _ = take_last_alloc_error();
+                collect_oom = true;
+            }
+        });
+        if !collect_oom && !is_streaming {
+            for &loc in slot.buf_right.iter() {
+                if loc != LOC_NONE && (loc & LOC_KEPT_BIT) != 0 && (loc & LOC_OPEN_BIT) == 0 {
+                    let (owner, r) = unpack_kept(loc);
+                    if owner == SLOT_LOCAL && r < kept_u32 && snap_rows.push(r).is_err() {
+                        let _ = take_last_alloc_error();
+                        collect_oom = true;
+                        break;
+                    }
+                }
+            }
+        } else if !collect_oom && is_streaming && is_mid_batch {
+            for &loc in self.emit_right_locs.iter() {
+                if loc != LOC_NONE && (loc & LOC_KEPT_BIT) != 0 {
+                    let (owner, r) = unpack_kept(loc);
+                    if owner == SLOT_LOCAL && r < kept_u32 && snap_rows.push(r).is_err() {
+                        let _ = take_last_alloc_error();
+                        collect_oom = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if collect_oom {
+            slot.kept_at_last_compact = kept_len;
+            return;
+        }
+        if self.dedup_snap_rows(kept_len).is_err() {
+            let _ = take_last_alloc_error();
+            slot.kept_at_last_compact = kept_len;
+            return;
+        }
+        let unique = self.snap_rows.len();
+        if unique == 0 {
+            if slot.kept.clear().is_err() {
+                let _ = take_last_alloc_error();
+            }
+            slot.kept_at_last_compact = 0;
+            return;
+        }
+        // Skip copying when < 25% of rows are dead.
+        if unique * 4 >= kept_len * 3 {
+            slot.kept_at_last_compact = kept_len;
+            return;
+        }
+        let out_cols = join.spec.output();
+        let max_col = out_cols.iter().map(|&(c, _)| c as usize).max().unwrap_or(0);
+        let build_res = (|| -> KernelResult<KeptRows> {
+            // Allocate replacement `slot.kept` on `join.allocator` so kept execution reuse
+            // never pins driver-tracker bytes inside `RangeJoin`.
+            let mut new_kept = KeptRows::new(out_cols, &[], &join.allocator)?;
+            let mut col_map = AcVec::new_in(self.allocator.clone());
+            col_map.resize(max_col + 1, ColumnDesc::default())?;
+            let mut seq_rows = AcVec::new_in(self.allocator.clone());
+            let first_chunk = unique.min(BATCH_ROWS);
+            seq_rows.reserve(first_chunk)?;
+            for i in 0..first_chunk as u32 {
+                seq_rows.push(i)?;
+            }
+            let mut tmp_batch = RowBatch::new(&self.allocator);
+            let mut off = 0usize;
+            while off < unique {
+                let take = (unique - off).min(BATCH_ROWS);
+                tmp_batch.clear();
+                // SAFETY: all row indices in `self.snap_rows` are `< kept_len`.
+                unsafe {
+                    slot.kept.gather(
+                        self.snap_rows[off..off + take].iter().copied(),
+                        &mut self.addresses,
+                        &mut tmp_batch,
+                    )?;
+                }
+                tmp_batch.end(take, None)?;
+                let gathered = tmp_batch.columns();
+                for (at, &(col, _)) in out_cols.iter().enumerate() {
+                    col_map[col as usize] = gathered[at];
+                }
+                put_rows_into_kept(
+                    &mut new_kept,
+                    &col_map,
+                    &[],
+                    &seq_rows[..take],
+                    off as u32,
+                    &mut self.snap_places,
+                    &mut self.snap_selected,
+                )?;
+                off += take;
+            }
+            Ok(new_kept)
+        })();
+        let new_kept = match build_res {
+            Ok(k) => k,
+            Err(_) => {
+                let _ = take_last_alloc_error();
+                slot.kept_at_last_compact = kept_len;
+                return;
+            }
+        };
+        slot.kept = new_kept;
+
+        let use_direct = unique > 64 && kept_len <= (1 << 20) && {
+            if self.snap_remap.len() < kept_len {
+                if self.snap_remap.resize(kept_len, 0).is_err() {
+                    let _ = take_last_alloc_error();
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        };
+        if use_direct {
+            for (new_idx, &old_row) in self.snap_rows.iter().enumerate() {
+                self.snap_remap[old_row as usize] = new_idx as u32;
+            }
+            let remap = &self.snap_remap[..kept_len];
+            slot.tab.visit_kept_rows(SLOT_LOCAL, &mut |r| {
+                *r = remap[*r as usize];
+            });
+            if !is_streaming {
+                for loc in slot.buf_right.iter_mut() {
+                    if *loc != LOC_NONE && (*loc & LOC_KEPT_BIT) != 0 && (*loc & LOC_OPEN_BIT) == 0
+                    {
+                        let (owner, r) = unpack_kept(*loc);
+                        if owner == SLOT_LOCAL {
+                            *loc = pack_kept(SLOT_LOCAL, remap[r as usize]);
+                        }
+                    }
+                }
+            } else if is_mid_batch {
+                for loc in self.emit_right_locs.iter_mut() {
+                    if *loc != LOC_NONE && (*loc & LOC_KEPT_BIT) != 0 {
+                        let (owner, r) = unpack_kept(*loc);
+                        if owner == SLOT_LOCAL {
+                            *loc = pack_kept(SLOT_LOCAL, remap[r as usize]);
+                        }
+                    }
+                }
+            }
+        } else {
+            let live = &self.snap_rows[..unique];
+            slot.tab.visit_kept_rows(SLOT_LOCAL, &mut |r| {
+                if let Ok(new_idx) = live.binary_search(r) {
+                    *r = new_idx as u32;
+                }
+            });
+            if !is_streaming {
+                for loc in slot.buf_right.iter_mut() {
+                    if *loc != LOC_NONE && (*loc & LOC_KEPT_BIT) != 0 && (*loc & LOC_OPEN_BIT) == 0
+                    {
+                        let (owner, r) = unpack_kept(*loc);
+                        if owner == SLOT_LOCAL {
+                            if let Ok(new_idx) = live.binary_search(&r) {
+                                *loc = pack_kept(SLOT_LOCAL, new_idx as u32);
+                            }
+                        }
+                    }
+                }
+            } else if is_mid_batch {
+                for loc in self.emit_right_locs.iter_mut() {
+                    if *loc != LOC_NONE && (*loc & LOC_KEPT_BIT) != 0 {
+                        let (owner, r) = unpack_kept(*loc);
+                        if owner == SLOT_LOCAL {
+                            if let Ok(new_idx) = live.binary_search(&r) {
+                                *loc = pack_kept(SLOT_LOCAL, new_idx as u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        slot.kept_at_last_compact = unique;
+    }
+
+    /// Deduplicates and sorts `self.snap_rows`, using a reusable dense bitset when `snap_rows`
+    /// is large enough and dense within the frame (`time.md` H3) to avoid O(N log N) sorting.
+    fn dedup_snap_rows(&mut self, frame_rows: usize) -> KernelResult<()> {
+        let len = self.snap_rows.len();
+        if len > 256 && frame_rows <= (1 << 20) {
+            let mut min_r = u32::MAX;
+            let mut max_r = 0u32;
+            for &r in self.snap_rows.iter() {
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+            }
+            let span_words = ((max_r - min_r) as usize / 64) + 1;
+            if span_words <= len * 4 && span_words <= 16_384 {
+                if self.snap_bitset.len() < span_words {
+                    self.snap_bitset.resize(span_words, 0u64)?;
+                }
+                let bits = &mut self.snap_bitset[..span_words];
+                bits.fill(0);
+                for &r in self.snap_rows.iter() {
+                    let rel = (r - min_r) as usize;
+                    bits[rel >> 6] |= 1u64 << (rel & 63);
+                }
+                self.snap_rows.clear();
+                for (w_idx, &word) in bits.iter().enumerate() {
+                    let mut w = word;
+                    let base = min_r + (w_idx * 64) as u32;
+                    while w != 0 {
+                        let tz = w.trailing_zeros();
+                        self.snap_rows.push(base + tz)?;
+                        w &= w - 1;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        dedup_sorted_u32(&mut self.snap_rows);
         Ok(())
     }
 
@@ -4266,6 +5366,122 @@ impl RangeDriver {
 
     // ---- Phase 1 resolution & emission helpers ----
 
+    /// Resolves `p1_active` against ALL predecessor slots `0..self.slot_idx` in O(1) per request
+    /// via the cooperative round slot-mask index (eliminating `O(W^2)` predecessor probing).
+    fn resolve_against_round_index(&mut self, join: &RangeJoin, my_slot: &RangeSlot) {
+        let has_tol = self.has_tolerance;
+        let is_store_right = join.is_store_right;
+        let pred_mask = (1u64 << self.slot_idx) - 1;
+        let mut write = 0usize;
+        let len = self.p1_active.len();
+
+        if let KeyMode::Symbol { .. } = self.key_mode {
+            // SAFETY: `ensure_round_index()` returned true with `Release`/`Acquire` sync.
+            let sym_masks = unsafe { &*join.round_sym_mask.get() };
+            for i in 0..len {
+                let req_idx = self.p1_active[i] as usize;
+                let req = my_slot.open_reqs[req_idx];
+                if i + PREFETCH_RESOLVE < len {
+                    let pf_req = my_slot.open_reqs[self.p1_active[i + PREFETCH_RESOLVE] as usize];
+                    let pf_code = my_slot.open_keys_u64[pf_req.key_idx as usize] as usize;
+                    if pf_code < sym_masks.len() {
+                        prefetch_ptr(unsafe { sym_masks.as_ptr().add(pf_code) });
+                    }
+                }
+                let code = my_slot.open_keys_u64[req.key_idx as usize] as usize;
+                let hit_mask = sym_masks.get(code).copied().unwrap_or(0) & pred_mask;
+                if hit_mask != 0 {
+                    let pred_idx = (63 - hit_mask.leading_zeros()) as usize;
+                    let pred = unsafe { &*join.slots[pred_idx].get() };
+                    let (val, ts) = pred.tab.lookup_open(my_slot, req);
+                    if val != LOC_NONE && (!has_tol || ts > req.after) {
+                        self.p1_resolved[req_idx] = if is_store_right {
+                            val
+                        } else {
+                            pack_kept(pred_idx as u32, unpack_kept(val).1)
+                        };
+                    }
+                } else {
+                    self.p1_active[write] = req_idx as u32;
+                    write += 1;
+                }
+            }
+            self.p1_active.truncate(write);
+            return;
+        }
+
+        for i in 0..len {
+            let req_idx = self.p1_active[i] as usize;
+            let req = my_slot.open_reqs[req_idx];
+            if i + PREFETCH_RESOLVE < len {
+                let pf_req = my_slot.open_reqs[self.p1_active[i + PREFETCH_RESOLVE] as usize];
+                let pf_part = join.part_of_open_req(my_slot, pf_req);
+                let pf_rp = unsafe { &*join.round_parts[pf_part].get() };
+                pf_rp.tab.prefetch_open(my_slot, pf_req);
+            }
+            let part = join.part_of_open_req(my_slot, req);
+            let rp = unsafe { &*join.round_parts[part].get() };
+            let (raw_mask, _) = rp.tab.lookup_open(my_slot, req);
+            let hit_mask = if raw_mask == LOC_NONE {
+                0
+            } else {
+                raw_mask & pred_mask
+            };
+            if hit_mask != 0 {
+                let pred_idx = (63 - hit_mask.leading_zeros()) as usize;
+                let pred = unsafe { &*join.slots[pred_idx].get() };
+                let (val, ts) = pred.tab.lookup_open(my_slot, req);
+                if val != LOC_NONE && (!has_tol || ts > req.after) {
+                    self.p1_resolved[req_idx] = if is_store_right {
+                        val
+                    } else {
+                        pack_kept(pred_idx as u32, unpack_kept(val).1)
+                    };
+                }
+            } else {
+                self.p1_active[write] = req_idx as u32;
+                write += 1;
+            }
+        }
+        self.p1_active.truncate(write);
+    }
+
+    /// Resolves `p1_active` against the partitioned cross-round carry tables (`carry_parts[0..P]`).
+    fn resolve_against_carry(&mut self, join: &RangeJoin, my_slot: &RangeSlot) {
+        let has_tol = self.has_tolerance;
+        let is_store_right = join.is_store_right;
+        let mut write = 0usize;
+        let len = self.p1_active.len();
+        for i in 0..len {
+            let req_idx = self.p1_active[i] as usize;
+            let req = my_slot.open_reqs[req_idx];
+            if i + PREFETCH_RESOLVE < len {
+                let pf_req = my_slot.open_reqs[self.p1_active[i + PREFETCH_RESOLVE] as usize];
+                let pf_part = join.part_of_open_req(my_slot, pf_req);
+                let pf_cp = unsafe { &*join.carry_parts[pf_part].get() };
+                let pf_base = join.sym_part_range(pf_part).0;
+                pf_cp.tab.prefetch_open_in_stripe(my_slot, pf_req, pf_base);
+            }
+            let part = join.part_of_open_req(my_slot, req);
+            let cp = unsafe { &*join.carry_parts[part].get() };
+            let sym_base = join.sym_part_range(part).0;
+            let (val, ts) = cp.tab.lookup_open_in_stripe(my_slot, req, sym_base);
+            if val != LOC_NONE {
+                if !has_tol || ts > req.after {
+                    self.p1_resolved[req_idx] = if is_store_right {
+                        val
+                    } else {
+                        pack_kept(SLOT_CARRY_BASE + part as u32, unpack_kept(val).1)
+                    };
+                }
+            } else {
+                self.p1_active[write] = req_idx as u32;
+                write += 1;
+            }
+        }
+        self.p1_active.truncate(write);
+    }
+
     fn resolve_against_table(
         &mut self,
         my_slot: &RangeSlot,
@@ -4412,7 +5628,12 @@ impl RangeDriver {
             self.others.add(&s.kept)?;
         }
         if join.has_carry {
-            self.others.add(&join.carry_kept)?;
+            for p in 0..join.part_count {
+                let cp = unsafe { &*join.carry_parts[p].get() };
+                if !cp.kept.is_empty() {
+                    self.others.add(&cp.kept)?;
+                }
+            }
         }
         if !self.prefix_kept.is_empty() {
             self.others.add(&self.prefix_kept)?;
@@ -4438,8 +5659,15 @@ impl RangeDriver {
                 let (owner, row) = unpack_kept(loc);
                 match owner {
                     SLOT_LOCAL => my_slot.kept.row(row),
-                    SLOT_CARRY => join.carry_kept.row(row),
                     SLOT_PREFIX => self.prefix_kept.row(row),
+                    carry_owner
+                        if carry_owner >= SLOT_CARRY_BASE
+                            && ((carry_owner - SLOT_CARRY_BASE) as usize) < join.part_count =>
+                    {
+                        let p = (carry_owner - SLOT_CARRY_BASE) as usize;
+                        let cp = unsafe { &*join.carry_parts[p].get() };
+                        cp.kept.row(row)
+                    }
                     slot_id if (slot_id as usize) < join.round_width => {
                         let s = unsafe { &*join.slots[slot_id as usize].get() };
                         s.kept.row(row)
@@ -4885,5 +6113,594 @@ pub fn right_bound_of(clocks: Clocks, nearest: Nearest, left_border: i64) -> i64
     match nearest {
         Nearest::NotAfter => clocks.through(fine),
         Nearest::Before => clocks.before(fine),
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::key_columns::KeyPart;
+    use crate::kernel::progress::Progress;
+    use crate::kernel::time::reach::Reach;
+    use crate::kernel::time::table::frames::FrameDesc;
+    use crate::kernel::time::table::search::TableParts;
+    use crate::kernel::time::table::TableAsofDriver;
+    use std::collections::HashMap;
+    use std::thread;
+
+    const MICRO: SqlType = SqlType::TIMESTAMP_MICRO;
+
+    fn dense_col<T>(ty: SqlType, slice: &[T]) -> ColumnDesc {
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: ty.code(),
+            data: slice.as_ptr() as u64,
+            data_size: std::mem::size_of_val(slice) as u64,
+            identity_start: 0,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        }
+    }
+
+    #[test]
+    fn phase1_round_index_and_parallel_carry_fold_match_exact_oracle() {
+        // Exercises 2 rounds x 8 slots (total 16 ranges) with cooperative round-index Phase 1
+        // (`OpenHashTab::part_bits` + `build_round_index_partition`), parallel carry fold
+        // (`FOLD_TASK_BASE + p`), and `advance_round` across 4 real OS threads.
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let total_ranges = 16usize;
+            let round_w = 8usize;
+            let rows_per_range = 600usize;
+            let r_rows = total_ranges * rows_per_range;
+            let n_keys = 400usize;
+            let r_ts: Vec<i64> = (0..r_rows as i64).map(|i| 1_000 + i).collect();
+            let r_keys: Vec<i64> = (0..r_rows)
+                .map(|i| {
+                    let s = i / rows_per_range;
+                    let j = i % rows_per_range;
+                    if s == 0 {
+                        (j % n_keys) as i64
+                    } else if j.is_multiple_of(5) {
+                        ((s * 31 + j) % n_keys) as i64
+                    } else {
+                        100_000 + (s * rows_per_range + j) as i64
+                    }
+                })
+                .collect();
+            let r_vals: Vec<i64> = (0..r_rows as i64).map(|i| i * 7 + 3).collect();
+
+            let frames = [FrameDesc {
+                first_time: 1_000,
+                last_time: 1_000 + r_rows as i64 - 1,
+                rows: r_rows as u64,
+                is_exact: 1,
+            }];
+            let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
+            let tspec = Arc::try_new_in(
+                TableSpec::new(
+                    TableParts {
+                        output: &[(2, SqlType::LONG)],
+                        time: (0, MICRO),
+                        keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                        left_keys: &[1],
+                        right_keys: &[1],
+                        check: None,
+                        is_filtered: false,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let asof = AsofParts {
+                nearest: Nearest::NotAfter,
+                time: (0, MICRO),
+                before: Reach::Constant(0),
+                tolerance: Some(5_000),
+                check: None,
+            };
+            let mut join = RangeJoin::new(
+                &tspec,
+                asof,
+                &[(0, MICRO), (1, SqlType::LONG)],
+                round_w,
+                true,
+                false,
+                false,
+                &alloc,
+            )
+            .unwrap();
+            join.reset_table(&table, true, false, NULL_TIME, round_w)
+                .unwrap();
+
+            let l_per_range = 400usize;
+            let mut l_ts = Vec::with_capacity(total_ranges);
+            let mut l_keys = Vec::with_capacity(total_ranges);
+            for r_idx in 0..total_ranges {
+                let base = 1_000 + (r_idx * rows_per_range) as i64;
+                let ts_v: Vec<i64> = (0..l_per_range)
+                    .map(|j| base + (j * rows_per_range / l_per_range) as i64)
+                    .collect();
+                let k_v: Vec<i64> = (0..l_per_range)
+                    .map(|j| {
+                        if j.is_multiple_of(50) {
+                            i64::MIN
+                        } else {
+                            ((j * 13 + r_idx) % (n_keys + 50)) as i64
+                        }
+                    })
+                    .collect();
+                l_ts.push(ts_v);
+                l_keys.push(k_v);
+            }
+
+            // Build exact scalar oracle in O(r_rows + l_rows) with a HashMap.
+            let mut oracle_map: HashMap<i64, (i64, i64)> = HashMap::new();
+            let mut r_pos = 0usize;
+            let mut expected: Vec<Vec<i64>> = Vec::with_capacity(total_ranges);
+            for r_idx in 0..total_ranges {
+                let mut exp_range = Vec::with_capacity(l_per_range);
+                for j in 0..l_per_range {
+                    let lt = l_ts[r_idx][j];
+                    let lk = l_keys[r_idx][j];
+                    while r_pos < r_rows && r_ts[r_pos] <= lt {
+                        oracle_map.insert(r_keys[r_pos], (r_ts[r_pos], r_vals[r_pos]));
+                        r_pos += 1;
+                    }
+                    let rv = if lk == i64::MIN {
+                        i64::MIN
+                    } else if let Some(&(rt, val)) = oracle_map.get(&lk) {
+                        if lt - rt <= 5_000 {
+                            val
+                        } else {
+                            i64::MIN
+                        }
+                    } else {
+                        i64::MIN
+                    };
+                    exp_range.push(rv);
+                }
+                expected.push(exp_range);
+            }
+
+            let r_descs = [
+                dense_col(MICRO, &r_ts),
+                dense_col(SqlType::LONG, &r_keys),
+                dense_col(SqlType::LONG, &r_vals),
+            ];
+            let lasting = [1u8; 3];
+            let mut actual: Vec<Vec<i64>> = vec![Vec::new(); total_ranges];
+
+            for round in 0..2 {
+                let base = round * round_w;
+                if round > 0 {
+                    // Parallel carry fold (`FOLD_TASK_BASE + p`) on 4 threads!
+                    let p_count = join.part_count;
+                    thread::scope(|sc| {
+                        let join = &join;
+                        let table = &table;
+                        let alloc = &alloc;
+                        for t in 0..4 {
+                            sc.spawn(move || {
+                                let mut drv = RangeDriver::new(join, alloc).unwrap();
+                                let mut out = RowBatch::new(alloc);
+                                for p in (t..p_count).step_by(4) {
+                                    drv.begin_phase1(join, FOLD_TASK_BASE + p).unwrap();
+                                    let st = unsafe {
+                                        drv.step_phase1(join, Some(table), None, &mut out).unwrap()
+                                    };
+                                    assert_eq!(st, STEP_DONE);
+                                }
+                            });
+                        }
+                    });
+                    join.advance_round(round_w).unwrap();
+                }
+
+                // Phase 0 on 4 threads
+                let phase0_out: Vec<(usize, Vec<i64>)> = thread::scope(|sc| {
+                    let join = &join;
+                    let table = &table;
+                    let r_descs = &r_descs;
+                    let l_ts = &l_ts;
+                    let l_keys = &l_keys;
+                    let alloc = &alloc;
+                    let mut hs = Vec::new();
+                    for t in 0..4 {
+                        hs.push(sc.spawn(move || {
+                            let mut drv = RangeDriver::new(join, alloc).unwrap();
+                            let mut out = RowBatch::new(alloc);
+                            let mut collected = Vec::new();
+                            for s in (t..round_w).step_by(4) {
+                                let r_idx = base + s;
+                                let r_from = if r_idx == 0 {
+                                    i64::MIN
+                                } else {
+                                    1_000 + (r_idx * rows_per_range) as i64 - 1
+                                };
+                                let r_to = 1_000 + ((r_idx + 1) * rows_per_range) as i64 - 1;
+                                drv.begin_phase0(
+                                    join,
+                                    Some(table),
+                                    None,
+                                    s,
+                                    r_from,
+                                    r_to,
+                                    r_idx == 0,
+                                    r_idx + 1 == total_ranges,
+                                )
+                                .unwrap();
+                                let mut vals = Vec::new();
+                                let ld = [
+                                    dense_col(MICRO, &l_ts[r_idx]),
+                                    dense_col(SqlType::LONG, &l_keys[r_idx]),
+                                ];
+                                unsafe {
+                                    drv.begin_batch(join, Some(table), &ld, l_per_range)
+                                        .unwrap()
+                                };
+                                loop {
+                                    let st = unsafe {
+                                        drv.step_batch(join, Some(table), None, &mut out).unwrap()
+                                    };
+                                    if st == STEP_NEED_FRAME {
+                                        unsafe {
+                                            drv.open_frame(
+                                                join,
+                                                table,
+                                                FrameRows {
+                                                    columns: r_descs,
+                                                    rows: r_rows,
+                                                    lasting: &lasting,
+                                                    passing: None,
+                                                    is_decided: true,
+                                                },
+                                            )
+                                            .unwrap();
+                                        }
+                                    } else {
+                                        if st == STEP_HAS_DIRECT_OUTPUT {
+                                            let c = out.columns()[0];
+                                            let slice = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    c.data as *const i64,
+                                                    out.rows(),
+                                                )
+                                            };
+                                            vals.extend_from_slice(slice);
+                                        }
+                                        break;
+                                    }
+                                }
+                                loop {
+                                    let st = unsafe {
+                                        drv.finish_phase0(join, Some(table), None).unwrap()
+                                    };
+                                    if st == STEP_NEED_FRAME {
+                                        unsafe {
+                                            drv.open_frame(
+                                                join,
+                                                table,
+                                                FrameRows {
+                                                    columns: r_descs,
+                                                    rows: r_rows,
+                                                    lasting: &lasting,
+                                                    passing: None,
+                                                    is_decided: true,
+                                                },
+                                            )
+                                            .unwrap();
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if !vals.is_empty() {
+                                    collected.push((r_idx, vals));
+                                }
+                            }
+                            collected
+                        }));
+                    }
+                    hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                });
+                for (r_idx, vals) in phase0_out {
+                    actual[r_idx] = vals;
+                }
+
+                // Phase 1 on 4 threads (uses cooperative round_parts + partitioned carry_parts)
+                let phase1_out: Vec<(usize, Vec<i64>)> = thread::scope(|sc| {
+                    let join = &join;
+                    let table = &table;
+                    let alloc = &alloc;
+                    let mut hs = Vec::new();
+                    for t in 0..4 {
+                        hs.push(sc.spawn(move || {
+                            let mut drv = RangeDriver::new(join, alloc).unwrap();
+                            let mut out = RowBatch::new(alloc);
+                            let mut collected = Vec::new();
+                            for s in (t..round_w).step_by(4) {
+                                let r_idx = base + s;
+                                drv.begin_phase1(join, s).unwrap();
+                                let mut vals = Vec::new();
+                                loop {
+                                    let st = unsafe {
+                                        drv.step_phase1(join, Some(table), None, &mut out).unwrap()
+                                    };
+                                    if st == STEP_HAS_PACKED_OUTPUT {
+                                        // Columns: 2 master cols + 1 right output col (index 2).
+                                        let c = out.columns()[2];
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(
+                                                c.data as *const i64,
+                                                out.rows(),
+                                            )
+                                        };
+                                        vals.extend_from_slice(slice);
+                                    } else if st == STEP_DONE {
+                                        break;
+                                    } else {
+                                        panic!("unexpected step {st}");
+                                    }
+                                }
+                                if !vals.is_empty() {
+                                    collected.push((r_idx, vals));
+                                }
+                            }
+                            collected
+                        }));
+                    }
+                    hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                });
+                for (r_idx, vals) in phase1_out {
+                    actual[r_idx] = vals;
+                }
+            }
+            for r_idx in 0..total_ranges {
+                assert_eq!(actual[r_idx], expected[r_idx], "mismatch at range {r_idx}");
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn slot_kept_compaction_dirty_snapshot_hash_avalanche_and_h4_limit() {
+        // 1. L4: `hash_bytes` last-byte avalanche across 256 single-byte differences has > 200 distinct top-16 prefixes.
+        let mut prefixes = std::collections::HashSet::new();
+        let mut key = [0u8; 24];
+        for b in 0..=255u8 {
+            key[7] = b;
+            key[15] = b.wrapping_mul(3);
+            key[23] = b ^ 0x5A;
+            prefixes.insert(hash_bytes(&key) >> 48);
+        }
+        assert!(
+            prefixes.len() > 240,
+            "weak avalanche: only {}",
+            prefixes.len()
+        );
+
+        // 2. H1 + H2: 80 frames x 300 rows = 24,000 right rows over 4,000 keys -> compaction keeps
+        //    `slot.kept.len()` bounded well below `24,000` and matches exact oracle.
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let n_frames = 80usize;
+            let per_frame = 300usize;
+            let n_keys = 4_000usize;
+            let mut f_ts = Vec::with_capacity(n_frames);
+            let mut f_keys = Vec::with_capacity(n_frames);
+            let mut f_vals = Vec::with_capacity(n_frames);
+            let mut frames = Vec::with_capacity(n_frames);
+            for f in 0..n_frames {
+                let base = (f * per_frame) as i64;
+                let ts: Vec<i64> = (0..per_frame as i64).map(|j| base + j).collect();
+                let keys: Vec<i64> = (0..per_frame)
+                    .map(|j| ((f * per_frame + j) % n_keys) as i64)
+                    .collect();
+                let vals: Vec<i64> = (0..per_frame as i64).map(|j| (base + j) * 11).collect();
+                frames.push(FrameDesc {
+                    first_time: base,
+                    last_time: base + per_frame as i64 - 1,
+                    rows: per_frame as u64,
+                    is_exact: 1,
+                });
+                f_ts.push(ts);
+                f_keys.push(keys);
+                f_vals.push(vals);
+            }
+            let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
+            let tspec = Arc::try_new_in(
+                TableSpec::new(
+                    TableParts {
+                        output: &[(2, SqlType::LONG)],
+                        time: (0, MICRO),
+                        keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                        left_keys: &[1],
+                        right_keys: &[1],
+                        check: None,
+                        is_filtered: false,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let asof = AsofParts {
+                nearest: Nearest::NotAfter,
+                time: (0, MICRO),
+                before: Reach::Constant(0),
+                tolerance: None,
+                check: None,
+            };
+            let mut join = RangeJoin::new(
+                &tspec,
+                asof,
+                &[(0, MICRO), (1, SqlType::LONG)],
+                1,
+                false,
+                false,
+                false,
+                &alloc,
+            )
+            .unwrap();
+            join.reset_table(&table, false, false, NULL_TIME, 1)
+                .unwrap();
+            let mut drv = RangeDriver::new(&join, &alloc).unwrap();
+            let mut out = RowBatch::new(&alloc);
+            let lasting = [1u8; 3];
+            let l_ts: Vec<i64> = (0..2_000).map(|i| (i * 12) as i64).collect();
+            let l_keys: Vec<i64> = (0..2_000).map(|i| ((i * 17) % n_keys) as i64).collect();
+            drv.begin_phase0(&join, Some(&table), None, 0, i64::MIN, i64::MAX, true, true)
+                .unwrap();
+            let ld = [dense_col(MICRO, &l_ts), dense_col(SqlType::LONG, &l_keys)];
+            unsafe {
+                drv.begin_batch(&join, Some(&table), &ld, l_ts.len())
+                    .unwrap()
+            };
+            let mut got_vals = Vec::new();
+            loop {
+                let st = unsafe { drv.step_batch(&join, Some(&table), None, &mut out).unwrap() };
+                if st == STEP_NEED_FRAME {
+                    let f = drv.wanted_frame();
+                    let rd = [
+                        dense_col(MICRO, &f_ts[f]),
+                        dense_col(SqlType::LONG, &f_keys[f]),
+                        dense_col(SqlType::LONG, &f_vals[f]),
+                    ];
+                    unsafe {
+                        drv.open_frame(
+                            &join,
+                            &table,
+                            FrameRows {
+                                columns: &rd,
+                                rows: per_frame,
+                                lasting: &lasting,
+                                passing: None,
+                                is_decided: true,
+                            },
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    assert_eq!(st, STEP_HAS_DIRECT_OUTPUT);
+                    let c = out.columns()[0];
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(c.data as *const i64, out.rows()) };
+                    got_vals.extend_from_slice(slice);
+                    break;
+                }
+            }
+            let _ = unsafe { drv.finish_phase0(&join, Some(&table), None).unwrap() };
+            let kept_len = unsafe { (*join.slots[0].get()).kept.len() };
+            assert!(
+                kept_len < 12_000,
+                "expected compacted slot.kept.len() < 12,000, got {kept_len}"
+            );
+            // Verify every row matches the exact latest right row <= lt.
+            for (i, (&lt, &lk)) in l_ts.iter().zip(&l_keys).enumerate() {
+                let expected = if lt < lk {
+                    i64::MIN
+                } else {
+                    let last_r = lk + ((lt - lk) / n_keys as i64) * n_keys as i64;
+                    last_r * 11
+                };
+                assert_eq!(got_vals[i], expected, "row {i} mismatch");
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 3. H4 (P1-120): 50,000 keys under 32 MiB limit (previously limit/1024 = 32K keys forgot!).
+        let tas_h4 = TestAllocatorState::new();
+        tas_h4.set_mem_rss_limit(32 << 20);
+        {
+            let alloc = tas_h4.allocator();
+            let n_keys = 50_000usize;
+            let r_rows = 100_000usize;
+            let r_ts: Vec<i64> = (0..r_rows as i64).map(|i| 1_000 + i).collect();
+            let r_keys: Vec<i32> = (0..r_rows).map(|i| (i % n_keys) as i32).collect();
+            let r_vals: Vec<i64> = (0..r_rows as i64).collect();
+            let frames = [FrameDesc {
+                first_time: 1_000,
+                last_time: 1_000 + r_rows as i64 - 1,
+                rows: r_rows as u64,
+                is_exact: 1,
+            }];
+            let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
+            let tspec = Arc::try_new_in(
+                TableSpec::new(
+                    TableParts {
+                        output: &[(2, SqlType::LONG)],
+                        time: (0, MICRO),
+                        keys: &[KeyPart { ty: SqlType::INT, is_null_equal: false }],
+                        left_keys: &[1],
+                        right_keys: &[1],
+                        check: None,
+                        is_filtered: false,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let asof = AsofParts {
+                nearest: Nearest::NotAfter,
+                time: (0, MICRO),
+                before: Reach::Constant(0),
+                tolerance: None,
+                check: None,
+            };
+            let mut drv = TableAsofDriver::new(&tspec, &asof, None, &alloc).unwrap();
+            let mut out = RowBatch::new(&alloc);
+            let rd = [
+                dense_col(MICRO, &r_ts),
+                dense_col(SqlType::INT, &r_keys),
+                dense_col(SqlType::LONG, &r_vals),
+            ];
+            let lasting = [1u8; 3];
+            let l_rows = 50_000usize;
+            let l_ts: Vec<i64> = (0..l_rows as i64).map(|i| 51_000 + i).collect();
+            let l_keys: Vec<i32> = (0..l_rows).map(|i| (i % n_keys) as i32).collect();
+            for off in (0..l_rows).step_by(2048) {
+                let take = (l_rows - off).min(2048);
+                let ld = [
+                    dense_col(MICRO, &l_ts[off..off + take]),
+                    dense_col(SqlType::INT, &l_keys[off..off + take]),
+                ];
+                unsafe { drv.begin(&table, &ld, take).unwrap() };
+                loop {
+                    match unsafe { drv.next(&table, &mut out).unwrap() } {
+                        Progress::NeedsInput => unsafe {
+                            drv.search()
+                                .open_frame(
+                                    &table,
+                                    FrameRows {
+                                        columns: &rd,
+                                        rows: r_rows,
+                                        lasting: &lasting,
+                                        passing: None,
+                                        is_decided: true,
+                                    },
+                                )
+                                .unwrap();
+                        },
+                        Progress::HasOutput => break,
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+            }
+            assert!(
+                drv.search().rows_read() <= r_rows as u64 * 2,
+                "H4: 50K keys under 32 MiB limit must not forget and rescan ({})",
+                drv.search().rows_read()
+            );
+        }
+        assert_eq!(tas_h4.rss_mem_used(), 0);
     }
 }

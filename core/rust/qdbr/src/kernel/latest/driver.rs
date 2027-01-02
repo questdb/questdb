@@ -971,7 +971,7 @@ impl LatestDriver {
         if let Some(error) = unsafe { reading.read(&input) }? {
             return unsafe { self.fail(error) }.map(Some);
         }
-        if latest.is_limited() {
+        if latest.has_hard_limit() {
             let more = unsafe { reading.most_bytes(latest, &input) }?;
             if !latest.reserve(&mut self.counted, more)? {
                 return Ok(None);

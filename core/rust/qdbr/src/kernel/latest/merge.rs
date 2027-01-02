@@ -67,6 +67,11 @@ const AHEAD_SHARE: usize = 16;
 const DRIVER_ROW_BYTES: usize = 120;
 /// The bytes of kept rows from which they lie outside the caches.
 const FAR_BYTES: usize = 1 << 20;
+/// Per-driver soft memory budget (unlimited mode) before switching multi-driver hash LATEST ON
+/// to [`SharedTable`], preventing `W * G` table duplication while keeping low-cardinality local.
+const SOFT_LOCAL_PER_DRIVER_BYTES: usize = 512 << 10;
+const SOFT_LOCAL_MIN_BYTES: usize = 2 << 20;
+const SOFT_LOCAL_MAX_BYTES: usize = 8 << 20;
 
 /// The rows that a driver found: `None` once they are elsewhere, or an error that left them
 /// broken.
@@ -107,6 +112,10 @@ enum Task {
     Group(AcVec<RowBuffer>),
     /// Orders some of the rows that a driver found.
     Sort(AcVec<RowRun>),
+    /// Extracts and sorts `(!rank, order)` pairs for `self.runs[at]` under `Order::Listed`.
+    RankListed(usize),
+    /// Filters `self.runs[at]` in-place order to rows with `(!rank, order) <= cutoff`.
+    FilterListed(usize, (u64, u64)),
     /// Orders the rows of all runs whose place in the output lies in the range.
     Order(Option<u64>, Option<u64>),
 }
@@ -115,12 +124,15 @@ enum Task {
 enum Done {
     Spread(Spread),
     Run(Run),
+    Ranked(AcVec<(u64, u64)>),
 }
 
 #[derive(Copy, Clone)]
 enum Step {
     Spread,
     Sort,
+    RankListed,
+    FilterListed,
     Order,
 }
 
@@ -155,12 +167,13 @@ impl Renew for MergeScratch {
 /// The merge between its first round and the last one.
 struct Merge {
     /// The steps that are left, each of which may need a round.
-    steps: std::array::IntoIter<Step, 3>,
+    steps: std::array::IntoIter<Step, 5>,
     round: Round<Task, Done>,
     partitioning: Partitioning,
     sources: AcVec<Source>,
     spreads: AcVec<Spread>,
     runs: AcVec<Run>,
+    ranked: AcVec<AcVec<(u64, u64)>>,
     spare_run: Run,
     spare_parts: AcVec<(usize, Range<usize>)>,
 }
@@ -185,6 +198,12 @@ struct Room {
     drivers: usize,
     /// What they take besides at most.
     spare: usize,
+    /// Whether this tracks a hard `query_limit` (requiring pre-write `reserve`) vs an unlimited
+    /// soft cap that switches high-cardinality multi-driver runs to `SharedTable`.
+    is_hard_limit: bool,
+    /// Total local-table byte cap across all drivers before switching to `SharedTable` when
+    /// `!is_hard_limit`.
+    soft_limit: usize,
     /// The bytes that they hold, see [`Table::size`], or are about to write.
     held: AtomicUsize,
 }
@@ -245,6 +264,22 @@ impl Room {
             allocator: allocator.clone(),
             drivers,
             spare: drivers * window * row + limit / AHEAD_SHARE,
+            is_hard_limit: true,
+            soft_limit: usize::MAX,
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    fn soft(drivers: usize, allocator: &QdbAllocator) -> Self {
+        let soft_limit = drivers
+            .saturating_mul(SOFT_LOCAL_PER_DRIVER_BYTES)
+            .clamp(SOFT_LOCAL_MIN_BYTES, SOFT_LOCAL_MAX_BYTES);
+        Self {
+            allocator: allocator.clone(),
+            drivers,
+            spare: 0,
+            is_hard_limit: false,
+            soft_limit,
             held: AtomicUsize::new(0),
         }
     }
@@ -436,16 +471,21 @@ impl Latest {
             let rows = limit / AHEAD_SHARE / drivers.max(1) / DRIVER_ROW_BYTES;
             rows.next_multiple_of(CHUNK).clamp(CHUNK, BATCH_ROWS)
         });
-        let room = limit.filter(|_| drivers > 1).map(|limit| {
-            Room::new(
-                &self.spec,
-                &self.layout,
-                drivers,
-                window,
-                limit,
-                &self.allocator,
-            )
-        });
+        let room = if drivers <= 1 {
+            None
+        } else {
+            match limit {
+                Some(limit) => Some(Room::new(
+                    &self.spec,
+                    &self.layout,
+                    drivers,
+                    window,
+                    limit,
+                    &self.allocator,
+                )),
+                None => Some(Room::soft(drivers, &self.allocator)),
+            }
+        };
         self.window = window;
         self.room = room;
     }
@@ -484,7 +524,11 @@ impl Latest {
         allocator: &QdbAllocator,
     ) -> KernelResult<Arc<Place, QdbAllocator>> {
         let mut places = lock(&self.places)?;
-        let tables = self.room.as_ref().map_or(1, |room| room.drivers);
+        let tables = self
+            .room
+            .as_ref()
+            .filter(|room| room.is_hard_limit)
+            .map_or(1, |room| room.drivers);
         let spare = spare.and_then(|(spec, found)| {
             let is_same_mode = self.symbols.is_some() == matches!(found, Found::Symbols { .. });
             (Arc::ptr_eq(&spec, &self.spec) && is_same_mode).then_some(found)
@@ -539,23 +583,13 @@ impl Latest {
         None
     }
 
-    /// Whether a driver has to [`reserve`](Latest::reserve) memory.
-    pub(super) fn is_limited(&self) -> bool {
-        self.room.is_some()
+    /// Whether a driver has to [`reserve`](Latest::reserve) memory before writing under a hard
+    /// query memory limit. Unlimited runs skip `most_bytes()` and check the soft cap after write.
+    pub(super) fn has_hard_limit(&self) -> bool {
+        self.room.as_ref().is_some_and(|room| room.is_hard_limit)
     }
 
-    /// Whether a driver may add rows of at most `more` bytes to its own, of which the execution
-    /// counts `counted`. Otherwise all drivers share a table from now on, as all may have the
-    /// same keys.
-    pub(super) fn reserve(&self, counted: &mut usize, more: usize) -> KernelResult<bool> {
-        let Some(room) = &self.room else {
-            return Ok(true);
-        };
-        let bytes = *counted + more;
-        let held = room.count(counted, bytes);
-        if room.allocator.has_room(ROOM * held + room.spare) {
-            return Ok(true);
-        }
+    fn activate_shared(&self, room: &Room) -> KernelResult<()> {
         let _places = lock(&self.places)?;
         if self.shared.get().is_none() {
             let shared = Box::try_new_in(
@@ -565,6 +599,22 @@ impl Latest {
             // no one else sets it, for want of the lock
             let _ = self.shared.set(shared);
         }
+        Ok(())
+    }
+
+    /// Whether a driver may add rows of at most `more` bytes to its own, of which the execution
+    /// counts `counted`. Otherwise all drivers share a table from now on, as all may have the
+    /// same keys.
+    pub(super) fn reserve(&self, counted: &mut usize, more: usize) -> KernelResult<bool> {
+        let Some(room) = self.room.as_ref().filter(|r| r.is_hard_limit) else {
+            return Ok(true);
+        };
+        let bytes = *counted + more;
+        let held = room.count(counted, bytes);
+        if room.allocator.has_room(ROOM * held + room.spare) {
+            return Ok(true);
+        }
+        self.activate_shared(room)?;
         Ok(false)
     }
 
@@ -579,17 +629,33 @@ impl Latest {
     ) -> KernelResult<Option<T>> {
         #[cfg(test)]
         self.before_write.iter().for_each(|hook| hook(self));
-        let mut own = lock(place)?;
-        let result = match &mut *own {
-            Ok(Some(found)) => write(found).map(Some),
-            Ok(None) => return Ok(None),
-            Err(error) => Err(error.clone()),
+        let mut should_share = false;
+        let result = {
+            let mut own = lock(place)?;
+            let result = match &mut *own {
+                Ok(Some(found)) => write(found).map(Some),
+                Ok(None) => return Ok(None),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = &result {
+                *own = Err(error.clone());
+            }
+            if let (Some(room), Ok(Some(Found::Keys(table)))) = (&self.room, &*own) {
+                let bytes = table.size();
+                if bytes != *counted {
+                    let held = room.count(counted, bytes);
+                    if !room.is_hard_limit && held > room.soft_limit {
+                        should_share = true;
+                    }
+                }
+            }
+            result
         };
-        if let Err(error) = &result {
-            *own = Err(error.clone());
-        }
-        if let (Some(room), Ok(Some(Found::Keys(table)))) = (&self.room, &*own) {
-            room.count(counted, table.size());
+        if should_share {
+            if let Some(room) = &self.room {
+                // Soft cap is a pure performance/memory optimization: ignore transient OOM.
+                let _ = self.activate_shared(room);
+            }
         }
         result
     }
@@ -832,7 +898,14 @@ impl Merge {
         runs.clear();
         spare_run.clear();
         spare_parts.clear();
-        let mut steps = [Step::Spread, Step::Sort, Step::Order].into_iter();
+        let mut steps = [
+            Step::Spread,
+            Step::Sort,
+            Step::RankListed,
+            Step::FilterListed,
+            Step::Order,
+        ]
+        .into_iter();
         let count = sources.iter().filter_map(Source::keys).count();
         if is_apart || count < 2 {
             steps.next();
@@ -858,8 +931,9 @@ impl Merge {
             round: Round::new(&allocator),
             partitioning,
             sources,
-            spreads: AcVec::new_in(allocator),
+            spreads: AcVec::new_in(allocator.clone()),
             runs,
+            ranked: AcVec::new_in(allocator),
             spare_run,
             spare_parts,
         })
@@ -867,18 +941,29 @@ impl Merge {
 
     /// Takes what the last round made, and plans the next one that has tasks.
     fn next_round(mut self, latest: &Latest) -> KernelResult<Next<Self, Merged>> {
-        let Self { round, spreads, runs, .. } = &mut self;
+        let Self { round, spreads, runs, ranked, .. } = &mut self;
         // the runs of the last step are cut from those before
         let mut ordered = AcVec::new_in(runs.allocator().clone());
+        let mut any_filtered_runs = false;
         round.end(|done| {
             match done {
                 Done::Spread(spread) => spreads.push(spread)?,
-                Done::Run(run) if run.is_empty() => {}
-                Done::Run(run) => ordered.push(run)?,
+                Done::Run(run) if run.is_empty() => {
+                    any_filtered_runs = true;
+                }
+                Done::Run(run) => {
+                    any_filtered_runs = true;
+                    ordered.push(run)?;
+                }
+                Done::Ranked(pairs) => {
+                    if !pairs.is_empty() {
+                        ranked.push(pairs)?;
+                    }
+                }
             }
             Ok(())
         })?;
-        if !ordered.is_empty() {
+        if any_filtered_runs {
             *runs = ordered;
         }
         while self.round.tasks() == 0 {
@@ -886,36 +971,11 @@ impl Merge {
                 Some(Step::Spread) => self.plan_spread()?,
                 Some(Step::Sort) if self.spreads.is_empty() => self.plan_sort(latest)?,
                 Some(Step::Sort) => self.plan_group(&latest.spec)?,
+                Some(Step::RankListed) => self.plan_rank_listed(latest)?,
+                Some(Step::FilterListed) => self.plan_filter_listed(latest)?,
                 Some(Step::Order) => self.plan_order()?,
                 None => {
                     let most = latest.symbols.as_ref().map_or(usize::MAX, Symbols::count);
-                    if latest.spec.order == Order::Listed {
-                        let total: usize = self.runs.iter().map(|run| run.len()).sum();
-                        if total > most {
-                            let allocator = self.runs.allocator().clone();
-                            let mut all = AcVec::with_capacity_in(total, allocator)?;
-                            for run in self.runs.iter() {
-                                all.extend_from_slice(run)?;
-                            }
-                            if most == 0 {
-                                all.clear();
-                            } else {
-                                // SAFETY: rows in `Symbols` mode start with a `SymbolHead`.
-                                let rank = |r: &OutputRow| unsafe {
-                                    (r.row as *const SymbolHead).read().rank
-                                };
-                                all.select_nth_unstable_by(most - 1, |a, b| {
-                                    rank(b).cmp(&rank(a)).then_with(|| a.order.cmp(&b.order))
-                                });
-                                all.truncate(most);
-                                all = sorted(all);
-                            }
-                            self.runs.clear();
-                            if !all.is_empty() {
-                                self.runs.push(all)?;
-                            }
-                        }
-                    }
                     return Ok(Next::Result(Merged::new(
                         self.sources,
                         self.runs,
@@ -926,6 +986,81 @@ impl Merge {
             }
         }
         Ok(Next::Tasks(self.round.tasks(), self))
+    }
+
+    /// Trims `Order::Listed` runs to the newest `most` rows *before* `Step::Order` without
+    /// re-sorting: filtering each already-`order`-sorted run preserves `order` in place, and large
+    /// multi-run inputs rank + filter in parallel across workers.
+    fn plan_rank_listed(&mut self, latest: &Latest) -> KernelResult<()> {
+        if latest.spec.order != Order::Listed {
+            return Ok(());
+        }
+        let most = latest.symbols.as_ref().map_or(usize::MAX, Symbols::count);
+        let total: usize = self.runs.iter().map(|run| run.len()).sum();
+        if total <= most {
+            return Ok(());
+        }
+        if most == 0 {
+            self.runs.clear();
+            return Ok(());
+        }
+        if self.runs.len() == 1 || total <= TASK_ROWS {
+            let allocator = self.runs.allocator().clone();
+            let mut keys = AcVec::with_capacity_in(total, allocator)?;
+            for run in self.runs.iter() {
+                for r in run.iter() {
+                    // SAFETY: rows in `Symbols` mode start with a `SymbolHead`.
+                    let rank = unsafe { (r.row as *const SymbolHead).read().rank };
+                    keys.push((!rank, r.order))?;
+                }
+            }
+            let cutoff = *keys.select_nth_unstable(most - 1).1;
+            let mut keep_runs = 0usize;
+            for r_idx in 0..self.runs.len() {
+                let run = &mut self.runs[r_idx];
+                let mut write = 0usize;
+                for i in 0..run.len() {
+                    let r = run[i];
+                    // SAFETY: rows in `Symbols` mode start with a `SymbolHead`.
+                    let rank = unsafe { (r.row as *const SymbolHead).read().rank };
+                    if (!rank, r.order) <= cutoff {
+                        run[write] = r;
+                        write += 1;
+                    }
+                }
+                run.truncate(write);
+                if write > 0 {
+                    if keep_runs != r_idx {
+                        self.runs.swap(keep_runs, r_idx);
+                    }
+                    keep_runs += 1;
+                }
+            }
+            self.runs.truncate(keep_runs);
+            return Ok(());
+        }
+        self.ranked.clear();
+        for idx in 0..self.runs.len() {
+            if !self.runs[idx].is_empty() {
+                self.round.push(Task::RankListed(idx))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_filter_listed(&mut self, latest: &Latest) -> KernelResult<()> {
+        if self.ranked.is_empty() {
+            return Ok(());
+        }
+        let most = latest.symbols.as_ref().map_or(usize::MAX, Symbols::count);
+        let cutoff = kth_across_sorted(&self.ranked, most - 1)?;
+        self.ranked.clear();
+        for idx in 0..self.runs.len() {
+            if !self.runs[idx].is_empty() {
+                self.round.push(Task::FilterListed(idx, cutoff))?;
+            }
+        }
+        Ok(())
     }
 
     /// Two drivers may have the same key.
@@ -1070,6 +1205,35 @@ impl Merge {
                 let run = unsafe { sort(latest, &rows, self.runs.allocator()) }?;
                 Ok(Done::Run(run))
             }
+            Task::RankListed(idx) => {
+                let run = self
+                    .runs
+                    .get(idx)
+                    .ok_or_else(|| KernelError::invalid("missing run for RankListed"))?;
+                let mut pairs = AcVec::with_capacity_in(run.len(), self.runs.allocator().clone())?;
+                for r in run.iter() {
+                    // SAFETY: rows in `Symbols` mode start with a `SymbolHead`.
+                    let rank = unsafe { (r.row as *const SymbolHead).read().rank };
+                    pairs.push((!rank, r.order))?;
+                }
+                pairs.sort_unstable();
+                Ok(Done::Ranked(pairs))
+            }
+            Task::FilterListed(idx, cutoff) => {
+                let run = self
+                    .runs
+                    .get(idx)
+                    .ok_or_else(|| KernelError::invalid("missing run for FilterListed"))?;
+                let mut out = AcVec::new_in(self.runs.allocator().clone());
+                for &r in run.iter() {
+                    // SAFETY: rows in `Symbols` mode start with a `SymbolHead`.
+                    let rank = unsafe { (r.row as *const SymbolHead).read().rank };
+                    if (!rank, r.order) <= cutoff {
+                        out.push(r)?;
+                    }
+                }
+                Ok(Done::Run(out))
+            }
             Task::Order(from, to) => {
                 let allocator = self.runs.allocator();
                 let mut runs = AcVec::new_in(allocator.clone());
@@ -1083,6 +1247,57 @@ impl Merge {
                 Ok(Done::Run(merged(&mut runs, allocator)?))
             }
         })
+    }
+}
+
+/// Finds the exact `k`-th smallest `(u64, u64)` element across `R` sorted slices in
+/// `O(R log^2(N / R))` time using weighted-midpoint pivot elimination.
+fn kth_across_sorted(slices: &[AcVec<(u64, u64)>], mut k: usize) -> KernelResult<(u64, u64)> {
+    let alloc = slices
+        .first()
+        .ok_or_else(|| KernelError::invalid("no ranked runs"))?
+        .allocator()
+        .clone();
+    let mut bounds = AcVec::with_capacity_in(slices.len(), alloc)?;
+    for s in slices {
+        bounds.push((0usize, s.len()))?;
+    }
+    loop {
+        let mut best_idx = 0usize;
+        let mut best_len = 0usize;
+        for (i, &(lo, hi)) in bounds.iter().enumerate() {
+            let len = hi - lo;
+            if len > best_len {
+                best_len = len;
+                best_idx = i;
+            }
+        }
+        if best_len == 0 {
+            return Err(KernelError::invalid("Order::Listed selection out of range"));
+        }
+        let (blo, bhi) = bounds[best_idx];
+        let pivot = slices[best_idx][blo + (bhi - blo) / 2];
+        let mut total_less = 0usize;
+        let mut total_le = 0usize;
+        for (s, &(lo, hi)) in slices.iter().zip(bounds.iter()) {
+            let active = &s[lo..hi];
+            total_less += active.partition_point(|&x| x < pivot);
+            total_le += active.partition_point(|&x| x <= pivot);
+        }
+        if k < total_less {
+            for (s, (lo, hi)) in slices.iter().zip(bounds.iter_mut()) {
+                let active = &s[*lo..*hi];
+                *hi = *lo + active.partition_point(|&x| x < pivot);
+            }
+        } else if k < total_le {
+            return Ok(pivot);
+        } else {
+            k -= total_le;
+            for (s, (lo, hi)) in slices.iter().zip(bounds.iter_mut()) {
+                let active = &s[*lo..*hi];
+                *lo += active.partition_point(|&x| x <= pivot);
+            }
+        }
     }
 }
 
@@ -1326,5 +1541,361 @@ impl LatestReader {
             true => Progress::NeedsInput,
             false => Progress::HasOutput,
         })
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::latest::spec::{Input, Rank};
+    use crate::kernel::latest::symbols::Listed;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    fn dense_col<T>(ty: SqlType, slice: &[T]) -> ColumnDesc {
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: ty.code(),
+            data: slice.as_ptr() as u64,
+            data_size: std::mem::size_of_val(slice) as u64,
+            identity_start: 0,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        }
+    }
+
+    fn drain_latest_longs(latest: &Latest, alloc: &QdbAllocator) -> Vec<(i64, i64, i64)> {
+        let mut reader = LatestReader::new(&[], alloc).unwrap();
+        let mut out_batch = RowBatch::new(alloc);
+        let mut rows = Vec::new();
+        for part in 0..latest.parts().unwrap() {
+            reader.begin(latest, part).unwrap();
+            loop {
+                let p = reader.next(latest, BATCH_ROWS, &mut out_batch).unwrap();
+                let n = out_batch.rows();
+                if n > 0 {
+                    let c0 = unsafe {
+                        std::slice::from_raw_parts(out_batch.columns()[0].data as *const i64, n)
+                    };
+                    let c1 = unsafe {
+                        std::slice::from_raw_parts(out_batch.columns()[1].data as *const i64, n)
+                    };
+                    let c2 = unsafe {
+                        std::slice::from_raw_parts(out_batch.columns()[2].data as *const i64, n)
+                    };
+                    for i in 0..n {
+                        rows.push((c0[i], c1[i], c2[i]));
+                    }
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn unlimited_soft_cap_switches_high_card_to_shared_and_keeps_low_card_local() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let mut kept = AcVec::new_in(alloc.clone());
+            kept.push((0, SqlType::TIMESTAMP_MICRO)).unwrap();
+            kept.push((1, SqlType::LONG)).unwrap();
+            kept.push((2, SqlType::LONG)).unwrap();
+            let spec = shared(
+                LatestSpec::new(
+                    &[(1, SqlType::LONG)],
+                    Newness::Time(0, SqlType::TIMESTAMP_MICRO),
+                    Rank::Token,
+                    kept,
+                    false,
+                    Order::Rows,
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            )
+            .unwrap();
+
+            // 1. Low-cardinality (100 keys, 4 drivers): stays strictly local (`!is_shared`).
+            {
+                let n_rows = 4_000usize;
+                let ts: Vec<i64> = (0..n_rows as i64).collect();
+                let keys: Vec<i64> = (0..n_rows).map(|i| (i % 100) as i64).collect();
+                let vals: Vec<i64> = (0..n_rows as i64).map(|i| i * 3).collect();
+                let latest = Latest::new(Arc::clone(&spec), 4, &alloc).unwrap();
+                let chunk = n_rows / 4;
+                thread::scope(|s| {
+                    let latest = &latest;
+                    for t in 0..4 {
+                        let alloc = alloc.clone();
+                        let (ts, keys, vals) = (&ts, &keys, &vals);
+                        s.spawn(move || {
+                            let mut d = LatestDriver::new(&alloc);
+                            let start = t * chunk;
+                            let cols = [
+                                dense_col(SqlType::TIMESTAMP_MICRO, &ts[start..start + chunk]),
+                                dense_col(SqlType::LONG, &keys[start..start + chunk]),
+                                dense_col(SqlType::LONG, &vals[start..start + chunk]),
+                            ];
+                            let inp = Input {
+                                columns: &cols,
+                                rows: chunk,
+                                first_token: (t as u64) << 32,
+                                ids: None,
+                            };
+                            let _ = unsafe { d.push(latest, &inp).unwrap() };
+                            d.finish();
+                        });
+                    }
+                });
+                assert!(!latest.is_shared(), "low-cardinality must remain local");
+                loop {
+                    let tasks = latest.next_round().unwrap();
+                    if tasks == 0 {
+                        break;
+                    }
+                    let mut d = LatestDriver::new(&alloc);
+                    for task in 0..tasks {
+                        latest.merge(&mut d, task).unwrap();
+                    }
+                }
+                assert_eq!(drain_latest_longs(&latest, &alloc).len(), 100);
+            }
+
+            // 2. High-cardinality (80,000 keys across 4 drivers -> > 2 MiB soft cap -> `is_shared`):
+            //    verify exact row-for-row parity against 1-driver oracle.
+            {
+                let n_keys = 80_000usize;
+                let n_rows = 160_000usize;
+                let ts: Vec<i64> = (0..n_rows as i64).collect();
+                let keys: Vec<i64> = (0..n_rows).map(|i| ((i * 7919) % n_keys) as i64).collect();
+                let vals: Vec<i64> = (0..n_rows as i64).map(|i| i * 5 + 1).collect();
+
+                let run = |drivers: usize| -> (Vec<(i64, i64, i64)>, bool) {
+                    let latest = Latest::new(Arc::clone(&spec), drivers, &alloc).unwrap();
+                    let chunk = n_rows / drivers;
+                    thread::scope(|s| {
+                        let latest = &latest;
+                        for t in 0..drivers {
+                            let alloc = alloc.clone();
+                            let (ts, keys, vals) = (&ts, &keys, &vals);
+                            s.spawn(move || {
+                                let mut d = LatestDriver::new(&alloc);
+                                let start = t * chunk;
+                                let end = start + chunk;
+                                let mut off = start;
+                                while off < end {
+                                    let take = (end - off).min(2048);
+                                    let cols = [
+                                        dense_col(SqlType::TIMESTAMP_MICRO, &ts[off..off + take]),
+                                        dense_col(SqlType::LONG, &keys[off..off + take]),
+                                        dense_col(SqlType::LONG, &vals[off..off + take]),
+                                    ];
+                                    let inp = Input {
+                                        columns: &cols,
+                                        rows: take,
+                                        first_token: ((t as u64) << 32) | (off - start) as u64,
+                                        ids: None,
+                                    };
+                                    let _ = unsafe { d.push(latest, &inp).unwrap() };
+                                    off += take;
+                                }
+                                d.finish();
+                            });
+                        }
+                    });
+                    let shared_flag = latest.is_shared();
+                    loop {
+                        let tasks = latest.next_round().unwrap();
+                        if tasks == 0 {
+                            break;
+                        }
+                        let next = AtomicUsize::new(0);
+                        thread::scope(|s| {
+                            let latest = &latest;
+                            let next = &next;
+                            for _ in 0..drivers {
+                                let alloc = alloc.clone();
+                                s.spawn(move || {
+                                    let mut d = LatestDriver::new(&alloc);
+                                    loop {
+                                        let task = next.fetch_add(1, Ordering::Relaxed);
+                                        if task >= tasks {
+                                            break;
+                                        }
+                                        latest.merge(&mut d, task).unwrap();
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    (drain_latest_longs(&latest, &alloc), shared_flag)
+                };
+
+                let (exp, exp_shared) = run(1);
+                let (got, got_shared) = run(4);
+                assert!(!exp_shared);
+                assert!(
+                    got_shared,
+                    "high-card unlimited 4T must switch to SharedTable"
+                );
+                assert_eq!(got, exp);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn order_listed_parallel_and_inline_trimming_match_oracle() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let mut kept = AcVec::new_in(alloc.clone());
+            kept.push((0, SqlType::SYMBOL)).unwrap();
+            kept.push((1, SqlType::LONG)).unwrap();
+            let spec = shared(
+                LatestSpec::new(
+                    &[(0, SqlType::SYMBOL)],
+                    Newness::First,
+                    Rank::Token,
+                    kept,
+                    false,
+                    Order::Listed,
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            )
+            .unwrap();
+
+            for (n_syms, most) in [(128usize, 0usize), (4_000, 1_500), (40_000, 18_000)] {
+                let listed_syms: Vec<i32> = (0..n_syms as i32).rev().collect();
+                let keys_desc = Keys {
+                    symbols: &[n_syms as u32],
+                    count: most as u64,
+                    listed: Some(Listed { symbols: &listed_syms, is_excluded: false }),
+                };
+                let n_rows = n_syms * 2;
+                let syms: Vec<i32> = (0..n_rows).map(|i| ((i * 17) % n_syms) as i32).collect();
+                let vals: Vec<i64> = (0..n_rows as i64).collect();
+
+                let latest = Latest::of_symbols(Arc::clone(&spec), &keys_desc, &alloc).unwrap();
+                let drivers = 4usize;
+                let chunk = n_rows / drivers;
+                thread::scope(|s| {
+                    let latest = &latest;
+                    let (syms, vals) = (&syms, &vals);
+                    for t in 0..drivers {
+                        let alloc = alloc.clone();
+                        s.spawn(move || {
+                            let mut d = LatestDriver::new(&alloc);
+                            let start = t * chunk;
+                            let end = start + chunk;
+                            let mut off = start;
+                            while off < end {
+                                let take = (end - off).min(2048);
+                                let cols = [
+                                    dense_col(SqlType::SYMBOL, &syms[off..off + take]),
+                                    dense_col(SqlType::LONG, &vals[off..off + take]),
+                                ];
+                                let inp = Input {
+                                    columns: &cols,
+                                    rows: take,
+                                    first_token: ((t as u64) << 32) | (off - start) as u64,
+                                    ids: None,
+                                };
+                                let _ = unsafe { d.push(latest, &inp).unwrap() };
+                                off += take;
+                            }
+                            d.finish();
+                        });
+                    }
+                });
+                loop {
+                    let tasks = latest.next_round().unwrap();
+                    if tasks == 0 {
+                        break;
+                    }
+                    let next = AtomicUsize::new(0);
+                    thread::scope(|s| {
+                        let latest = &latest;
+                        let next = &next;
+                        for _ in 0..drivers {
+                            let alloc = alloc.clone();
+                            s.spawn(move || {
+                                let mut d = LatestDriver::new(&alloc);
+                                loop {
+                                    let task = next.fetch_add(1, Ordering::Relaxed);
+                                    if task >= tasks {
+                                        break;
+                                    }
+                                    latest.merge(&mut d, task).unwrap();
+                                }
+                            });
+                        }
+                    });
+                }
+
+                let mut first_seen = vec![usize::MAX; n_syms];
+                for (pos, &s) in syms.iter().enumerate() {
+                    let su = s as usize;
+                    if first_seen[su] == usize::MAX {
+                        first_seen[su] = pos;
+                    }
+                }
+                let mut pairs: Vec<(usize, i32)> = first_seen
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &p)| p != usize::MAX)
+                    .map(|(s, &p)| (p, s as i32))
+                    .collect();
+                pairs.sort_by_key(|&(p, s)| (p, std::cmp::Reverse(s)));
+                pairs.truncate(most);
+                pairs.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
+                let expected: Vec<(i32, i64)> =
+                    pairs.into_iter().map(|(p, s)| (s, p as i64)).collect();
+
+                let mut reader = LatestReader::new(&[0], &alloc).unwrap();
+                let mut out_batch = RowBatch::new(&alloc);
+                let mut actual = Vec::new();
+                for part in 0..latest.parts().unwrap() {
+                    reader.begin(&latest, part).unwrap();
+                    loop {
+                        let p = reader.next(&latest, BATCH_ROWS, &mut out_batch).unwrap();
+                        let n = out_batch.rows();
+                        if n > 0 {
+                            let c0 = unsafe {
+                                std::slice::from_raw_parts(
+                                    out_batch.columns()[0].data as *const i32,
+                                    n,
+                                )
+                            };
+                            let c1 = unsafe {
+                                std::slice::from_raw_parts(
+                                    out_batch.columns()[1].data as *const i64,
+                                    n,
+                                )
+                            };
+                            for i in 0..n {
+                                actual.push((c0[i], c1[i]));
+                            }
+                        }
+                        if p == Progress::NeedsInput {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for n_syms={n_syms}, most={most}"
+                );
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

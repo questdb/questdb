@@ -89,9 +89,10 @@ pub(super) const READ_ROWS: usize = 512;
 /// memory of keys that do not come again, as the ids of orders.
 const MIN_FORGOTTEN: usize = if cfg!(test) { 1 << 10 } else { 1 << 20 };
 
-/// The bytes that the query may take for each key that a driver has notes for. With more keys
-/// the driver starts over, however far it reads for them.
-const LIMIT_PER_KEY: usize = 1 << 10;
+/// Base estimated bytes per key across `KeyMap`, `Track`, `HeldRows`, and `Waiting` (`time.md` H4).
+/// Combined with actual key stride and live allocator headroom so memory-limited queries do not
+/// prematurely forget keys far below `query_limit`.
+const MIN_LIMIT_PER_KEY: usize = 160;
 
 /// The rows per left row that a driver reads again, at most, because it started over.
 const MAX_READ_AGAIN: u64 = 4;
@@ -607,15 +608,29 @@ impl SearchKeys {
         self.keys.as_ref().map_or(1, |keys| keys.map.len())
     }
 
-    /// The number of keys that the query has the memory for.
+    /// The number of keys that the query has the memory for, based on actual key stride rather
+    /// than a fixed 1 KiB over-estimate (`time.md` H4).
     fn limit(&self) -> usize {
-        let limit = self.left.allocator().query_limit();
-        limit.map_or(usize::MAX, |limit| limit / LIMIT_PER_KEY)
+        let Some(limit) = self.left.allocator().query_limit() else {
+            return usize::MAX;
+        };
+        let key_bytes = self.keys.as_ref().map_or(8, |k| k.map.keys().stride());
+        let per_key = MIN_LIMIT_PER_KEY.saturating_add(key_bytes);
+        limit / per_key
+    }
+
+    #[inline]
+    fn is_memory_tight(&self, count: usize) -> bool {
+        let alloc = self.left.allocator();
+        alloc
+            .query_limit()
+            .is_some_and(|limit| count >= READ_ROWS && !alloc.has_room(limit / 2))
     }
 
     /// Whether the query has no memory for more keys.
     pub fn is_full(&self) -> bool {
-        self.count() > self.limit()
+        let count = self.count();
+        count > self.limit() || self.is_memory_tight(count)
     }
 
     /// Starts over when there are many keys, and returns whether it did: then all searches
@@ -624,10 +639,11 @@ impl SearchKeys {
     /// `rows_again` are the rows that a search would read again.
     pub fn forget(&mut self, rows_again: u64) -> bool {
         let (keys, limit) = (self.count(), self.limit());
-        if keys <= self.most.min(limit) {
+        let mem_tight = self.is_memory_tight(keys);
+        if !mem_tight && keys <= self.most.min(limit) {
             return false;
         }
-        if keys <= limit && rows_again > MAX_READ_AGAIN * self.left_rows {
+        if !mem_tight && keys <= limit && rows_again > MAX_READ_AGAIN * self.left_rows {
             self.most = 2 * keys;
             return false;
         }

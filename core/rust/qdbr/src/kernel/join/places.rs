@@ -253,6 +253,137 @@ impl KeySet {
         unsafe { (*self.bits.get()).size() }
     }
 
+    pub fn word_count(&self) -> usize {
+        self.size() / size_of::<u64>()
+    }
+
+    /// Adds the keys of `run` into a worker-private non-atomic bitset `words`, setting
+    /// `has_repeats` if a key appears twice within this worker. Eliminates cross-core atomic
+    /// `fetch_or` cache-line contention on scattered multi-threaded builds (`join.md` H2).
+    ///
+    /// # Safety
+    /// The rows start with a `W` lying in `self.places`, and `words.len() >= self.word_count()`.
+    pub unsafe fn add_local<W: StoredWord>(
+        &self,
+        run: RowRun,
+        stride: usize,
+        words: &mut [u64],
+        needs_unique: bool,
+        has_repeats: &AtomicBool,
+    ) {
+        let is_far = self.size() > far_bytes();
+        let mut places = [0u64; CHUNK];
+        let ptr = words.as_mut_ptr();
+        for first in (0..run.rows).step_by(CHUNK) {
+            if needs_unique && has_repeats.load(Ordering::Relaxed) {
+                return;
+            }
+            let len = CHUNK.min(run.rows - first);
+            let start = run.start as u64 + (first * stride) as u64;
+            // SAFETY: forwarded to the caller.
+            unsafe { self.places.of_rows::<W>(start, stride, len, &mut places) };
+            let places = &places[..len];
+            if is_far {
+                for &place in places {
+                    prefetch_read(ptr.wrapping_add((place >> 6) as usize));
+                }
+            }
+            if needs_unique {
+                let mut is_repeated = false;
+                for &place in places {
+                    let idx = (place >> 6) as usize;
+                    let bit = 1u64 << (place & 63);
+                    // SAFETY: `place < self.places.count()` implies `idx < self.word_count() <= words.len()`.
+                    let w = unsafe { &mut *ptr.add(idx) };
+                    let before = *w;
+                    is_repeated |= (before & bit) != 0;
+                    *w = before | bit;
+                }
+                if is_repeated {
+                    has_repeats.store(true, Ordering::Relaxed);
+                }
+            } else {
+                for &place in places {
+                    let idx = (place >> 6) as usize;
+                    let bit = 1u64 << (place & 63);
+                    // SAFETY: as above.
+                    unsafe { *ptr.add(idx) |= bit };
+                }
+            }
+        }
+    }
+
+    /// Merges worker-private bitsets `locals` into `self` over `word_range` using 512-bit
+    /// (`u64x8`) SIMD ORs, returning whether any bit overlapped across bitsets when
+    /// `check_repeats` is true.
+    ///
+    /// # Safety
+    /// No other thread accesses `word_range` of `self.bits`, and every slice in `locals` has at
+    /// least `word_range.end` words.
+    pub unsafe fn merge_local_range(
+        &self,
+        locals: &[&[u64]],
+        word_range: Range<usize>,
+        check_repeats: bool,
+    ) -> bool {
+        if locals.is_empty() || word_range.is_empty() {
+            return false;
+        }
+        // SAFETY: caller guarantees disjoint mutable access to `word_range` of `self.bits`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.word(0).add(word_range.start), word_range.len())
+        };
+        let base = word_range.start;
+        let len = dst.len();
+        let simd_len = len & !7;
+        let mut found_repeat = false;
+
+        if check_repeats {
+            let mut dup_acc = u64x8::splat(0);
+            let mut i = 0usize;
+            while i < simd_len {
+                let mut acc = u64x8::from_slice(&dst[i..i + 8]);
+                for local in locals {
+                    let v = u64x8::from_slice(&local[base + i..base + i + 8]);
+                    dup_acc |= acc & v;
+                    acc |= v;
+                }
+                acc.copy_to_slice(&mut dst[i..i + 8]);
+                i += 8;
+            }
+            if dup_acc.simd_ne(u64x8::splat(0)).any() {
+                found_repeat = true;
+            }
+            for i in simd_len..len {
+                let mut acc = dst[i];
+                for local in locals {
+                    let v = local[base + i];
+                    found_repeat |= (acc & v) != 0;
+                    acc |= v;
+                }
+                dst[i] = acc;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < simd_len {
+                let mut acc = u64x8::from_slice(&dst[i..i + 8]);
+                for local in locals {
+                    acc |= u64x8::from_slice(&local[base + i..base + i + 8]);
+                }
+                acc.copy_to_slice(&mut dst[i..i + 8]);
+                i += 8;
+            }
+            for i in simd_len..len {
+                let mut acc = dst[i];
+                for local in locals {
+                    acc |= local[base + i];
+                }
+                dst[i] = acc;
+            }
+        }
+        found_repeat
+    }
+
     /// Frees the bitset block once no probes read this set.
     ///
     /// # Safety

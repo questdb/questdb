@@ -25,7 +25,7 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
-use crate::kernel::key_columns::{hash_rows, KeyReader, KeyShape, StoredKeys};
+use crate::kernel::key_columns::{hash_rows, KeyForm, KeyReader, KeyShape, StoredKeys};
 use crate::kernel::key_map::KeyMap;
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
@@ -35,8 +35,27 @@ use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::hint::select_unpredictable;
 
-/// Several threads number the keys when all drivers together have as many.
-const MANY_KEYS: usize = 1 << 16;
+/// Minimum total driver keys before switching from single-threaded `number_few` to parallel
+/// `Spread + Number`, scaled by active driver count and key form so multi-driver fills do not
+/// stall on 1T hashing up to 65K entries while keeping fast fixed-width / tiny inputs inline.
+#[inline]
+fn many_keys_threshold(shape: &KeyShape, drivers: usize) -> usize {
+    match drivers {
+        0 | 1 => usize::MAX,
+        2 => match shape.form() {
+            KeyForm::Hash => 16_384,
+            _ => 32_768,
+        },
+        3 => match shape.form() {
+            KeyForm::Hash => 12_288,
+            _ => 24_576,
+        },
+        _ => match shape.form() {
+            KeyForm::Hash => 8_192,
+            _ => 16_384,
+        },
+    }
+}
 /// The keys from which on they have no order in the output: fewer have that of their first rows,
 /// which each driver keeps for each of its keys.
 const ORDERED_KEYS: usize = BATCH_ROWS;
@@ -230,10 +249,12 @@ fn number_at(firsts: &[u32], place: Place) -> u32 {
 
 impl KeyNumbers {
     /// Those of the keys of `drivers`, or `None` when several threads should find them, see
-    /// [`KeyNumbers::spread`].
+    /// [`KeyNumbers::spread`]. When `!allow_parallel` (small fill that executes inline on 1 thread),
+    /// skips redundant `Spread` copies and numbers directly in `number_few`.
     pub fn new(
         shape: &KeyShape,
         drivers: &[DriverKeys],
+        allow_parallel: bool,
         allocator: &QdbAllocator,
     ) -> KernelResult<Option<Self>> {
         let mut own = Self {
@@ -243,12 +264,17 @@ impl KeyNumbers {
         };
         own.firsts.push(0)?;
         let count: usize = drivers.iter().map(|driver| driver.map.len()).sum();
+        let threshold = if allow_parallel {
+            many_keys_threshold(shape, drivers.len())
+        } else {
+            usize::MAX
+        };
         match drivers {
             // in order the keys have the numbers that they have in the output
             [driver] if driver.is_ordered || count >= ORDERED_KEYS => {
                 own.keys.extend(driver.rows())?
             }
-            _ if count < MANY_KEYS => own.number_few(shape, drivers)?,
+            _ if count < threshold => own.number_few(shape, drivers)?,
             _ => return Ok(None),
         }
         Ok(Some(own))
@@ -258,6 +284,12 @@ impl KeyNumbers {
     fn number_few(&mut self, shape: &KeyShape, drivers: &[DriverKeys]) -> KernelResult<()> {
         let allocator = self.keys.allocator().clone();
         let mut all = KeyMap::new(shape, Tier::detect(), &allocator)?;
+        if drivers.len() > 1 && allocator.query_limit().is_none() {
+            let max_driver = drivers.iter().map(|d| d.map.len()).max().unwrap_or(0);
+            if max_driver > 64 {
+                all.reserve(max_driver)?;
+            }
+        }
         let mut stored = StoredKeys::new(shape.form(), &allocator);
         let mut numbers = AcVec::new_in(allocator.clone());
         for driver in drivers {
@@ -355,11 +387,21 @@ impl KeyNumbers {
         }
     }
 
-    /// The partitions of all keys of `drivers`.
+    /// The partitions of all keys of `drivers`, sized for parallel numbering without
+    /// over-fragmenting medium key counts or collapsing to 1 partition below 65K entries.
     pub fn partitioning(drivers: &[DriverKeys]) -> KernelResult<Partitioning> {
         let count: usize = drivers.iter().map(|driver| driver.map.len()).sum();
         let size = drivers.first().map_or(0, |driver| driver.entry_size());
-        Partitioning::new(count as u64, size, 0)
+        let mut part = Partitioning::new(count as u64, size, 0)?;
+        let bytes = (count as u64).saturating_mul(size as u64);
+        let want = (bytes.div_ceil(1 << 18) as usize).max(drivers.len().next_power_of_two() * 2);
+        let bits = (usize::BITS - want.saturating_sub(1).leading_zeros()).clamp(2, 10);
+        part.bits = if part.bits == 0 {
+            bits
+        } else {
+            part.bits.min(bits)
+        };
+        Ok(part)
     }
 
     /// Takes the keys of a driver to their partitions, each with an [`Entry`] behind it, and
@@ -432,10 +474,18 @@ impl Numberer {
         let size = map.keys().stride();
         let stride = size + size_of::<Entry>();
         let mut runs = AcVec::new_in(allocator.clone());
+        let mut total_entries = 0usize;
         for buffer in buffers.iter_mut() {
+            let before = runs.len();
             buffer.runs(stride, &mut runs)?;
+            for run in &runs[before..] {
+                total_entries += run.rows;
+            }
         }
         map.clear();
+        if map.allocator().query_limit().is_none() && total_entries > 64 {
+            map.reserve((total_entries / 2).clamp(64, 1 << 16))?;
+        }
         let mut keys = AcVec::new_in(allocator);
         for run in runs.iter() {
             let run: &RowRun = run;
@@ -459,5 +509,135 @@ impl Numberer {
             }
         }
         Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::key_columns::{KeyPart, SymbolKeys};
+    use std::collections::HashSet;
+    use std::thread;
+
+    #[test]
+    fn w_aware_threshold_and_parallel_numbering_match_inline_oracle() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let long_shape = KeyShape::new(
+                &[KeyPart { ty: SqlType::LONG, is_null_equal: true }],
+                &alloc,
+            )
+            .unwrap();
+            let hash_shape = KeyShape::new(
+                &[
+                    KeyPart { ty: SqlType::LONG, is_null_equal: true },
+                    KeyPart { ty: SqlType::LONG, is_null_equal: true },
+                ],
+                &alloc,
+            )
+            .unwrap();
+            assert_eq!(many_keys_threshold(&long_shape, 1), usize::MAX);
+            assert_eq!(many_keys_threshold(&long_shape, 2), 32_768);
+            assert_eq!(many_keys_threshold(&long_shape, 4), 16_384);
+            assert_eq!(many_keys_threshold(&hash_shape, 2), 16_384);
+            assert_eq!(many_keys_threshold(&hash_shape, 4), 8_192);
+
+            // 8 drivers x 3,000 keys = 24,000 total entries (> 16,384 threshold for 8T LONG).
+            let tier = Tier::detect();
+            let n_drv = 8usize;
+            let per_drv = 3_000usize;
+            let mut drivers = Vec::with_capacity(n_drv);
+            let mut expected_keys = HashSet::new();
+            for d in 0..n_drv {
+                let mut dk = DriverKeys::new(&long_shape, tier, (n_drv, 0), &alloc).unwrap();
+                let mut kr = KeyReader::new(&long_shape, &alloc).unwrap();
+                let ks: Vec<i64> = (0..per_drv)
+                    .map(|i| ((d * 1_000 + i) % 10_000) as i64)
+                    .collect();
+                for &k in &ks {
+                    expected_keys.insert(k);
+                }
+                let buckets: Vec<i64> = vec![1_000; per_drv];
+                let mut nums = vec![0u32; per_drv];
+                let desc = ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: ks.as_ptr() as u64,
+                    data_size: std::mem::size_of_val(ks.as_slice()) as u64,
+                    identity_start: 0,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                };
+                unsafe {
+                    kr.read(&long_shape, &[desc], &[0], per_drv, SymbolKeys::Own, tier)
+                        .unwrap();
+                    dk.number(&mut kr, &buckets, (d * per_drv) as u64, &mut nums)
+                        .unwrap();
+                }
+                drivers.push(dk);
+            }
+
+            // `allow_parallel = false` forces inline `number_few`.
+            let inline = KeyNumbers::new(&long_shape, &drivers, false, &alloc)
+                .unwrap()
+                .expect("allow_parallel=false must number inline");
+            assert_eq!(inline.keys.len(), expected_keys.len());
+
+            // `allow_parallel = true` switches to parallel `Spread + Number` at 24K keys on 8T.
+            assert!(KeyNumbers::new(&long_shape, &drivers, true, &alloc)
+                .unwrap()
+                .is_none());
+            let part = KeyNumbers::partitioning(&drivers).unwrap();
+            assert!(
+                part.bits >= 2,
+                "expected parallel partitions, got {}",
+                part.bits
+            );
+            let (mut spreads, places): (Vec<_>, Vec<_>) = thread::scope(|s| {
+                let mut hs = Vec::new();
+                for dk in &drivers {
+                    let alloc = alloc.clone();
+                    hs.push(s.spawn(move || KeyNumbers::spread(dk, part, tier, &alloc).unwrap()));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).unzip()
+            });
+            let size = drivers[0].entry_size();
+            let mut out_parts = Vec::with_capacity(part.count());
+            let mut num = Numberer::new(&long_shape, tier, &alloc).unwrap();
+            for at in 0..part.count() {
+                let mut bufs = AcVec::new_in(alloc.clone());
+                for sp in &mut spreads {
+                    sp.take(part, at, size, &mut bufs).unwrap();
+                }
+                out_parts.push(unsafe { num.number(at, bufs).unwrap() });
+            }
+            let mut ac_places = AcVec::new_in(alloc.clone());
+            for p in places {
+                ac_places.push(p).unwrap();
+            }
+            let parallel = KeyNumbers::join(&drivers, ac_places, &out_parts, &alloc).unwrap();
+            assert_eq!(parallel.keys.len(), expected_keys.len());
+            // Verify every driver's per-key number maps to the exact same key value across both paths.
+            for (d, drv) in drivers.iter().enumerate() {
+                let n = drv.map.len();
+                let in_renum = inline.of(d);
+                let par_renum = parallel.of(d);
+                for k_idx in 0..n as u32 {
+                    let in_num = in_renum.of(k_idx) as usize;
+                    let par_num = par_renum.of(k_idx) as usize;
+                    let in_val = unsafe { *(inline.keys[in_num] as *const i64) };
+                    let par_val = unsafe { *(parallel.keys[par_num] as *const i64) };
+                    assert_eq!(
+                        par_val, in_val,
+                        "key value mismatch at driver {d} key {k_idx}"
+                    );
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }
